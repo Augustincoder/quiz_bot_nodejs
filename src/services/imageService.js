@@ -88,12 +88,12 @@ try {
   // Silent fallback if filesystem is read-only
 }
 
-// ─── Dimensions & Geometry ───────────────────────────────────────────────────
-const DAY_W   = 230;
-const TITLE_H = 200;
-const HDR_H   = 190;
-const CELL_H  = 340;
-const MARGIN  = 14;
+// ─── Dimensions & Geometry (1080p Sharp Mobile Tier) ──────────────────────────
+const DAY_W   = 150;
+const TITLE_H = 128;
+const HDR_H   = 124;
+const CELL_H  = 220;
+const MARGIN  = 9;
 
 const TIMES = [
   '08:00–09:20', '09:30–10:50', '11:00–12:20', '13:00–14:20',
@@ -169,15 +169,15 @@ function formatTeacherName(name) {
 }
 
 function wrapSubjectText(text, cardW) {
-  const maxChars = Math.floor((cardW - 48) / 23);
+  const maxChars = Math.floor((cardW - 32) / 15);
   let lines = wrapText(text, maxChars);
-  let fSize = 46;
+  let fSize = 30;
   if (lines.length === 1) {
-    fSize = 48;
+    fSize = 31;
   } else if (lines.length === 2) {
-    fSize = 42;
+    fSize = 27;
   } else if (lines.length >= 3) {
-    fSize = 36;
+    fSize = 24;
     if (lines.length > 3) {
       lines = lines.slice(0, 3);
       lines[2] = lines[2].replace(/[.,;: ]+$/, '') + '…';
@@ -228,7 +228,7 @@ function resolveRawGroupName(name) {
   return name.toString().trim();
 }
 
-function formatRoomBanner(rawRoom, cardW = 400) {
+function formatRoomBanner(rawRoom, cardW = 260) {
   let room = (rawRoom || '').trim();
   room = room.replace(/\s*\(?(maruza|seminar|amaliy|lab)\)?\s*/gi, '').trim();
 
@@ -237,13 +237,13 @@ function formatRoomBanner(rawRoom, cardW = 400) {
 
   let label = (!room || room === '?') ? 'ANIQMAS' : room.toUpperCase();
 
-  // Base font size: 46px for maximum legibility and presence
-  let fontSize = 46;
-  const safeW = cardW - 44; // safe width inside rounded banner
+  // Base font size: 30px (1080p scale) for maximum mobile legibility
+  let fontSize = 30;
+  const safeW = cardW - 28; // safe width inside rounded banner
 
   // Dynamically calculate font size to guarantee 100% containment
   const charRatio = 0.62;
-  while (fontSize > 22 && (label.length * fontSize * charRatio) > safeW) {
+  while (fontSize > 15 && (label.length * fontSize * charRatio) > safeW) {
     fontSize -= 1;
   }
 
@@ -252,7 +252,7 @@ function formatRoomBanner(rawRoom, cardW = 400) {
     label = label.slice(0, Math.max(6, maxChars - 1)) + '…';
   }
 
-  const letterSpacing = fontSize >= 38 ? '1.5px' : '0.5px';
+  const letterSpacing = fontSize >= 25 ? '1px' : '0.4px';
 
   return { label, fontSize, letterSpacing };
 }
@@ -1195,58 +1195,58 @@ function buildCardSvg(lesson, baseX, baseY, span, cellW, colorSet) {
   // 2. Room banner (Priority #1)
   const rawRoom = (lesson.room || '?').trim();
   const { label: roomLabel, fontSize: roomFontSize, letterSpacing: roomLetterSpacing } = formatRoomBanner(rawRoom, cardW);
-  const bannerH = 70;
+  const bannerH = 46;
   const bannerY = cardY + cardH - bannerH;
 
-  // 3. Format badge & Teacher layout (Senior Ultra-Visible Badge & Pro Layout)
+  // 3. Format badge & Teacher layout (1080p crisp proportions)
   const tagLabel = getLessonBadge(colorSet.type, colorSet.rawSubject || rawSubj);
   const isLongTag = tagLabel.length > 8;
-  const tagFontSize = isLongTag ? 22 : 26;
-  const tagLetterSpacing = isLongTag ? '0.8px' : '1.2px';
+  const tagFontSize = isLongTag ? 15 : 17;
+  const tagLetterSpacing = isLongTag ? '0.5px' : '0.8px';
   // Generous horizontal padding on both sides so text never touches the pill edges
-  const tagPadX = 26;
-  const estTextW = isLongTag ? (tagLabel.length * 14.5) : (tagLabel.length * 17.5);
-  const tagW = Math.max(isLongTag ? 225 : 180, Math.round(estTextW + tagPadX * 2));
-  const tagH = 48;
+  const tagPadX = 17;
+  const estTextW = isLongTag ? (tagLabel.length * 9.5) : (tagLabel.length * 11.5);
+  const tagW = Math.max(isLongTag ? 146 : 117, Math.round(estTextW + tagPadX * 2));
+  const tagH = 31;
 
   const teachers = parseTeachers(lesson.teacher);
-  const maxTeacherW = cardW - 20 - tagW - 24 - 20;
+  const maxTeacherW = cardW - 13 - tagW - 16 - 13;
 
   let teacherSvg = '';
-  let topZoneY = cardY + 16 + tagH;
+  let topZoneY = cardY + 10 + tagH;
 
   if (teachers.length === 1) {
     let tStr = teachers[0];
-    let fSize = 32;
-    while (fSize > 22 && (tStr.length * fSize * 0.58) > maxTeacherW) {
+    let fSize = 21;
+    while (fSize > 14 && (tStr.length * fSize * 0.58) > maxTeacherW) {
       fSize -= 1;
     }
     if ((tStr.length * fSize * 0.58) > maxTeacherW) {
       const maxChars = Math.floor(maxTeacherW / (fSize * 0.58));
       tStr = tStr.slice(0, Math.max(4, maxChars - 1)) + '…';
     }
-    const tY = cardY + 16 + tagH / 2 + 1;
+    const tY = cardY + 10 + tagH / 2 + 1;
     teacherSvg = `
-      <text x="${cardX + cardW - 20}" y="${tY}"
+      <text x="${cardX + cardW - 13}" y="${tY}"
             font-size="${fSize}" font-weight="800" text-anchor="end" dominant-baseline="central"
             fill="${colorSet.accent}">${escapeXml(tStr)}</text>
     `;
   } else if (teachers.length >= 2) {
     const singleLine = teachers.join(', ');
-    if (singleLine.length * 26 * 0.58 <= maxTeacherW) {
-      const tY = cardY + 16 + tagH / 2 + 1;
+    if (singleLine.length * 17 * 0.58 <= maxTeacherW) {
+      const tY = cardY + 10 + tagH / 2 + 1;
       teacherSvg = `
-        <text x="${cardX + cardW - 20}" y="${tY}"
-              font-size="26" font-weight="800" text-anchor="end" dominant-baseline="central"
+        <text x="${cardX + cardW - 13}" y="${tY}"
+              font-size="17" font-weight="800" text-anchor="end" dominant-baseline="central"
               fill="${colorSet.accent}">${escapeXml(singleLine)}</text>
       `;
     } else {
       let t1 = teachers[0];
       let t2 = teachers.slice(1).join(', ');
-      let fSize1 = 25;
-      let fSize2 = 25;
-      while (fSize1 > 17 && (t1.length * fSize1 * 0.58) > maxTeacherW) fSize1--;
-      while (fSize2 > 17 && (t2.length * fSize2 * 0.58) > maxTeacherW) fSize2--;
+      let fSize1 = 16;
+      let fSize2 = 16;
+      while (fSize1 > 11 && (t1.length * fSize1 * 0.58) > maxTeacherW) fSize1--;
+      while (fSize2 > 11 && (t2.length * fSize2 * 0.58) > maxTeacherW) fSize2--;
       if ((t1.length * fSize1 * 0.58) > maxTeacherW) {
         t1 = t1.slice(0, Math.floor(maxTeacherW / (fSize1 * 0.58)) - 1) + '…';
       }
@@ -1254,33 +1254,33 @@ function buildCardSvg(lesson, baseX, baseY, span, cellW, colorSet) {
         t2 = t2.slice(0, Math.floor(maxTeacherW / (fSize2 * 0.58)) - 1) + '…';
       }
 
-      topZoneY = cardY + 68;
+      topZoneY = cardY + 44;
       teacherSvg = `
-        <text x="${cardX + cardW - 20}" y="${cardY + 24}"
+        <text x="${cardX + cardW - 13}" y="${cardY + 16}"
               font-size="${fSize1}" font-weight="800" text-anchor="end" dominant-baseline="central"
               fill="${colorSet.accent}">${escapeXml(t1)}</text>
-        <text x="${cardX + cardW - 20}" y="${cardY + 54}"
+        <text x="${cardX + cardW - 13}" y="${cardY + 35}"
               font-size="${fSize2}" font-weight="800" text-anchor="end" dominant-baseline="central"
               fill="${colorSet.accent}">${escapeXml(t2)}</text>
       `;
     }
   }
 
-  const availableH = bannerY - topZoneY - 14;
+  const availableH = bannerY - topZoneY - 9;
 
   // Dynamic height guard (Bug 29 fix): prevent subject lines from clipping into bottom room banner
   let effectiveFSize = fSize;
   let lineHeight = Math.round(effectiveFSize * 1.18);
   let totalTextH = subjLines.length * lineHeight;
 
-  while (totalTextH > availableH - 8 && effectiveFSize > 24) {
-    effectiveFSize -= 2;
+  while (totalTextH > availableH - 5 && effectiveFSize > 16) {
+    effectiveFSize -= 1;
     lineHeight = Math.round(effectiveFSize * 1.18);
     totalTextH = subjLines.length * lineHeight;
   }
 
   let safeSubjLines = [...subjLines];
-  while (safeSubjLines.length * lineHeight > availableH - 8 && safeSubjLines.length > 1) {
+  while (safeSubjLines.length * lineHeight > availableH - 5 && safeSubjLines.length > 1) {
     safeSubjLines.pop();
     safeSubjLines[safeSubjLines.length - 1] = safeSubjLines[safeSubjLines.length - 1].replace(/[.,;: ]+$/, '') + '…';
   }
@@ -1291,12 +1291,12 @@ function buildCardSvg(lesson, baseX, baseY, span, cellW, colorSet) {
   return `
     <g>
       <!-- Card Base -->
-      <rect x="${cardX}" y="${cardY}" width="${cardW}" height="${cardH}" rx="22" ry="22"
-            fill="${colorSet.bg}" stroke="${colorSet.border}" stroke-width="2.5"></rect>
+      <rect x="${cardX}" y="${cardY}" width="${cardW}" height="${cardH}" rx="14" ry="14"
+            fill="${colorSet.bg}" stroke="${colorSet.border}" stroke-width="1.8"></rect>
 
       <!-- Lesson Format Badge (Priority #3 - Senior Ultra-Visible Pill) -->
-      <rect x="${cardX + 20}" y="${cardY + 16}" width="${tagW}" height="${tagH}" rx="14" fill="${colorSet.tagBg}"></rect>
-      <text x="${cardX + 20 + tagW / 2}" y="${cardY + 16 + tagH / 2 + 1}"
+      <rect x="${cardX + 13}" y="${cardY + 10}" width="${tagW}" height="${tagH}" rx="9" fill="${colorSet.tagBg}"></rect>
+      <text x="${cardX + 13 + tagW / 2}" y="${cardY + 10 + tagH / 2 + 1}"
             font-size="${tagFontSize}" font-weight="900" letter-spacing="${tagLetterSpacing}"
             text-anchor="middle" dominant-baseline="central" fill="${colorSet.tagText}">${tagLabel}</text>
 
@@ -1304,7 +1304,7 @@ function buildCardSvg(lesson, baseX, baseY, span, cellW, colorSet) {
       ${teacherSvg}
 
       <!-- Subject Title (Priority #2) -->
-      <g transform="translate(${cardX + 24}, 0)">
+      <g transform="translate(${cardX + 16}, 0)">
         ${safeSubjLines.map((l, idx) => `
           <text x="0" y="${textStartY + idx * lineHeight}"
                 font-size="${effectiveFSize}" font-weight="900"
@@ -1315,10 +1315,10 @@ function buildCardSvg(lesson, baseX, baseY, span, cellW, colorSet) {
       <!-- Signature Full-Width Bottom Banner: ROOM NUMBER (Priority #1) -->
       <path d="M ${cardX} ${bannerY}
                L ${cardX + cardW} ${bannerY}
-               L ${cardX + cardW} ${cardY + cardH - 22}
-               A 22 22 0 0 1 ${cardX + cardW - 22} ${cardY + cardH}
-               L ${cardX + 22} ${cardY + cardH}
-               A 22 22 0 0 1 ${cardX} ${cardY + cardH - 22}
+               L ${cardX + cardW} ${cardY + cardH - 14}
+               A 14 14 0 0 1 ${cardX + cardW - 14} ${cardY + cardH}
+               L ${cardX + 14} ${cardY + cardH}
+               A 14 14 0 0 1 ${cardX} ${cardY + cardH - 14}
                Z"
              fill="${colorSet.roomBg}"></path>
 
@@ -1341,13 +1341,13 @@ async function generateScheduleImage(className, schedule, themeName = 'dark', op
 
   if (numRows === 0) throw new Error("Jadval bo'sh");
 
-  // Guaranteed minimum width per period so evening groups (periods 6-8) are never squished
-  const TARGET_MIN_CELL_W = 540;
-  const CONTENT_W = Math.max(2740, maxPeriod * TARGET_MIN_CELL_W);
+  // Guaranteed minimum width per period at crisp 1080p scale (~1920px base width)
+  const TARGET_MIN_CELL_W = 350;
+  const CONTENT_W = Math.max(1770, maxPeriod * TARGET_MIN_CELL_W);
   const cellW     = CONTENT_W / maxPeriod;
   const SVG_W     = DAY_W + CONTENT_W;
   const gridY     = TITLE_H + HDR_H;
-  const svgH      = gridY + numRows * CELL_H + 40;
+  const svgH      = gridY + numRows * CELL_H + 26;
 
   const subjectClusterMap = clusterSubjects(schedule);
   const palettes = themeConfig.palettes;
@@ -1379,13 +1379,13 @@ async function generateScheduleImage(className, schedule, themeName = 'dark', op
     const midX = bx + cellW / 2;
 
     if (i > 0) {
-      headerHtml += `<line x1="${bx}" y1="${TITLE_H}" x2="${bx}" y2="${gridY}" stroke="${themeConfig.borderDivider}" stroke-width="2"></line>`;
+      headerHtml += `<line x1="${bx}" y1="${TITLE_H}" x2="${bx}" y2="${gridY}" stroke="${themeConfig.borderDivider}" stroke-width="1.5"></line>`;
     }
 
-    const cy = TITLE_H + 70;
-    headerHtml += `<circle cx="${midX}" cy="${cy}" r="44" fill="${themeConfig.badgeBg}"></circle>`;
-    headerHtml += `<text font-size="52" font-weight="900" text-anchor="middle" dominant-baseline="central" x="${midX}" y="${cy + 1}" fill="${themeConfig.badgeText}">${i + 1}</text>`;
-    headerHtml += `<text font-size="38" font-weight="700" text-anchor="middle" dominant-baseline="auto" x="${midX}" y="${TITLE_H + HDR_H - 26}" fill="${themeConfig.timeColor}">${TIMES[i]}</text>`;
+    const cy = TITLE_H + 46;
+    headerHtml += `<circle cx="${midX}" cy="${cy}" r="29" fill="${themeConfig.badgeBg}"></circle>`;
+    headerHtml += `<text font-size="34" font-weight="900" text-anchor="middle" dominant-baseline="central" x="${midX}" y="${cy + 1}" fill="${themeConfig.badgeText}">${i + 1}</text>`;
+    headerHtml += `<text font-size="25" font-weight="700" text-anchor="middle" dominant-baseline="auto" x="${midX}" y="${TITLE_H + HDR_H - 17}" fill="${themeConfig.timeColor}">${TIMES[i]}</text>`;
   }
 
   // Day labels
@@ -1395,12 +1395,12 @@ async function generateScheduleImage(className, schedule, themeName = 'dark', op
     const midY = by + CELL_H / 2;
 
     if (rowIdx > 0) {
-      dayLabelsHtml += `<line x1="0" y1="${by}" x2="${SVG_W}" y2="${by}" stroke="${themeConfig.borderDivider}" stroke-width="2"></line>`;
+      dayLabelsHtml += `<line x1="0" y1="${by}" x2="${SVG_W}" y2="${by}" stroke="${themeConfig.borderDivider}" stroke-width="1.5"></line>`;
     }
 
     const dotColors = ['#3B82F6', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6', '#06B6D4'];
-    dayLabelsHtml += `<circle cx="36" cy="${midY}" r="14" fill="${dotColors[dayIdx]}"></circle>`;
-    dayLabelsHtml += `<text font-size="58" font-weight="900" text-anchor="middle" dominant-baseline="central" x="${DAY_W / 2 + 16}" y="${midY}" fill="${themeConfig.dayTextColor}">${DAY_NAMES[dayIdx]}</text>`;
+    dayLabelsHtml += `<circle cx="24" cy="${midY}" r="9" fill="${dotColors[dayIdx]}"></circle>`;
+    dayLabelsHtml += `<text font-size="38" font-weight="900" text-anchor="middle" dominant-baseline="central" x="${DAY_W / 2 + 10}" y="${midY}" fill="${themeConfig.dayTextColor}">${DAY_NAMES[dayIdx]}</text>`;
   });
 
   // Zebra column stripes
@@ -1476,21 +1476,21 @@ async function generateScheduleImage(className, schedule, themeName = 'dark', op
   <rect x="0" y="${TITLE_H}" width="${DAY_W}" height="${HDR_H + numRows * CELL_H}" fill="${themeConfig.isLight ? '#FFFFFF' : '#0B0F19'}"></rect>
 
   <rect x="0" y="0" width="${SVG_W}" height="${TITLE_H}" fill="${themeConfig.titleBarBg}"></rect>
-  <rect x="0" y="0" width="14" height="${TITLE_H}" fill="${themeConfig.titleAccentBar}"></rect>
+  <rect x="0" y="0" width="9" height="${TITLE_H}" fill="${themeConfig.titleAccentBar}"></rect>
 
-  <text font-size="104" font-weight="900" letter-spacing="3px"
+  <text font-size="68" font-weight="900" letter-spacing="2px"
         text-anchor="middle" dominant-baseline="central"
         x="${SVG_W / 2}" y="${TITLE_H / 2}" fill="${themeConfig.titleTextColor}">${escapeXml(displayGroupName)}</text>
 
   ${headerHtml}
   ${dayLabelsHtml}
 
-  <line x1="${DAY_W}" y1="${TITLE_H}" x2="${DAY_W}" y2="${svgH}" stroke="${themeConfig.borderDivider}" stroke-width="3"></line>
-  <line x1="0" y1="${gridY}" x2="${SVG_W}" y2="${gridY}" stroke="${themeConfig.borderDivider}" stroke-width="3"></line>
+  <line x1="${DAY_W}" y1="${TITLE_H}" x2="${DAY_W}" y2="${svgH}" stroke="${themeConfig.borderDivider}" stroke-width="2"></line>
+  <line x1="0" y1="${gridY}" x2="${SVG_W}" y2="${gridY}" stroke="${themeConfig.borderDivider}" stroke-width="2"></line>
 
   ${cardsHtml}
 
-  <rect x="0" y="0" width="${SVG_W}" height="${svgH}" fill="none" stroke="${themeConfig.borderDivider}" stroke-width="4"></rect>
+  <rect x="0" y="0" width="${SVG_W}" height="${svgH}" fill="none" stroke="${themeConfig.borderDivider}" stroke-width="3"></rect>
 </svg>
   `;
 

@@ -1,0 +1,1528 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dars Jadvali UI/UX Dizayn Tahlili va Konsepsiya Namunalari — BHA-51k/24</title>
+  <style>
+    :root {
+      --bg-page: #050811;
+      --bg-surface: #0D1322;
+      --bg-surface-2: #131B2E;
+      --border-subtle: #1E293B;
+      --text-primary: #F8FAFC;
+      --text-secondary: #94A3B8;
+      --accent: #38BDF8;
+      --accent-2: #22C55E;
+      --warn: #F59E0B;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg-page);
+      color: var(--text-primary);
+      line-height: 1.55;
+      padding: 28px 20px 64px;
+    }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+    }
+
+    /* Top Showcase Hero */
+    .hero {
+      background: linear-gradient(135deg, #0F172A 0%, #111827 65%, #0C1B33 100%);
+      border: 1px solid #1E293B;
+      border-left: 5px solid var(--accent);
+      border-radius: 16px;
+      padding: 28px 32px;
+      margin-bottom: 24px;
+    }
+
+    .hero-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(56, 189, 248, 0.14);
+      color: #7DD3FC;
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      margin-bottom: 12px;
+    }
+
+    .hero h1 {
+      font-size: clamp(22px, 3vw, 30px);
+      font-weight: 800;
+      margin-bottom: 8px;
+      letter-spacing: -0.02em;
+    }
+
+    .hero p {
+      color: var(--text-secondary);
+      font-size: 15px;
+      max-width: 900px;
+    }
+
+    .stats-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin-top: 20px;
+    }
+
+    .stat-pill {
+      background: rgba(15, 23, 42, 0.8);
+      border: 1px solid #1E293B;
+      border-radius: 12px;
+      padding: 12px 16px;
+    }
+
+    .stat-pill .label {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+
+    .stat-pill .value {
+      font-size: 16px;
+      font-weight: 800;
+      color: #FFFFFF;
+    }
+
+    .stat-pill .value span {
+      color: var(--accent);
+    }
+
+    /* Filter Navigation */
+    .nav-bar {
+      position: sticky;
+      top: 12px;
+      z-index: 50;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      background: rgba(13, 19, 34, 0.9);
+      backdrop-filter: blur(10px);
+      border: 1px solid #1E293B;
+      border-radius: 14px;
+      padding: 10px 12px;
+      margin-bottom: 28px;
+    }
+
+    .nav-btn {
+      background: transparent;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .nav-btn:hover {
+      color: #FFFFFF;
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    .nav-btn.active {
+      background: var(--accent);
+      color: #082F49;
+      border-color: var(--accent);
+    }
+
+    /* Section wrapper */
+    .section-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 18px;
+      padding: 24px;
+      margin-bottom: 28px;
+    }
+
+    .section-card.hidden {
+      display: none;
+    }
+
+    .sec-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+
+    .sec-title-wrap h2 {
+      font-size: 20px;
+      font-weight: 800;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .sec-title-wrap p {
+      color: var(--text-secondary);
+      font-size: 14px;
+    }
+
+    .tag-score {
+      font-size: 12px;
+      font-weight: 800;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15);
+      color: #38BDF8;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+
+    .tag-score.pro {
+      background: rgba(34, 197, 94, 0.15);
+      color: #4ADE80;
+      border-color: rgba(34, 197, 94, 0.35);
+    }
+
+    .tag-score.current {
+      background: rgba(245, 158, 11, 0.15);
+      color: #FBBF24;
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    .pros-cons {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+      margin-top: 18px;
+    }
+
+    .note-box {
+      background: #0A101D;
+      border: 1px solid #1E293B;
+      border-radius: 12px;
+      padding: 14px 16px;
+      font-size: 13px;
+    }
+
+    .note-box h4 {
+      font-size: 13px;
+      font-weight: 800;
+      margin-bottom: 8px;
+      color: #FFFFFF;
+    }
+
+    .note-box ul {
+      padding-left: 18px;
+      color: var(--text-secondary);
+    }
+
+    .note-box li {
+      margin-bottom: 4px;
+    }
+
+    /* Canvas Scroll Frame for 16:9 boards */
+    .board-scroll {
+      overflow-x: auto;
+      border-radius: 14px;
+      border: 1px solid #1E293B;
+      background: #060913;
+    }
+
+    /* =====================================================================
+       0. HOZIRGI DIZAYN (imageService.js - 1080p Fresh Slate Dark Replica)
+       ===================================================================== */
+    .cur-board {
+      min-width: 1020px;
+      background: #0B0F19;
+      border: 2px solid #1E293B;
+      border-radius: 12px;
+      overflow: hidden;
+      font-family: var(--font-sans);
+    }
+
+    .cur-titlebar {
+      background: #111827;
+      height: 68px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      border-bottom: 1px solid #1E293B;
+    }
+
+    .cur-titlebar::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 6px;
+      background: #38BDF8;
+    }
+
+    .cur-titlebar span {
+      font-size: 32px;
+      font-weight: 900;
+      letter-spacing: 1.5px;
+      color: #FFFFFF;
+    }
+
+    .cur-grid {
+      display: grid;
+      grid-template-columns: 92px repeat(5, minmax(180px, 1fr));
+    }
+
+    .cur-hdr-corner {
+      background: #0B0F19;
+      border-right: 1.5px solid #1E293B;
+      border-bottom: 1.5px solid #1E293B;
+    }
+
+    .cur-hdr-cell {
+      padding: 10px 8px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      border-right: 1px solid #1E293B;
+      border-bottom: 1.5px solid #1E293B;
+    }
+
+    .cur-hdr-cell:nth-child(even) { background: #0F172A; }
+    .cur-hdr-cell:nth-child(odd) { background: #141E33; }
+
+    .cur-period-circle {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: #38BDF8;
+      color: #082F49;
+      font-size: 17px;
+      font-weight: 900;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .cur-period-time {
+      font-size: 13px;
+      font-weight: 700;
+      color: #F1F5F9;
+    }
+
+    .cur-day-cell {
+      background: #0B0F19;
+      border-right: 1.5px solid #1E293B;
+      border-bottom: 1px solid #1E293B;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 120px;
+      font-size: 20px;
+      font-weight: 900;
+      color: #FFFFFF;
+    }
+
+    .cur-day-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+    }
+
+    .cur-slot {
+      padding: 6px;
+      border-bottom: 1px solid #1E293B;
+      display: flex;
+      min-height: 120px;
+    }
+
+    .cur-slot.col-odd { background: #0F172A; }
+    .cur-slot.col-even { background: #141E33; }
+    .cur-slot.span-2 { grid-column: span 2; background: linear-gradient(90deg, #141E33 50%, #0F172A 50%); }
+
+    .cur-card {
+      width: 100%;
+      border-radius: 10px;
+      border: 1.5px solid var(--c-border);
+      background: var(--c-bg);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+    }
+
+    .cur-card-top {
+      padding: 7px 9px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .cur-badge {
+      background: var(--c-tag-bg);
+      color: var(--c-tag-text);
+      font-size: 9px;
+      font-weight: 900;
+      letter-spacing: 0.5px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+
+    .cur-teacher {
+      color: var(--c-accent);
+      font-size: 11px;
+      font-weight: 800;
+      white-space: nowrap;
+    }
+
+    .cur-subj {
+      padding: 6px 10px;
+      font-size: 14px;
+      font-weight: 900;
+      color: #FFFFFF;
+      line-height: 1.18;
+    }
+
+    .cur-room-banner {
+      background: var(--c-room-bg);
+      color: var(--c-room-text);
+      text-align: center;
+      font-size: 15px;
+      font-weight: 900;
+      letter-spacing: 0.7px;
+      padding: 5px 8px;
+    }
+
+    /* =====================================================================
+       1. KONSEPSIYA 1: PRO MINIMALIST DARK (Instant Glance)
+       ===================================================================== */
+    .c1-board {
+      min-width: 1020px;
+      background: #090D16;
+      border-radius: 14px;
+      padding: 18px 20px 20px;
+      border: 1px solid #1E293B;
+    }
+
+    .c1-topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+      gap: 16px;
+    }
+
+    .c1-title-group h3 {
+      font-size: 24px;
+      font-weight: 900;
+      color: #FFFFFF;
+      letter-spacing: -0.02em;
+    }
+
+    .c1-title-group span {
+      font-size: 12px;
+      color: #94A3B8;
+      font-weight: 600;
+    }
+
+    .c1-legend {
+      display: flex;
+      gap: 14px;
+      background: #111827;
+      border: 1px solid #1F2937;
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #E2E8F0;
+    }
+
+    .c1-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+    .c1-grid {
+      display: grid;
+      grid-template-columns: 78px repeat(5, minmax(175px, 1fr));
+      gap: 8px;
+    }
+
+    .c1-col-hdr {
+      background: #111827;
+      border: 1px solid #1F2937;
+      border-radius: 10px;
+      padding: 8px 10px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 800;
+      color: #E2E8F0;
+    }
+
+    .c1-col-hdr span { color: #38BDF8; }
+
+    .c1-day {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      font-weight: 800;
+      color: #CBD5E1;
+      background: rgba(17, 24, 39, 0.55);
+      border-radius: 10px;
+    }
+
+    .c1-empty {
+      border: 1px dashed #1E293B;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.28);
+      min-height: 98px;
+    }
+
+    .c1-card {
+      background: #111827;
+      border: 1px solid #1F2937;
+      border-left: 4px solid var(--accent-stripe);
+      border-radius: 10px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 98px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+    }
+
+    .c1-card.span-2 { grid-column: span 2; }
+
+    .c1-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .c1-room-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: var(--pill-bg);
+      color: var(--pill-fg);
+      font-size: 12px;
+      font-weight: 900;
+      padding: 3px 9px;
+      border-radius: 7px;
+      letter-spacing: 0.3px;
+    }
+
+    .c1-type-mini {
+      font-size: 10px;
+      font-weight: 700;
+      color: #94A3B8;
+      background: rgba(255, 255, 255, 0.05);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+
+    .c1-subj {
+      font-size: 14px;
+      font-weight: 800;
+      color: #F8FAFC;
+      line-height: 1.22;
+      margin: 7px 0 4px;
+    }
+
+    .c1-teacher {
+      font-size: 11px;
+      font-weight: 600;
+      color: #64748B;
+    }
+
+    /* =====================================================================
+       2. KONSEPSIYA 2: CLEAN EDITORIAL DAYLIGHT (High Contrast Light)
+       ===================================================================== */
+    .c2-board {
+      min-width: 1020px;
+      background: #F8FAFC;
+      color: #0F172A;
+      border-radius: 14px;
+      padding: 18px 20px 20px;
+      border: 1px solid #CBD5E1;
+    }
+
+    .c2-topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid #E2E8F0;
+    }
+
+    .c2-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .c2-group-pill {
+      background: #0F172A;
+      color: #FFFFFF;
+      font-size: 16px;
+      font-weight: 900;
+      padding: 6px 14px;
+      border-radius: 10px;
+    }
+
+    .c2-meta {
+      font-size: 13px;
+      font-weight: 600;
+      color: #64748B;
+    }
+
+    .c2-legend {
+      display: flex;
+      gap: 14px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #334155;
+    }
+
+    .c2-grid {
+      display: grid;
+      grid-template-columns: 92px repeat(5, minmax(175px, 1fr));
+      gap: 8px;
+    }
+
+    .c2-col-hdr {
+      text-align: center;
+      font-size: 12px;
+      font-weight: 800;
+      color: #334155;
+      padding: 6px 4px;
+      background: #EEF2F6;
+      border-radius: 8px;
+    }
+
+    .c2-day {
+      display: flex;
+      align-items: center;
+      padding-left: 10px;
+      font-size: 14px;
+      font-weight: 800;
+      color: #1E293B;
+    }
+
+    .c2-empty {
+      background: rgba(226, 232, 240, 0.35);
+      border-radius: 10px;
+      min-height: 94px;
+    }
+
+    .c2-card {
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-left: 5px solid var(--l-stripe);
+      border-radius: 10px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 94px;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+    }
+
+    .c2-card.span-2 { grid-column: span 2; }
+
+    .c2-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 6px;
+    }
+
+    .c2-subj {
+      font-size: 13.5px;
+      font-weight: 800;
+      color: #0F172A;
+      line-height: 1.22;
+    }
+
+    .c2-type {
+      font-size: 9px;
+      font-weight: 800;
+      color: #475569;
+      background: #F1F5F9;
+      padding: 2px 6px;
+      border-radius: 5px;
+      white-space: nowrap;
+    }
+
+    .c2-bottom {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .c2-teacher {
+      font-size: 11px;
+      font-weight: 600;
+      color: #64748B;
+    }
+
+    .c2-room {
+      background: var(--l-pill);
+      color: #FFFFFF;
+      font-size: 11.5px;
+      font-weight: 900;
+      padding: 3px 9px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    /* =====================================================================
+       3. KONSEPSIYA 3: VERTICAL TELEGRAM MOBILE DIGEST (9:16 Portrait)
+       ===================================================================== */
+    .c3-stage {
+      display: flex;
+      justify-content: center;
+      background: #060913;
+      border: 1px solid #1E293B;
+      border-radius: 14px;
+      padding: 22px 12px;
+    }
+
+    .c3-phone {
+      width: 100%;
+      max-width: 440px;
+      background: #0B0F19;
+      border: 1px solid #1E293B;
+      border-radius: 18px;
+      padding: 16px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+
+    .c3-header {
+      background: #111827;
+      border: 1px solid #1E293B;
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+
+    .c3-header h3 { font-size: 20px; font-weight: 900; color: #FFFFFF; }
+    .c3-header small { font-size: 12px; color: #94A3B8; display: block; }
+
+    .c3-summary-pill {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7DD3FC;
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      font-size: 11.5px;
+      font-weight: 800;
+      padding: 5px 10px;
+      border-radius: 999px;
+    }
+
+    .c3-day-card {
+      background: #111827;
+      border: 1px solid #1F2937;
+      border-radius: 12px;
+      overflow: hidden;
+      margin-bottom: 10px;
+    }
+
+    .c3-day-hdr {
+      padding: 7px 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 900;
+      letter-spacing: 0.6px;
+      color: #FFFFFF;
+      background: var(--d-hdr);
+    }
+
+    .c3-row {
+      display: grid;
+      grid-template-columns: 78px 1fr auto;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      border-top: 1px solid #1F2937;
+    }
+
+    .c3-time {
+      font-size: 11px;
+      font-weight: 700;
+      color: #94A3B8;
+      line-height: 1.25;
+    }
+
+    .c3-time b {
+      color: #E2E8F0;
+      display: block;
+      font-size: 12px;
+    }
+
+    .c3-info strong {
+      display: block;
+      font-size: 13.5px;
+      font-weight: 800;
+      color: #F8FAFC;
+      line-height: 1.2;
+    }
+
+    .c3-info span {
+      font-size: 11px;
+      color: #94A3B8;
+    }
+
+    .c3-room {
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      color: #7DD3FC;
+      font-size: 12px;
+      font-weight: 900;
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .c3-walk {
+      background: rgba(245, 158, 11, 0.1);
+      border-top: 1px dashed rgba(245, 158, 11, 0.25);
+      color: #FBBF24;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 12px;
+      text-align: center;
+    }
+
+    /* Comparison Matrix Table */
+    .cmp-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    .cmp-table th, .cmp-table td {
+      padding: 12px 14px;
+      text-align: left;
+      border-bottom: 1px solid #1E293B;
+    }
+
+    .cmp-table th {
+      background: #0A101D;
+      color: #CBD5E1;
+      font-weight: 800;
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+
+    .cmp-table td {
+      color: #94A3B8;
+    }
+
+    .cmp-table td strong {
+      color: #F8FAFC;
+    }
+
+    .footer-note {
+      text-align: center;
+      color: #64748B;
+      font-size: 12.5px;
+      margin-top: 18px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- HERO -->
+    <header class="hero">
+      <div class="hero-badge">🎨 QUIZ BOT NODE.JS · DARS JADVALI UI/UX VITRINASI</div>
+      <h1>Hozirgi 1080p Jadval Dizayni va 3 ta Yangi Konsepsiya</h1>
+      <p>
+        Ushbu sahifada joriy <code>src/services/imageService.js</code> (1080p optimizatsiyadan keyingi ko‘rinish) hamda
+        telefonda bir qarashda (0.5 soniyada) eng kerakli ma’lumot — <strong>Xona, Fan, Vaqt va Bino o‘tishi</strong>ni
+        oson o‘qishga qaratilgan 3 ta professional UX/UI konsepsiya jonli holatda taqqoslangan.
+      </p>
+      <div class="stats-strip">
+        <div class="stat-pill">
+          <div class="label">1080p Kenglik (5 para)</div>
+          <div class="value"><span>1920 px</span> (avval 2970 px)</div>
+        </div>
+        <div class="stat-pill">
+          <div class="label">Piksel hajmi tejalishi</div>
+          <div class="value"><span>~58% kam</span> (2.4x yengil)</div>
+        </div>
+        <div class="stat-pill">
+          <div class="label">Asosiy UX maqsad</div>
+          <div class="value"><span>0.5s</span> da xona &amp; fan ko‘rish</div>
+        </div>
+        <div class="stat-pill">
+          <div class="label">Namuna guruhi</div>
+          <div class="value"><span>BHA-51k/24</span> (5 kun)</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- FILTER TABS -->
+    <nav class="nav-bar" aria-label="Dizayn bo'limlari">
+      <button class="nav-btn active" onclick="filterSection('all', this)">Barchasi (4 ta dizayn)</button>
+      <button class="nav-btn" onclick="filterSection('sec-current', this)">0. Hozirgi Dizayn (1080p)</button>
+      <button class="nav-btn" onclick="filterSection('sec-c1', this)">1. Pro Minimalist Dark</button>
+      <button class="nav-btn" onclick="filterSection('sec-c2', this)">2. Clean Editorial Light</button>
+      <button class="nav-btn" onclick="filterSection('sec-c3', this)">3. Mobil Portret (9:16)</button>
+      <button class="nav-btn" onclick="filterSection('sec-cmp', this)">📊 Taqqoslash &amp; Tavsiya</button>
+    </nav>
+
+    <!-- SECTION 0: CURRENT DESIGN -->
+    <section id="sec-current" class="section-card">
+      <div class="sec-header">
+        <div class="sec-title-wrap">
+          <h2>0. Hozirgi Yangilangan Dizayn (<code>Fresh Slate Dark · 1080p</code>) <span class="tag-score current">Baho: 7 / 10</span></h2>
+          <p><code>imageService.js</code> dagi amaldagi rang palitralari, pastki to‘liq enli xona banneri va yuqori format badjlari bilan.</p>
+        </div>
+      </div>
+
+      <div class="board-scroll">
+        <div class="cur-board">
+          <div class="cur-titlebar"><span>BHA-51k/24</span></div>
+          <div class="cur-grid">
+            <div class="cur-hdr-corner"></div>
+            <div class="cur-hdr-cell"><div class="cur-period-circle">1</div><div class="cur-period-time">08:00–09:20</div></div>
+            <div class="cur-hdr-cell"><div class="cur-period-circle">2</div><div class="cur-period-time">09:30–10:50</div></div>
+            <div class="cur-hdr-cell"><div class="cur-period-circle">3</div><div class="cur-period-time">11:00–12:20</div></div>
+            <div class="cur-hdr-cell"><div class="cur-period-circle">4</div><div class="cur-period-time">13:00–14:20</div></div>
+            <div class="cur-hdr-cell"><div class="cur-period-circle">5</div><div class="cur-period-time">14:30–15:50</div></div>
+
+            <!-- DUSH -->
+            <div class="cur-day-cell"><span class="cur-day-dot" style="background:#3B82F6"></span>Dush</div>
+            <div class="cur-slot col-odd">
+              <div class="cur-card" style="--c-bg:#081730;--c-border:#2563EB;--c-accent:#93C5FD;--c-tag-bg:#1D4ED8;--c-tag-text:#FFF;--c-room-bg:#1D4ED8;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">MA'RUZA</span><span class="cur-teacher">Karimov A.</span></div>
+                <div class="cur-subj">Korporativ boshqaruv</div>
+                <div class="cur-room-banner">4/204</div>
+              </div>
+            </div>
+            <div class="cur-slot col-even">
+              <div class="cur-card" style="--c-bg:#0D4230;--c-border:#34D399;--c-accent:#A7F3D0;--c-tag-bg:#34D399;--c-tag-text:#022C22;--c-room-bg:#34D399;--c-room-text:#022C22">
+                <div class="cur-card-top"><span class="cur-badge">SEMINAR</span><span class="cur-teacher">Alimova D.</span></div>
+                <div class="cur-subj">Moliyaviy hisob</div>
+                <div class="cur-room-banner">A-301</div>
+              </div>
+            </div>
+            <div class="cur-slot col-odd"></div>
+            <div class="cur-slot col-even">
+              <div class="cur-card" style="--c-bg:#181A3D;--c-border:#818CF8;--c-accent:#C7D2FE;--c-tag-bg:#818CF8;--c-tag-text:#0F172A;--c-room-bg:#4F46E5;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">AMALIY</span><span class="cur-teacher">Tursunov B.</span></div>
+                <div class="cur-subj">Iqtisodiy tahlil</div>
+                <div class="cur-room-banner">2-108</div>
+              </div>
+            </div>
+            <div class="cur-slot col-odd"></div>
+
+            <!-- SESH -->
+            <div class="cur-day-cell"><span class="cur-day-dot" style="background:#10B981"></span>Sesh</div>
+            <div class="cur-slot col-odd"></div>
+            <div class="cur-slot col-even">
+              <div class="cur-card" style="--c-bg:#2B1705;--c-border:#D97706;--c-accent:#FDE68A;--c-tag-bg:#B45309;--c-tag-text:#FFF;--c-room-bg:#B45309;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">MA'RUZA</span><span class="cur-teacher">Nazarov S.</span></div>
+                <div class="cur-subj">Ekonometrika</div>
+                <div class="cur-room-banner">3/412</div>
+              </div>
+            </div>
+            <div class="cur-slot col-odd">
+              <div class="cur-card" style="--c-bg:#0A2540;--c-border:#00F2FE;--c-accent:#67E8F9;--c-tag-bg:#00F2FE;--c-tag-text:#082F49;--c-room-bg:#0284C7;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">LABORATORIYA</span><span class="cur-teacher">Nazarov S.</span></div>
+                <div class="cur-subj">Statistika</div>
+                <div class="cur-room-banner">2-108</div>
+              </div>
+            </div>
+            <div class="cur-slot col-even"></div>
+            <div class="cur-slot col-odd">
+              <div class="cur-card" style="--c-bg:#122B54;--c-border:#38BDF8;--c-accent:#BAE6FD;--c-tag-bg:#38BDF8;--c-tag-text:#082F49;--c-room-bg:#38BDF8;--c-room-text:#082F49">
+                <div class="cur-card-top"><span class="cur-badge">SEMINAR</span><span class="cur-teacher">Karimov A.</span></div>
+                <div class="cur-subj">Korporativ boshqaruv</div>
+                <div class="cur-room-banner">4/204</div>
+              </div>
+            </div>
+
+            <!-- CHOR -->
+            <div class="cur-day-cell"><span class="cur-day-dot" style="background:#F59E0B"></span>Chor</div>
+            <div class="cur-slot col-odd">
+              <div class="cur-card" style="--c-bg:#153610;--c-border:#84CC16;--c-accent:#BEF264;--c-tag-bg:#84CC16;--c-tag-text:#14532D;--c-room-bg:#65A30D;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">AMALIY</span><span class="cur-teacher">Alimova D.</span></div>
+                <div class="cur-subj">Moliyaviy hisob</div>
+                <div class="cur-room-banner">A-301</div>
+              </div>
+            </div>
+            <div class="cur-slot span-2">
+              <div class="cur-card" style="--c-bg:#181A3D;--c-border:#818CF8;--c-accent:#C7D2FE;--c-tag-bg:#818CF8;--c-tag-text:#0F172A;--c-room-bg:#4F46E5;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">AMALIY</span><span class="cur-teacher">Saidov B.</span></div>
+                <div class="cur-subj">Jismoniy madaniyat</div>
+                <div class="cur-room-banner">SPORTZAL</div>
+              </div>
+            </div>
+            <div class="cur-slot col-even">
+              <div class="cur-card" style="--c-bg:#081730;--c-border:#2563EB;--c-accent:#93C5FD;--c-tag-bg:#1D4ED8;--c-tag-text:#FFF;--c-room-bg:#1D4ED8;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">MA'RUZA</span><span class="cur-teacher">Tursunov B.</span></div>
+                <div class="cur-subj">Iqtisodiy tahlil</div>
+                <div class="cur-room-banner">3/412</div>
+              </div>
+            </div>
+            <div class="cur-slot col-odd"></div>
+
+            <!-- PAY -->
+            <div class="cur-day-cell"><span class="cur-day-dot" style="background:#EF4444"></span>Pay</div>
+            <div class="cur-slot col-odd">
+              <div class="cur-card" style="--c-bg:#042D2B;--c-border:#14B8A6;--c-accent:#5EEAD4;--c-tag-bg:#14B8A6;--c-tag-text:#042F2E;--c-room-bg:#0D9488;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">LABORATORIYA</span><span class="cur-teacher">Nazarov S.</span></div>
+                <div class="cur-subj">Ekonometrika</div>
+                <div class="cur-room-banner">2-108</div>
+              </div>
+            </div>
+            <div class="cur-slot col-even"></div>
+            <div class="cur-slot col-odd">
+              <div class="cur-card" style="--c-bg:#042217;--c-border:#059669;--c-accent:#6EE7B7;--c-tag-bg:#047857;--c-tag-text:#FFF;--c-room-bg:#047857;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">MA'RUZA</span><span class="cur-teacher">Yusupova Z.</span></div>
+                <div class="cur-subj">Audit asoslari</div>
+                <div class="cur-room-banner">4/204</div>
+              </div>
+            </div>
+            <div class="cur-slot col-even">
+              <div class="cur-card" style="--c-bg:#122B54;--c-border:#38BDF8;--c-accent:#BAE6FD;--c-tag-bg:#38BDF8;--c-tag-text:#082F49;--c-room-bg:#38BDF8;--c-room-text:#082F49">
+                <div class="cur-card-top"><span class="cur-badge">SEMINAR</span><span class="cur-teacher">Alimova D.</span></div>
+                <div class="cur-subj">Moliyaviy hisob</div>
+                <div class="cur-room-banner">A-301</div>
+              </div>
+            </div>
+            <div class="cur-slot col-odd"></div>
+
+            <!-- JUMA -->
+            <div class="cur-day-cell"><span class="cur-day-dot" style="background:#8B5CF6"></span>Juma</div>
+            <div class="cur-slot col-odd"></div>
+            <div class="cur-slot col-even">
+              <div class="cur-card" style="--c-bg:#181A3D;--c-border:#818CF8;--c-accent:#C7D2FE;--c-tag-bg:#818CF8;--c-tag-text:#0F172A;--c-room-bg:#4F46E5;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">AMALIY</span><span class="cur-teacher">Karimov A.</span></div>
+                <div class="cur-subj">Korporativ boshqaruv</div>
+                <div class="cur-room-banner">3/412</div>
+              </div>
+            </div>
+            <div class="cur-slot col-odd">
+              <div class="cur-card" style="--c-bg:#0D4230;--c-border:#34D399;--c-accent:#A7F3D0;--c-tag-bg:#34D399;--c-tag-text:#022C22;--c-room-bg:#34D399;--c-room-text:#022C22">
+                <div class="cur-card-top"><span class="cur-badge">SEMINAR</span><span class="cur-teacher">Nazarov S.</span></div>
+                <div class="cur-subj">Ekonometrika</div>
+                <div class="cur-room-banner">4/204</div>
+              </div>
+            </div>
+            <div class="cur-slot col-even"></div>
+            <div class="cur-slot col-odd">
+              <div class="cur-card" style="--c-bg:#081730;--c-border:#2563EB;--c-accent:#93C5FD;--c-tag-bg:#1D4ED8;--c-tag-text:#FFF;--c-room-bg:#1D4ED8;--c-room-text:#FFF">
+                <div class="cur-card-top"><span class="cur-badge">MA'RUZA</span><span class="cur-teacher">Ismoilov J.</span></div>
+                <div class="cur-subj">Soliqqa tortish</div>
+                <div class="cur-room-banner">2-108</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pros-cons">
+        <div class="note-box">
+          <h4>✅ Kuchli tomonlari</h4>
+          <ul>
+            <li>Pastki qismdagi xona banneri yaxshi kontrast beradi.</li>
+            <li>Juft paralar (<code>Jismoniy madaniyat</code>) birlashtirilgan.</li>
+            <li>1080p masshtabda shriftlar mobil uchun tiniq saqlanadi.</li>
+          </ul>
+        </div>
+        <div class="note-box">
+          <h4>⚠️ Dizayner ko'zi bilan kamchiliklari</h4>
+          <ul>
+            <li>10 xil fan rangi + 4 xil dars turi rangi ko'zni charchatadi.</li>
+            <li><code>MA'RUZA / LABORATORIYA</code> badjlari har bir kartochkada joy yeydi.</li>
+            <li>Bo'sh "oyna" soatlar ajralib turmaydi; bino almashishi ko'rinmaydi.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 1: CONCEPT 1 PRO DARK -->
+    <section id="sec-c1" class="section-card">
+      <div class="sec-header">
+        <div class="sec-title-wrap">
+          <h2>1. Konsepsiya: <code>Pro Minimalist Dark</code> (Tezkor Skanerlash) <span class="tag-score pro">Baho: 9 / 10</span></h2>
+          <p>4px chap rang chizig‘i, tepada yuqori kontrastli xona kapsulasi, sarlavhada umumiy legend va punktir bo‘sh "oyna" kataklari.</p>
+        </div>
+      </div>
+
+      <div class="board-scroll">
+        <div class="c1-board">
+          <div class="c1-topbar">
+            <div class="c1-title-group">
+              <h3>BHA-51k/24</h3>
+              <span>Kuzgi semestr · 1-smena · 5 kun · 14 ta dars</span>
+            </div>
+            <div class="c1-legend">
+              <span class="c1-legend-item"><span class="dot" style="background:#3B82F6"></span>Ma'ruza</span>
+              <span class="c1-legend-item"><span class="dot" style="background:#10B981"></span>Seminar</span>
+              <span class="c1-legend-item"><span class="dot" style="background:#A855F7"></span>Amaliy</span>
+              <span class="c1-legend-item"><span class="dot" style="background:#06B6D4"></span>Lab</span>
+            </div>
+          </div>
+
+          <div class="c1-grid">
+            <div></div>
+            <div class="c1-col-hdr"><span>1</span> · 08:00–09:20</div>
+            <div class="c1-col-hdr"><span>2</span> · 09:30–10:50</div>
+            <div class="c1-col-hdr"><span>3</span> · 11:00–12:20</div>
+            <div class="c1-col-hdr"><span>4</span> · 13:00–14:20</div>
+            <div class="c1-col-hdr"><span>5</span> · 14:30–15:50</div>
+
+            <!-- DUSH -->
+            <div class="c1-day">Dush</div>
+            <div class="c1-card" style="--accent-stripe:#3B82F6;--pill-bg:#1D4ED8;--pill-fg:#EFF6FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 4/204</span><span class="c1-type-mini">Ma'ruza</span></div>
+              <div class="c1-subj">Korporativ boshqaruv</div>
+              <div class="c1-teacher">Karimov A.</div>
+            </div>
+            <div class="c1-card" style="--accent-stripe:#10B981;--pill-bg:#059669;--pill-fg:#ECFDF5">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 A-301</span><span class="c1-type-mini">Seminar</span></div>
+              <div class="c1-subj">Moliyaviy hisob</div>
+              <div class="c1-teacher">Alimova D.</div>
+            </div>
+            <div class="c1-empty"></div>
+            <div class="c1-card" style="--accent-stripe:#A855F7;--pill-bg:#6D28D9;--pill-fg:#F5F3FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 2-108</span><span class="c1-type-mini">Amaliy</span></div>
+              <div class="c1-subj">Iqtisodiy tahlil</div>
+              <div class="c1-teacher">Tursunov B.</div>
+            </div>
+            <div class="c1-empty"></div>
+
+            <!-- SESH -->
+            <div class="c1-day">Sesh</div>
+            <div class="c1-empty"></div>
+            <div class="c1-card" style="--accent-stripe:#3B82F6;--pill-bg:#1D4ED8;--pill-fg:#EFF6FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 3/412</span><span class="c1-type-mini">Ma'ruza</span></div>
+              <div class="c1-subj">Ekonometrika</div>
+              <div class="c1-teacher">Nazarov S.</div>
+            </div>
+            <div class="c1-card" style="--accent-stripe:#06B6D4;--pill-bg:#0891B2;--pill-fg:#ECFEFF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 2-108</span><span class="c1-type-mini">Lab</span></div>
+              <div class="c1-subj">Statistika</div>
+              <div class="c1-teacher">Nazarov S.</div>
+            </div>
+            <div class="c1-empty"></div>
+            <div class="c1-card" style="--accent-stripe:#10B981;--pill-bg:#059669;--pill-fg:#ECFDF5">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 4/204</span><span class="c1-type-mini">Seminar</span></div>
+              <div class="c1-subj">Korporativ boshqaruv</div>
+              <div class="c1-teacher">Karimov A.</div>
+            </div>
+
+            <!-- CHOR -->
+            <div class="c1-day">Chor</div>
+            <div class="c1-card" style="--accent-stripe:#A855F7;--pill-bg:#6D28D9;--pill-fg:#F5F3FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 A-301</span><span class="c1-type-mini">Amaliy</span></div>
+              <div class="c1-subj">Moliyaviy hisob</div>
+              <div class="c1-teacher">Alimova D.</div>
+            </div>
+            <div class="c1-card span-2" style="--accent-stripe:#A855F7;--pill-bg:#6D28D9;--pill-fg:#F5F3FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏟 SPORTZAL</span><span class="c1-type-mini">Amaliy (Juft)</span></div>
+              <div class="c1-subj">Jismoniy madaniyat</div>
+              <div class="c1-teacher">Saidov B.</div>
+            </div>
+            <div class="c1-card" style="--accent-stripe:#3B82F6;--pill-bg:#1D4ED8;--pill-fg:#EFF6FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 3/412</span><span class="c1-type-mini">Ma'ruza</span></div>
+              <div class="c1-subj">Iqtisodiy tahlil</div>
+              <div class="c1-teacher">Tursunov B.</div>
+            </div>
+            <div class="c1-empty"></div>
+
+            <!-- PAY -->
+            <div class="c1-day">Pay</div>
+            <div class="c1-card" style="--accent-stripe:#06B6D4;--pill-bg:#0891B2;--pill-fg:#ECFEFF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 2-108</span><span class="c1-type-mini">Lab</span></div>
+              <div class="c1-subj">Ekonometrika</div>
+              <div class="c1-teacher">Nazarov S.</div>
+            </div>
+            <div class="c1-empty"></div>
+            <div class="c1-card" style="--accent-stripe:#3B82F6;--pill-bg:#1D4ED8;--pill-fg:#EFF6FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 4/204</span><span class="c1-type-mini">Ma'ruza</span></div>
+              <div class="c1-subj">Audit asoslari</div>
+              <div class="c1-teacher">Yusupova Z.</div>
+            </div>
+            <div class="c1-card" style="--accent-stripe:#10B981;--pill-bg:#059669;--pill-fg:#ECFDF5">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 A-301</span><span class="c1-type-mini">Seminar</span></div>
+              <div class="c1-subj">Moliyaviy hisob</div>
+              <div class="c1-teacher">Alimova D.</div>
+            </div>
+            <div class="c1-empty"></div>
+
+            <!-- JUMA -->
+            <div class="c1-day">Juma</div>
+            <div class="c1-empty"></div>
+            <div class="c1-card" style="--accent-stripe:#A855F7;--pill-bg:#6D28D9;--pill-fg:#F5F3FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 3/412</span><span class="c1-type-mini">Amaliy</span></div>
+              <div class="c1-subj">Korporativ boshqaruv</div>
+              <div class="c1-teacher">Karimov A.</div>
+            </div>
+            <div class="c1-card" style="--accent-stripe:#10B981;--pill-bg:#059669;--pill-fg:#ECFDF5">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 4/204</span><span class="c1-type-mini">Seminar</span></div>
+              <div class="c1-subj">Ekonometrika</div>
+              <div class="c1-teacher">Nazarov S.</div>
+            </div>
+            <div class="c1-empty"></div>
+            <div class="c1-card" style="--accent-stripe:#3B82F6;--pill-bg:#1D4ED8;--pill-fg:#EFF6FF">
+              <div class="c1-card-top"><span class="c1-room-pill">🏢 2-108</span><span class="c1-type-mini">Ma'ruza</span></div>
+              <div class="c1-subj">Soliqqa tortish</div>
+              <div class="c1-teacher">Ismoilov J.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: CONCEPT 2 CLEAN LIGHT -->
+    <section id="sec-c2" class="section-card">
+      <div class="sec-header">
+        <div class="sec-title-wrap">
+          <h2>2. Konsepsiya: <code>Clean Editorial Daylight</code> (Kunduzgi Maksimal Tiniqlik) <span class="tag-score pro">Baho: 9 / 10</span></h2>
+          <p>Quyosh nurida va yorug‘ auditoriyada ko‘zni charchatmaydigan oq dizayn: fan nomi chapda, xona va bino pastki o‘ng kapsulada.</p>
+        </div>
+      </div>
+
+      <div class="board-scroll">
+        <div class="c2-board">
+          <div class="c2-topbar">
+            <div class="c2-left">
+              <span class="c2-group-pill">BHA-51k/24</span>
+              <span class="c2-meta">Haftalik jadval · 08:00–15:50</span>
+            </div>
+            <div class="c2-legend">
+              <span class="c1-legend-item"><span class="dot" style="background:#2563EB"></span>Ma'ruza</span>
+              <span class="c1-legend-item"><span class="dot" style="background:#059669"></span>Seminar</span>
+              <span class="c1-legend-item"><span class="dot" style="background:#D97706"></span>Amaliy</span>
+              <span class="c1-legend-item"><span class="dot" style="background:#0891B2"></span>Lab</span>
+            </div>
+          </div>
+
+          <div class="c2-grid">
+            <div></div>
+            <div class="c2-col-hdr">1 · 08:00–09:20</div>
+            <div class="c2-col-hdr">2 · 09:30–10:50</div>
+            <div class="c2-col-hdr">3 · 11:00–12:20</div>
+            <div class="c2-col-hdr">4 · 13:00–14:20</div>
+            <div class="c2-col-hdr">5 · 14:30–15:50</div>
+
+            <!-- DUSH -->
+            <div class="c2-day">Dushanba</div>
+            <div class="c2-card" style="--l-stripe:#2563EB;--l-pill:#2563EB">
+              <div class="c2-card-top"><span class="c2-subj">Korporativ boshqaruv</span><span class="c2-type">MA'RUZA</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Karimov A.</span><span class="c2-room">4-bino · 204</span></div>
+            </div>
+            <div class="c2-card" style="--l-stripe:#059669;--l-pill:#059669">
+              <div class="c2-card-top"><span class="c2-subj">Moliyaviy hisob</span><span class="c2-type">SEMINAR</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Alimova D.</span><span class="c2-room">A · 301</span></div>
+            </div>
+            <div class="c2-empty"></div>
+            <div class="c2-card" style="--l-stripe:#D97706;--l-pill:#D97706">
+              <div class="c2-card-top"><span class="c2-subj">Iqtisodiy tahlil</span><span class="c2-type">AMALIY</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Tursunov B.</span><span class="c2-room">2 · 108</span></div>
+            </div>
+            <div class="c2-empty"></div>
+
+            <!-- SESH -->
+            <div class="c2-day">Seshanba</div>
+            <div class="c2-empty"></div>
+            <div class="c2-card" style="--l-stripe:#2563EB;--l-pill:#2563EB">
+              <div class="c2-card-top"><span class="c2-subj">Ekonometrika</span><span class="c2-type">MA'RUZA</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Nazarov S.</span><span class="c2-room">3 · 412</span></div>
+            </div>
+            <div class="c2-card" style="--l-stripe:#0891B2;--l-pill:#0891B2">
+              <div class="c2-card-top"><span class="c2-subj">Statistika</span><span class="c2-type">LAB</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Nazarov S.</span><span class="c2-room">2 · 108</span></div>
+            </div>
+            <div class="c2-empty"></div>
+            <div class="c2-card" style="--l-stripe:#059669;--l-pill:#059669">
+              <div class="c2-card-top"><span class="c2-subj">Korporativ boshqaruv</span><span class="c2-type">SEMINAR</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Karimov A.</span><span class="c2-room">4-bino · 204</span></div>
+            </div>
+
+            <!-- CHOR -->
+            <div class="c2-day">Chorshanba</div>
+            <div class="c2-card" style="--l-stripe:#D97706;--l-pill:#D97706">
+              <div class="c2-card-top"><span class="c2-subj">Moliyaviy hisob</span><span class="c2-type">AMALIY</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Alimova D.</span><span class="c2-room">A · 301</span></div>
+            </div>
+            <div class="c2-card span-2" style="--l-stripe:#D97706;--l-pill:#D97706">
+              <div class="c2-card-top"><span class="c2-subj">Jismoniy madaniyat</span><span class="c2-type">AMALIY (2 PARA)</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Saidov B.</span><span class="c2-room">Sportzal</span></div>
+            </div>
+            <div class="c2-card" style="--l-stripe:#2563EB;--l-pill:#2563EB">
+              <div class="c2-card-top"><span class="c2-subj">Iqtisodiy tahlil</span><span class="c2-type">MA'RUZA</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Tursunov B.</span><span class="c2-room">3 · 412</span></div>
+            </div>
+            <div class="c2-empty"></div>
+
+            <!-- PAY -->
+            <div class="c2-day">Payshanba</div>
+            <div class="c2-card" style="--l-stripe:#0891B2;--l-pill:#0891B2">
+              <div class="c2-card-top"><span class="c2-subj">Ekonometrika</span><span class="c2-type">LAB</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Nazarov S.</span><span class="c2-room">2 · 108</span></div>
+            </div>
+            <div class="c2-empty"></div>
+            <div class="c2-card" style="--l-stripe:#2563EB;--l-pill:#2563EB">
+              <div class="c2-card-top"><span class="c2-subj">Audit asoslari</span><span class="c2-type">MA'RUZA</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Yusupova Z.</span><span class="c2-room">4-bino · 204</span></div>
+            </div>
+            <div class="c2-card" style="--l-stripe:#059669;--l-pill:#059669">
+              <div class="c2-card-top"><span class="c2-subj">Moliyaviy hisob</span><span class="c2-type">SEMINAR</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Alimova D.</span><span class="c2-room">A · 301</span></div>
+            </div>
+            <div class="c2-empty"></div>
+
+            <!-- JUMA -->
+            <div class="c2-day">Juma</div>
+            <div class="c2-empty"></div>
+            <div class="c2-card" style="--l-stripe:#D97706;--l-pill:#D97706">
+              <div class="c2-card-top"><span class="c2-subj">Korporativ boshqaruv</span><span class="c2-type">AMALIY</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Karimov A.</span><span class="c2-room">3 · 412</span></div>
+            </div>
+            <div class="c2-card" style="--l-stripe:#059669;--l-pill:#059669">
+              <div class="c2-card-top"><span class="c2-subj">Ekonometrika</span><span class="c2-type">SEMINAR</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Nazarov S.</span><span class="c2-room">4-bino · 204</span></div>
+            </div>
+            <div class="c2-empty"></div>
+            <div class="c2-card" style="--l-stripe:#2563EB;--l-pill:#2563EB">
+              <div class="c2-card-top"><span class="c2-subj">Soliqqa tortish</span><span class="c2-type">MA'RUZA</span></div>
+              <div class="c2-bottom"><span class="c2-teacher">Ismoilov J.</span><span class="c2-room">2 · 108</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: CONCEPT 3 VERTICAL MOBILE DIGEST -->
+    <section id="sec-c3" class="section-card">
+      <div class="sec-header">
+        <div class="sec-title-wrap">
+          <h2>3. Konsepsiya: <code>Vertical Telegram Mobile Digest (9:16)</code> <span class="tag-score pro">Baho: 9.5 / 10 (Mobil UX)</span></h2>
+          <p>Telegram chatida telefonni aylantirmasdan va zoom qilmasdan barcha darslarni o‘qish uchun portret ko‘rinish + bino o‘tish ogohlantiruvlari.</p>
+        </div>
+      </div>
+
+      <div class="c3-stage">
+        <div class="c3-phone">
+          <div class="c3-header">
+            <div>
+              <h3>BHA-51k/24</h3>
+              <small>Haftalik dars jadvali</small>
+            </div>
+            <span class="c3-summary-pill">14 ta dars · 5 kun</span>
+          </div>
+
+          <div class="c3-day-card">
+            <div class="c3-day-hdr" style="--d-hdr:linear-gradient(90deg,#1D4ED8,#1E3A8A)"><span>DUSHANBA</span><span>3 dars</span></div>
+            <div class="c3-row">
+              <div class="c3-time"><b>1-para</b>08:00–09:20</div>
+              <div class="c3-info"><strong>Korporativ boshqaruv</strong><span>Ma'ruza · Karimov A.</span></div>
+              <div class="c3-room">4/204</div>
+            </div>
+            <div class="c3-walk">🚶 Bino almashadi: 4-bino → A-bino</div>
+            <div class="c3-row">
+              <div class="c3-time"><b>2-para</b>09:30–10:50</div>
+              <div class="c3-info"><strong>Moliyaviy hisob</strong><span>Seminar · Alimova D.</span></div>
+              <div class="c3-room">A-301</div>
+            </div>
+            <div class="c3-walk">⏸ 3-para: Bo'sh soat (Oyna)</div>
+            <div class="c3-row">
+              <div class="c3-time"><b>4-para</b>13:00–14:20</div>
+              <div class="c3-info"><strong>Iqtisodiy tahlil</strong><span>Amaliyot · Tursunov B.</span></div>
+              <div class="c3-room">2-108</div>
+            </div>
+          </div>
+
+          <div class="c3-day-card">
+            <div class="c3-day-hdr" style="--d-hdr:linear-gradient(90deg,#047857,#064E3B)"><span>SESHANBA</span><span>3 dars</span></div>
+            <div class="c3-row">
+              <div class="c3-time"><b>2-para</b>09:30–10:50</div>
+              <div class="c3-info"><strong>Ekonometrika</strong><span>Ma'ruza · Nazarov S.</span></div>
+              <div class="c3-room">3/412</div>
+            </div>
+            <div class="c3-walk">🚶 Bino almashadi: 3-bino → 2-bino</div>
+            <div class="c3-row">
+              <div class="c3-time"><b>3-para</b>11:00–12:20</div>
+              <div class="c3-info"><strong>Statistika</strong><span>Laboratoriya · Nazarov S.</span></div>
+              <div class="c3-room">2-108</div>
+            </div>
+            <div class="c3-walk">🚶 Bino almashadi: 2-bino → 4-bino</div>
+            <div class="c3-row">
+              <div class="c3-time"><b>5-para</b>14:30–15:50</div>
+              <div class="c3-info"><strong>Korporativ boshqaruv</strong><span>Seminar · Karimov A.</span></div>
+              <div class="c3-room">4/204</div>
+            </div>
+          </div>
+
+          <div class="c3-day-card">
+            <div class="c3-day-hdr" style="--d-hdr:linear-gradient(90deg,#B45309,#78350F)"><span>CHORSHANBA</span><span>3 dars</span></div>
+            <div class="c3-row">
+              <div class="c3-time"><b>1-para</b>08:00–09:20</div>
+              <div class="c3-info"><strong>Moliyaviy hisob</strong><span>Amaliyot · Alimova D.</span></div>
+              <div class="c3-room">A-301</div>
+            </div>
+            <div class="c3-row">
+              <div class="c3-time"><b>2–3-para</b>09:30–12:20</div>
+              <div class="c3-info"><strong>Jismoniy madaniyat</strong><span>Amaliyot · Saidov B.</span></div>
+              <div class="c3-room">SPORTZAL</div>
+            </div>
+            <div class="c3-row">
+              <div class="c3-time"><b>4-para</b>13:00–14:20</div>
+              <div class="c3-info"><strong>Iqtisodiy tahlil</strong><span>Ma'ruza · Tursunov B.</span></div>
+              <div class="c3-room">3/412</div>
+            </div>
+          </div>
+
+          <div class="c3-day-card">
+            <div class="c3-day-hdr" style="--d-hdr:linear-gradient(90deg,#6D28D9,#4C1D95)"><span>PAYSHANBA &amp; JUMA</span><span>6 dars</span></div>
+            <div class="c3-row">
+              <div class="c3-time"><b>Pay · 1</b>08:00–09:20</div>
+              <div class="c3-info"><strong>Ekonometrika</strong><span>Laboratoriya · Nazarov S.</span></div>
+              <div class="c3-room">2-108</div>
+            </div>
+            <div class="c3-row">
+              <div class="c3-time"><b>Pay · 3</b>11:00–12:20</div>
+              <div class="c3-info"><strong>Audit asoslari</strong><span>Ma'ruza · Yusupova Z.</span></div>
+              <div class="c3-room">4/204</div>
+            </div>
+            <div class="c3-row">
+              <div class="c3-time"><b>Pay · 4</b>13:00–14:20</div>
+              <div class="c3-info"><strong>Moliyaviy hisob</strong><span>Seminar · Alimova D.</span></div>
+              <div class="c3-room">A-301</div>
+            </div>
+            <div class="c3-row">
+              <div class="c3-time"><b>Juma · 2–5</b>09:30–15:50</div>
+              <div class="c3-info"><strong>Korporativ · Ekonometrika · Soliq</strong><span>3/412 → 4/204 → 2-108</span></div>
+              <div class="c3-room">3 ta dars</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: COMPARISON & RECOMMENDATION -->
+    <section id="sec-cmp" class="section-card">
+      <div class="sec-header">
+        <div class="sec-title-wrap">
+          <h2>📊 Dizaynlar Taqqoslovi va Amaliy Tavsiya</h2>
+          <p>Qaysi dizayn qaysi vaziyat uchun eng yaxshi natija beradi?</p>
+        </div>
+      </div>
+
+      <div style="overflow-x:auto">
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th>Mezon</th>
+              <th>0. Hozirgi Dizayn</th>
+              <th>1. Pro Minimalist Dark</th>
+              <th>2. Clean Editorial Light</th>
+              <th>3. Mobil Portret (9:16)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Bir qarashda xonani topish</strong></td>
+              <td>Yaxshi (pastki banner)</td>
+              <td><strong>A'lo (yuqori kapsula)</strong></td>
+              <td><strong>A'lo (o'ng kapsula)</strong></td>
+              <td><strong>Eng tezkor (o'ng ustun)</strong></td>
+            </tr>
+            <tr>
+              <td><strong>Vizual yengillik / shovqin</strong></td>
+              <td>O'rtacha (10 rang + qalin ramka)</td>
+              <td><strong>Juda yuqori (4px chiziq)</strong></td>
+              <td><strong>Juda yuqori (oq karta)</strong></td>
+              <td><strong>Yuqori (toza ro'yxat)</strong></td>
+            </tr>
+            <tr>
+              <td><strong>Bo'sh soat (Oyna) ko'rinishi</strong></td>
+              <td>Sust (oddiy fon)</td>
+              <td><strong>Aniq (punktir katak)</strong></td>
+              <td>Yaxshi (och katak)</td>
+              <td><strong>Aniq (⏸ Oyna qatori)</strong></td>
+            </tr>
+            <tr>
+              <td><strong>Bino almashishini sezish</strong></td>
+              <td>Yo'q (solishtirish kerak)</td>
+              <td>Qisman</td>
+              <td>Qisman</td>
+              <td><strong>Bor (🚶 A → B ogohlantiruvi)</strong></td>
+            </tr>
+            <tr>
+              <td><strong>Telefonda zoomsiz o'qish</strong></td>
+              <td>Ekran burish kerak (16:9)</td>
+              <td>Ekran burish kerak (16:9)</td>
+              <td>Ekran burish kerak (16:9)</td>
+              <td><strong>100% zoomsiz o'qiladi</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="pros-cons">
+        <div class="note-box">
+          <h4>🚀 1-Tavsiya (Tez tatbiq)</h4>
+          <ul>
+            <li><code>imageService.js</code> dagi <code>dark</code> va <code>light</code> mavzularini <strong>Konsepsiya 1 va 2</strong> uslubiga o'tkazing: badjlarni header legendiga ko'chiring, kartochkalarda esa faqat <code>4px</code> chap chiziq + ixcham xona kapsulasini qoldiring.</li>
+          </ul>
+        </div>
+        <div class="note-box">
+          <h4>📱 2-Tavsiya (Eng zo'r Telegram UX)</h4>
+          <ul>
+            <li><code>/hafta</code> menyusiga <strong>"📱 Portret ko'rinish"</strong> tugmasini qo'shib, <strong>Konsepsiya 3</strong> ni ikkinchi rejim sifatida bering — talabalar Telegramda rasmni aylantirmasdan o'qiydi.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <p class="footer-note">Quiz Bot Node.js · Tayyorlangan fayl: <code>docs/schedule-design-showcase/index.html</code></p>
+  </div>
+
+  <script>
+    function filterSection(targetId, btn) {
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('.section-card').forEach(sec => {
+        if (targetId === 'all' || sec.id === targetId) {
+          sec.classList.remove('hidden');
+        } else {
+          sec.classList.add('hidden');
+        }
+      });
+    }
+  </script>
+</body>
+</html>
