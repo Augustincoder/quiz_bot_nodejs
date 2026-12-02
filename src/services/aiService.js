@@ -16,6 +16,7 @@ function withAiTimeout(promise, timeoutMs = 45000) {
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`AI request timed out after ${timeoutMs}ms`)), timeoutMs);
+    if (timer.unref) timer.unref();
   });
   return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
@@ -230,9 +231,9 @@ function sanitizeTelegramHtml(text) {
         sanitized = sanitized.replace(regexOpen, `<${tag}>`).replace(regexClose, `</${tag}>`);
     });
     
-    // Markdown yulduzchalarni HTML ga o'giramiz
-    sanitized = sanitized.replace(/\*\*(.*?)\*\*/g, '<b>$1</b>');
-    sanitized = sanitized.replace(/\*/g, ''); // Eski kod mantiqini saqlash uchun
+    // Markdown yulduzchalarni HTML ga o'giramiz (matematik * belgilarini saqlagan holda)
+    sanitized = sanitized.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+    sanitized = sanitized.replace(/(^|[\s(>])\*([^*\n]+?)\*(?=$|[\s).,!?:;<])/gm, '$1<i>$2</i>');
     
     return sanitized;
 }

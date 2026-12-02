@@ -4,6 +4,7 @@ const fs = require('fs');
 const https = require('https');
 const http = require('http');
 const { ADMIN_ID, ADMIN_IDS, SUBJECTS } = require('../config/config');
+const logger = require('./logger');
 
 // ─── TTLMap (Zero-Timer Overhead, Bounded LRU-like Map with Periodic Sweep) ───
 class TTLMap {

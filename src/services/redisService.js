@@ -21,11 +21,7 @@ if (!process.env.REDIS_URL) {
     }
   };
 
-  dummy.get = async (k) => inMemoryStore.get(k) ?? null;
-  dummy.getBuffer = async (k) => inMemoryStore.get(k) ?? null;
-  dummy.ttl = async (k) => 3600;
-  dummy.set = async (k, v, ...args) => {
-    clearKeyTimer(k);
+  const evictIfFull = (k) => {
     if (!inMemoryStore.has(k) && inMemoryStore.size >= 5000) {
       const oldestKey = inMemoryStore.keys().next().value;
       if (oldestKey !== undefined) {
@@ -33,6 +29,14 @@ if (!process.env.REDIS_URL) {
         inMemoryStore.delete(oldestKey);
       }
     }
+  };
+
+  dummy.get = async (k) => inMemoryStore.get(k) ?? null;
+  dummy.getBuffer = async (k) => inMemoryStore.get(k) ?? null;
+  dummy.ttl = async (k) => (inMemoryStore.has(k) ? 3600 : -2);
+  dummy.set = async (k, v, ...args) => {
+    clearKeyTimer(k);
+    evictIfFull(k);
     inMemoryStore.set(k, String(v));
     if (args.length >= 2) {
       const mode = String(args[0]).toUpperCase();
@@ -78,28 +82,51 @@ if (!process.env.REDIS_URL) {
   dummy.keys = async (pattern = '*') => {
     const all = Array.from(inMemoryStore.keys());
     if (pattern === '*' || !pattern) return all;
-    const regex = new RegExp('^' + pattern.replace(/\*/g, '.*') + '$');
+    const escaped = String(pattern).replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    const regex = new RegExp(`^${escaped}$`);
     return all.filter(k => regex.test(k));
   };
   dummy.scanStream = (options = {}) => {
     const stream = new EventEmitter();
     const match = options.match || '*';
+    const chunkSize = Number(options.count) > 0 ? Number(options.count) : 100;
+    let paused = false;
+    let cursor = 0;
+    let matched = null;
+
+    const flushNext = () => {
+      if (paused || !matched) return;
+      if (cursor >= matched.length) {
+        stream.emit('end');
+        return;
+      }
+      const batch = matched.slice(cursor, cursor + chunkSize);
+      cursor += chunkSize;
+      stream.emit('data', batch);
+      if (!paused) {
+        setImmediate(flushNext);
+      }
+    };
+
     setImmediate(async () => {
       try {
-        const matched = await dummy.keys(match);
-        if (matched.length > 0) {
-          stream.emit('data', matched);
-        }
-        stream.emit('end');
+        matched = await dummy.keys(match);
+        flushNext();
       } catch (err) {
         stream.emit('error', err);
       }
     });
-    stream.pause = () => {};
-    stream.resume = () => {};
+    stream.pause = () => { paused = true; };
+    stream.resume = () => {
+      if (paused) {
+        paused = false;
+        setImmediate(flushNext);
+      }
+    };
     return stream;
   };
   dummy.incr = async (k) => {
+    evictIfFull(k);
     const val = (Number(inMemoryStore.get(k)) || 0) + 1;
     inMemoryStore.set(k, String(val));
     return val;
@@ -121,6 +148,7 @@ if (!process.env.REDIS_URL) {
   dummy.sadd = async (k, ...members) => {
     let set = inMemoryStore.get(k);
     if (!(set instanceof Set)) {
+      evictIfFull(k);
       set = new Set();
       inMemoryStore.set(k, set);
     }

@@ -149,6 +149,7 @@ async function getOrCreateSubject(creatorId, subjectName) {
 }
 
 async function getSubjectById(subjectId) {
+  if (!subjectId || String(subjectId).startsWith('legacy_')) return null;
   const sid = parseInt(subjectId, 10);
   if (isNaN(sid)) return null;
 
@@ -256,7 +257,7 @@ async function getUserSubjects(creatorId) {
             if (!existingNames.has(norm)) {
               existingNames.add(norm);
               result.push({
-                id: t.id,
+                id: `legacy_${t.id}`,
                 name: String(t.subject).trim(),
                 creator_id: uid,
                 block_count: legacyMap.get(norm) || 1,
@@ -737,6 +738,8 @@ async function saveTestToShelf(userId, folderName, testInfo) {
           clearDbError();
         } catch (pgErr) {
           logger.error('saveTestToShelf pg error:', { error: pgErr.message });
+          recordDbError(pgErr);
+          return 'error';
         }
       }
 

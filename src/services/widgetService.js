@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const logger = require('../core/logger');
+const { APP_URL } = require('../config/config');
 
 let featureFlagService = null;
 try {
@@ -371,13 +372,7 @@ function buildWidgetMessage(type, payload = {}, fallbackText = '', fallbackKeybo
   const rawBaseUrl = options.baseUrl ||
     process.env.WEBAPP_URL ||
     process.env.APP_URL ||
-    process.env.SERVER_URL ||
-    process.env.BASE_URL ||
-    process.env.PUBLIC_URL ||
-    process.env.NF_PUBLIC_URL ||
-    process.env.RENDER_EXTERNAL_URL ||
-    process.env.RAILWAY_STATIC_URL ||
-    'https://p01--quiz-bot-nodejs--hqhlj8nqhyp9.code.run';
+    APP_URL;
   const baseUrl = rawBaseUrl.replace(/\/+$/, '');
   const widgetUrl = `${baseUrl}/widget/${token}`;
   const isUrlValid = isValidWebAppUrl(widgetUrl);

@@ -2,7 +2,7 @@
 
 const { Markup } = require("telegraf");
 const mutex = require("../core/mutex");
-const { SUBJECTS } = require("../config/config");
+const { SUBJECTS, APP_URL } = require("../config/config");
 const dbService = require("../services/dbService");
 const sessionService = require("../services/sessionService");
 const logger = require("../core/logger");
@@ -37,12 +37,12 @@ async function getLastGroupQuiz(chatId) {
 // ─── REDIS-BACKED ACTIVE POLLS VA GROUP CACHE ─────────────────────────────
 // Endi server o'chib yonsa ham hech bir guruh reytingi yo'qolmaydi!
 // Zero Downtime: Redis o'chib qolsa ham in-memory fallback orqali 100% uzluksiz ishlaydi.
-const localActivePolls = new Map();
-const localGroupCache = new Map();
+const localActivePolls = new TTLMap(15 * 60 * 1000, 2000);
+const localGroupCache = new TTLMap(60 * 60 * 1000, 1000);
 
 const activePollsCache = {
   set: async (pollId, data) => {
-    localActivePolls.set(String(pollId), { data, expiresAt: Date.now() + 600 * 1000 });
+    localActivePolls.set(String(pollId), data);
     try {
       await redisConnection.set(`poll_cache:${pollId}`, JSON.stringify(data), "EX", 600);
     } catch {}
@@ -52,9 +52,7 @@ const activePollsCache = {
       const d = await redisConnection.get(`poll_cache:${pollId}`);
       if (d) return JSON.parse(d);
     } catch {}
-    const local = localActivePolls.get(String(pollId));
-    if (local && local.expiresAt > Date.now()) return local.data;
-    return null;
+    return localActivePolls.get(String(pollId)) ?? null;
   },
   delete: async (pollId) => {
     localActivePolls.delete(String(pollId));
@@ -66,7 +64,7 @@ const activePollsCache = {
 
 const groupTestCache = {
   set: async (chatId, data) => {
-    localGroupCache.set(String(chatId), { data, expiresAt: Date.now() + 3600 * 1000 });
+    localGroupCache.set(String(chatId), data);
     try {
       await redisConnection.set(`group_cache:${chatId}`, JSON.stringify(data), "EX", 3600);
     } catch {}
@@ -76,9 +74,7 @@ const groupTestCache = {
       const d = await redisConnection.get(`group_cache:${chatId}`);
       if (d) return JSON.parse(d);
     } catch {}
-    const local = localGroupCache.get(String(chatId));
-    if (local && local.expiresAt > Date.now()) return local.data;
-    return null;
+    return localGroupCache.get(String(chatId)) ?? null;
   },
   delete: async (chatId) => {
     localGroupCache.delete(String(chatId));
@@ -934,14 +930,7 @@ async function cbMyGroupQuizResult(ctx, testSession = null) {
   let replyMarkup = undefined;
   try {
     const widgetService = require("../services/widgetService");
-    const baseUrl = (
-      process.env.APP_URL ||
-      process.env.WEBAPP_URL ||
-      process.env.SERVER_URL ||
-      process.env.BASE_URL ||
-      process.env.NF_PUBLIC_URL ||
-      'https://p01--quiz-bot-nodejs--hqhlj8nqhyp9.code.run'
-    ).replace(/\/+$/, "");
+    const baseUrl = String(APP_URL || '').replace(/\/+$/, "");
     if (baseUrl) {
       const top3Sorted = sortGroupScores(scores).slice(0, 3);
       const token = widgetService.createWidgetToken(userId, "podium", {
@@ -1519,13 +1508,22 @@ async function handlePollAnswer(pollAnswer, telegram) {
         await safeStopPoll(telegram, chatId, session.msgId);
 
         const expectedNextIdx = session.qIdx;
-        setTimeout(async () => {
-          const freshSession = await sessionService.getActiveTest(chatId);
-          if (!freshSession || freshSession.finished || freshSession.status === 'paused') return;
-          if (freshSession.qIdx !== expectedNextIdx) return;
-          freshSession.questionState = "ACTIVE";
-          await sendNextQuestion(chatId, telegram);
+        const advanceTimer = setTimeout(async () => {
+          let unlockNext;
+          try {
+            unlockNext = await mutex.lock(`poll:${chatId}`);
+            const freshSession = await sessionService.getActiveTest(chatId);
+            if (!freshSession || freshSession.finished || freshSession.status === 'paused') return;
+            if (freshSession.qIdx !== expectedNextIdx) return;
+            freshSession.questionState = "ACTIVE";
+            await sendNextQuestion(chatId, telegram);
+          } catch (err) {
+            logger.error('handlePollAnswer delayed sendNextQuestion error:', { chatId, error: err?.message });
+          } finally {
+            if (unlockNext) unlockNext();
+          }
         }, 1000);
+        if (advanceTimer.unref) advanceTimer.unref();
       }
     } finally {
       unlockGroup();
@@ -1686,6 +1684,12 @@ async function questionTimeout(chatId, expectedIdx, pollId, telegram) {
   }
 }
 
+function sweepQuizCaches() {
+  try { localActivePolls.sweep(); } catch {}
+  try { localGroupCache.sweep(); } catch {}
+  try { lastGroupQuizCache.sweep(); } catch {}
+}
+
 module.exports = {
   sendNextQuestion,
   finishTest,
@@ -1697,6 +1701,7 @@ module.exports = {
   activePollsCache,
   buildFinishButtons,
   cancelSessionTimer,
+  sweepQuizCaches,
   // 3D Podium & Ephemeral Knowledge Radar
   sortGroupScores,
   formatPublicPodium,

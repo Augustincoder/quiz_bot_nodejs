@@ -10,9 +10,9 @@ const logger = require('../core/logger');
 
 const roomsPaginationCache = new TTLMap(5 * 60 * 1000, 200); // 5-minute TTL, max 200 slots
 
-// User-level concurrency control & debounce guards
-const activeThemeSwitches = new Set();
-const activeHaftaRequests = new Set();
+// User-level concurrency control & debounce guards (TTL-bounded to auto-expire stale locks without wiping active ones)
+const activeThemeSwitches = new TTLMap(2 * 60 * 1000, 500);
+const activeHaftaRequests = new TTLMap(2 * 60 * 1000, 500);
 
 const DAY_SHORT_NAMES = ['Dush', 'Sesh', 'Chor', 'Pay', 'Juma', 'Shan'];
 
@@ -304,7 +304,7 @@ async function cmdHafta(ctx) {
   if (activeHaftaRequests.has(userId)) {
     return ctx.reply('⏳ Haftalik jadvalingiz tayyorlanmoqda, iltimos biroz kuting...').catch(() => {});
   }
-  activeHaftaRequests.add(userId);
+  activeHaftaRequests.set(userId, true);
 
   let msg = null;
   try {
@@ -426,16 +426,15 @@ async function cbSwitchScheduleTheme(ctx) {
   if (activeThemeSwitches.has(userId)) {
     return safeAnswerCb(ctx, 'Mavzu almashtirilmoqda, iltimos kuting...');
   }
-
-  const currentTheme = await dbService.getUserScheduleTheme(userId);
-  if (currentTheme === theme) {
-    return safeAnswerCb(ctx, 'Ushbu mavzu allaqachon faol.');
-  }
-
-  activeThemeSwitches.add(userId);
-  await safeAnswerCb(ctx, 'Mavzu almashtirilmoqda...');
+  activeThemeSwitches.set(userId, true);
 
   try {
+    const currentTheme = await dbService.getUserScheduleTheme(userId);
+    if (currentTheme === theme) {
+      return safeAnswerCb(ctx, 'Ushbu mavzu allaqachon faol.');
+    }
+
+    await safeAnswerCb(ctx, 'Mavzu almashtirilmoqda...');
     const rawClass = await dbService.getUserClass(userId);
     if (!rawClass) {
       await ctx.reply('⚠️ Avval /setclass orqali guruhingizni sozlang (Masalan: /setclass MI-15)').catch(() => {});
@@ -1027,9 +1026,9 @@ function register(bot) {
 }
 
 function cleanup() {
-  roomsPaginationCache.clear();
-  activeThemeSwitches.clear();
-  activeHaftaRequests.clear();
+  roomsPaginationCache.sweep();
+  activeThemeSwitches.sweep();
+  activeHaftaRequests.sweep();
 }
 
 module.exports = {

@@ -79,6 +79,24 @@ function registerQueryHandler(actionName, handlerFn) {
   }
 }
 
+async function updateRedisSessionAtomically(userId, mutator) {
+  if (!userId) return null;
+  return mutex.runExclusive(`tg_session:${userId}`, async () => {
+    const redisConnection = require('../services/redisService');
+    const sessionKey = `tg_session:${userId}`;
+    const raw = await redisConnection.get(sessionKey);
+    let session = raw ? JSON.parse(raw) : { data: {} };
+    if (!session || typeof session !== 'object') session = { data: {} };
+    if (!session.data || typeof session.data !== 'object') session.data = {};
+
+    const result = await mutator(session);
+    if (result !== false) {
+      await redisConnection.set(sessionKey, JSON.stringify(session), 'EX', 86400);
+    }
+    return session;
+  });
+}
+
 /**
  * Executes a widget query action.
  * @param {object} verifiedToken
@@ -139,16 +157,10 @@ async function executeQueryAction(verifiedToken, action, data) {
 
       if (userId && questionIdx >= 0 && correctOptionIdx >= 0) {
         try {
-          const redisConnection = require('../services/redisService');
-          const sessionKey = `tg_session:${userId}`;
-          const raw = await redisConnection.get(sessionKey);
-          if (raw) {
-            const session = JSON.parse(raw);
-            if (!session.data) session.data = {};
+          await updateRedisSessionAtomically(userId, (session) => {
             if (!session.data.fixedKeysDraft) session.data.fixedKeysDraft = {};
             session.data.fixedKeysDraft[questionIdx] = correctOptionIdx;
-            await redisConnection.set(sessionKey, JSON.stringify(session), 'EX', 86400);
-          }
+          });
         } catch (err) {
           logger.debug('fix_option redis update skipped/offline:', err?.message);
         }
@@ -227,14 +239,16 @@ async function executeQueryAction(verifiedToken, action, data) {
             : q;
           const opts = (cand.options || []).map((o, oi) => ({
             text: typeof o === 'string' ? o : (o.cleanText || o.text || ''),
-            isCorrect: oi === 0,
+            cleanText: typeof o === 'string' ? o : (o.cleanText || o.text || ''),
+            isCorrect: cand.suggestedCorrectIdx === oi || Boolean(o?.isCorrect),
           }));
+          const hasCorrect = opts.some(o => o.isCorrect);
           return {
             id: i + 1,
             questionText: cand.questionText || cand.raw || 'Savol',
             raw: cand.raw || cand.questionText || '',
             options: opts,
-            error: 'Tiklandi',
+            error: hasCorrect ? 'Tiklandi' : 'Qo‘lda tanlash talab etiladi',
           };
         });
         return {
@@ -271,35 +285,29 @@ async function executeQueryAction(verifiedToken, action, data) {
         let totalValid = validQuestionsToAdd.length;
         if (userId) {
           try {
-            const redisConnection = require('../services/redisService');
-            const sessionKey = `tg_session:${userId}`;
-            const rawSession = await redisConnection.get(sessionKey);
-            let session = rawSession ? JSON.parse(rawSession) : { data: {} };
-            if (!session) session = { data: {} };
-            if (!session.data) session.data = {};
+            await updateRedisSessionAtomically(userId, (session) => {
+              const existingValid = Array.isArray(session.data.questions) ? session.data.questions : [];
+              const existingSet = new Set(existingValid.map(item => `${item.question}::${(item.options || []).join('|')}`));
+              const deduplicatedNew = validQuestionsToAdd.filter(
+                item => !existingSet.has(`${item.question}::${(item.options || []).join('|')}`)
+              );
 
-            const existingValid = Array.isArray(session.data.questions) ? session.data.questions : [];
-            const existingSet = new Set(existingValid.map(item => `${item.question}::${(item.options || []).join('|')}`));
-            const deduplicatedNew = validQuestionsToAdd.filter(
-              item => !existingSet.has(`${item.question}::${(item.options || []).join('|')}`)
-            );
+              const updatedQuestions = [...existingValid, ...deduplicatedNew];
+              session.data.questions = updatedQuestions;
+              session.data.invalidQs = remainingInvalid;
+              delete session.data.fixing_error_index;
+              if (session.data.fixedKeysDraft) delete session.data.fixedKeysDraft;
 
-            const updatedQuestions = [...existingValid, ...deduplicatedNew];
-            session.data.questions = updatedQuestions;
-            session.data.invalidQs = remainingInvalid;
-            session.data.fixing_error_index = undefined;
-            if (session.data.fixedKeysDraft) delete session.data.fixedKeysDraft;
-
-            if (session.data.is_auto_docx) {
-              const chunks = [];
-              for (let i = 0; i < updatedQuestions.length; i += 25) {
-                chunks.push(updatedQuestions.slice(i, i + 25));
+              if (session.data.is_auto_docx) {
+                const chunks = [];
+                for (let i = 0; i < updatedQuestions.length; i += 25) {
+                  chunks.push(updatedQuestions.slice(i, i + 25));
+                }
+                session.data.chunks = chunks;
               }
-              session.data.chunks = chunks;
-            }
 
-            totalValid = updatedQuestions.length;
-            await redisConnection.set(sessionKey, JSON.stringify(session), 'EX', 86400);
+              totalValid = updatedQuestions.length;
+            });
           } catch (err) {
             logger.warn('save_docx session update in redis failed/offline:', err?.message);
           }
@@ -320,16 +328,13 @@ async function executeQueryAction(verifiedToken, action, data) {
 
       if (qIdx >= 0 && userId) {
         try {
-          const redisConnection = require('../services/redisService');
-          const sessionKey = `tg_session:${userId}`;
-          const raw = await redisConnection.get(sessionKey);
-          if (raw) {
-            const session = JSON.parse(raw);
-            if (session?.data?.invalidQs && session.data.invalidQs.length > qIdx) {
+          await updateRedisSessionAtomically(userId, (session) => {
+            if (Array.isArray(session.data.invalidQs) && session.data.invalidQs.length > qIdx) {
               session.data.invalidQs.splice(qIdx, 1);
-              await redisConnection.set(sessionKey, JSON.stringify(session), 'EX', 86400);
+              return true;
             }
-          }
+            return false;
+          });
         } catch (err) {
           logger.warn('delete_question redis update skipped/offline:', err?.message);
         }

@@ -700,14 +700,19 @@ async function cbManageSubj(ctx) {
   const refId = parts[0];
   const page = parseInt(parts[1], 10) || 0;
 
-  let subject = await dbService.getSubjectById(refId);
+  const isLegacyRef = String(refId).startsWith("legacy_");
+  const cleanTestRef = isLegacyRef ? String(refId).slice(7) : refId;
+  let subject = isLegacyRef ? null : await dbService.getSubjectById(refId);
   let subjTests = [];
 
   if (subject) {
     subjTests = await dbService.getSubjectBlocks(subject.id);
   } else {
-    const testData = await dbService.getUserTest(refId);
+    const testData = await dbService.getUserTest(cleanTestRef);
     if (!testData) return;
+    if (String(testData.creator_id) !== String(ctx.from?.id)) {
+      return ctx.answerCbQuery("⛔ Sizda bu fanni boshqarish huquqi yo'q!", { show_alert: true }).catch(() => {});
+    }
     if (testData.subject_id) {
       subject = await dbService.getSubjectById(testData.subject_id);
       subjTests = await dbService.getSubjectBlocks(testData.subject_id);

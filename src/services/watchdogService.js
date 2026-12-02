@@ -61,6 +61,11 @@ function runMemoryHygieneSweep() {
       if (typeof scheduleHandler.cleanup === 'function') scheduleHandler.cleanup();
     } catch {}
 
+    try {
+      const coreQuiz = require('../handlers/coreQuiz');
+      if (typeof coreQuiz.sweepQuizCaches === 'function') coreQuiz.sweepQuizCaches();
+    } catch {}
+
     const mem = process.memoryUsage();
     const rssMb = Math.round(mem.rss / 1024 / 1024);
     const externalMb = Math.round(((mem.external || 0) + (mem.arrayBuffers || 0)) / 1024 / 1024);

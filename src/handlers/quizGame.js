@@ -189,29 +189,41 @@ async function initAndStartTest(
     await sendNextQuestion(chatId, telegram);
   }
 }
-async function cbSubject(ctx) {
-  await ctx.answerCbQuery().catch(() => { });
-  const subjectKey = parseSuffix(ctx.callbackQuery.data, "subj_");
+async function renderSubjectMenu(ctx, subjectKey) {
   const subjName = escapeHtml(SUBJECTS[subjectKey] || "Fan");
   const botInfo = await ctx.telegram.getMe(); // Bot usernamesini olamiz
   const userId = ctx.from?.id;
 
-  // Asosiy tugmalar (Bloklar) ni olamiz
+  // Eng tepasiga "Guruhda Marafon o'ynash" tugmasini qo'shamiz (keshni mutatsiya qilmasdan)
   const blocksKb = getBlocksKeyboard(subjectKey, 0, userId);
-
-  // Eng tepasiga "Guruhda Marafon o'ynash" tugmasini qo'shamiz
-  blocksKb.reply_markup.inline_keyboard.unshift([
+  const marathonBtnRow = [
     Markup.button.url(
       "🏃 Butun fanni Guruhda o'ynash (Marafon)",
       `https://t.me/${botInfo.username}?startgroup=offs_${subjectKey}`,
     ),
-  ]);
+  ];
+  const kbWithMarathon = {
+    ...blocksKb,
+    reply_markup: {
+      ...(blocksKb.reply_markup || {}),
+      inline_keyboard: [
+        marathonBtnRow,
+        ...((blocksKb.reply_markup?.inline_keyboard) || []),
+      ],
+    },
+  };
 
   await safeEdit(
     ctx,
     `📚 <b>${subjName}</b>\n\nQuyidagi blokdan birini tanlang yoki maxsus rejimlardan foydalaning:`,
-    { parse_mode: "HTML", ...blocksKb },
+    { parse_mode: "HTML", ...kbWithMarathon },
   );
+}
+
+async function cbSubject(ctx) {
+  await ctx.answerCbQuery().catch(() => { });
+  const subjectKey = parseSuffix(ctx.callbackQuery.data, "subj_");
+  return renderSubjectMenu(ctx, subjectKey);
 }
 
 async function cbPage(ctx) {
@@ -694,6 +706,14 @@ async function cbStopTest(ctx) {
       };
       return isCb ? safeEdit(ctx, msg, kbd) : ctx.reply(msg, kbd);
     }
+    if (ctx.chat?.type !== "private") {
+      const { canManageLobbyOrGame } = require("./groupQuizLogic");
+      const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
+      if (!canManage) {
+        const deny = "⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini to'xtata oladi!";
+        return isCb ? ctx.answerCbQuery(deny, { show_alert: true }).catch(() => {}) : ctx.reply(deny);
+      }
+    }
     // 🛑 UX Flow: Telegramdagi aktiv so'rovnomani (poll) to'xtatamiz va taymerni muzlatamiz
     if (session.msgId) {
       await ctx.telegram.stopPoll(chatId, session.msgId).catch(() => { });
@@ -758,13 +778,20 @@ async function cbStopTest(ctx) {
 // ─── 2. DAVOM ETISH (Resume) ─────────────
 async function cbPauseResume(ctx) {
   await ctx.answerCbQuery("▶️ Test davom etmoqda...").catch(() => { });
-  await safeDelete(ctx); // Pauza menyusini o'chiramiz
   
   const chatId = ctx.chat.id;
   const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     const session = await sessionService.getActiveTest(chatId);
     if (session && session.status === 'paused') {
+      if (ctx.chat?.type !== "private") {
+        const { canManageLobbyOrGame } = require("./groupQuizLogic");
+        const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
+        if (!canManage) {
+          return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini davom ettira oladi!", { show_alert: true }).catch(() => {});
+        }
+      }
+      await safeDelete(ctx); // Pauza menyusini o'chiramiz
       session.status = 'running';
       session.consecutiveTimeouts = 0;
       await sessionService.setActiveTest(chatId, session);
@@ -782,12 +809,23 @@ async function cbPauseResume(ctx) {
 
 // ─── 3. SHU YERDA YAKUNLASH VA NATIJANI KO'RISH (Finish) ─────────────
 async function cbPauseFinish(ctx) {
+  const chatId = ctx.chat.id;
+  if (ctx.chat?.type !== "private") {
+    const session = await sessionService.getActiveTest(chatId);
+    if (session) {
+      const { canManageLobbyOrGame } = require("./groupQuizLogic");
+      const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
+      if (!canManage) {
+        return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini yakunlaya oladi!", { show_alert: true }).catch(() => {});
+      }
+    }
+  }
   await ctx.answerCbQuery("🏁 Yakunlanmoqda...").catch(() => { });
   await safeDelete(ctx); // Pauza menyusini o'chiramiz
 
   // Asosiy dvijokdagi yakunlash funksiyasini chaqiramiz
   const { finishTest } = require("./coreQuiz");
-  await finishTest(ctx.chat.id, ctx.telegram);
+  await finishTest(chatId, ctx.telegram);
 }
 
 // ─── 4. JAVONGA SAQLASH UCHUN TAYYORLASH (Shelf) ─────────────
@@ -799,6 +837,13 @@ async function cbPauseShelf(ctx) {
     const session = await sessionService.getActiveTest(chatId);
 
     if (!session) return safeEdit(ctx, "⚠️ Faol test topilmadi.");
+    if (ctx.chat?.type !== "private") {
+      const { canManageLobbyOrGame } = require("./groupQuizLogic");
+      const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
+      if (!canManage) {
+        return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini javonga saqlay oladi!", { show_alert: true }).catch(() => {});
+      }
+    }
 
     // Chala qolgan ma'lumotlarni yig'amiz
     let saveTestId = session.testId;
@@ -1383,7 +1428,7 @@ async function cbWmStop(ctx) {
           }
           return showUgcSubjectBlocks(ctx, null, null);
         } else if (state.subjectKey && state.subjectKey !== "main" && SUBJECTS[state.subjectKey]) {
-          return cbSubject({ ...ctx, callbackQuery: { data: `subj_${state.subjectKey}` } });
+          return renderSubjectMenu(ctx, state.subjectKey);
         }
       } catch {}
     }
@@ -1586,6 +1631,13 @@ async function cbForceFinish(ctx) {
     // 1. Faol test sessiyasini topib, barcha harakatlarni muzlatamiz
     const session = await sessionService.getActiveTest(chatId);
     if (session) {
+      if (ctx.chat?.type !== "private") {
+        const { canManageLobbyOrGame } = require("./groupQuizLogic");
+        const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
+        if (!canManage) {
+          return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini yakunlaya oladi!", { show_alert: true }).catch(() => {});
+        }
+      }
       if (session.msgId) {
         await ctx.telegram.stopPoll(chatId, session.msgId).catch(() => { });
       }
@@ -1622,15 +1674,20 @@ async function cbForceFinish(ctx) {
 // ─── RESUME TEST ─────────────────────────────────────────────
 async function cbResumeTest(ctx) {
   await ctx.answerCbQuery("Davom etamiz...").catch(() => {});
-  const chatId = ctx.from?.id || ctx.chat?.id;
-  try {
-    await ctx.deleteMessage().catch(() => {});
-  } catch {}
+  const chatId = ctx.chat?.id || ctx.from?.id;
   
   const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     const session = await sessionService.getActiveTest(chatId);
     if (session && session.status === 'paused') {
+      if (ctx.chat?.type !== "private") {
+        const { canManageLobbyOrGame } = require("./groupQuizLogic");
+        const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
+        if (!canManage) {
+          return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini davom ettira oladi!", { show_alert: true }).catch(() => {});
+        }
+      }
+      await ctx.deleteMessage().catch(() => {});
       session.status = 'running';
       session.consecutiveTimeouts = 0;
       await sessionService.setActiveTest(chatId, session);

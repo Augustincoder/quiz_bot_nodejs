@@ -55,6 +55,7 @@ class Mutex {
           waitTimer = setTimeout(() => {
             reject(new Error(`Mutex queue timeout for key: ${lockKey}`));
           }, timeoutMs);
+          if (waitTimer.unref) waitTimer.unref();
         }),
       ]);
     } catch (err) {
@@ -88,6 +89,7 @@ class Mutex {
       execTimer = setTimeout(() => {
         reject(new Error(`Mutex execution timeout exceeded (${timeoutMs}ms) for key: ${key}`));
       }, timeoutMs);
+      if (execTimer.unref) execTimer.unref();
     });
 
     try {

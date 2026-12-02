@@ -1,5 +1,6 @@
 'use strict';
 const { z } = require('zod');
+const { safeTruncateExplanation } = require('../core/questionUtils');
 
 // QATTIQ CHEKLOV OLIB TASHLANDI:
 // Endi o'zbek kirill harflari, lotin harflari (o', g'), bo'sh joy (probel), 
@@ -95,7 +96,6 @@ function sanitizeQuizQuestions(rawQuestions) {
       resolvedCorrectIdx = 0;
     }
 
-    const { safeTruncateExplanation } = require('../core/questionUtils');
     cleanList.push({
       question,
       options,

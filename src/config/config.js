@@ -55,7 +55,10 @@ const APP_URL = env('APP_URL') ||
   env('WEBAPP_URL') ||
   env('SERVER_URL') ||
   env('BASE_URL') ||
+  env('PUBLIC_URL') ||
   env('NF_PUBLIC_URL') ||
+  env('RENDER_EXTERNAL_URL') ||
+  env('RAILWAY_STATIC_URL') ||
   'https://p01--quiz-bot-nodejs--hqhlj8nqhyp9.code.run';
 
 if (!BOT_TOKEN) {

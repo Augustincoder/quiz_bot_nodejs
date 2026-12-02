@@ -88,12 +88,23 @@ function paginationRow(prefix, currentPage, totalPages) {
   return nav;
 }
 
+function cloneInlineKeyboardMarkup(kb) {
+  if (!kb || !kb.reply_markup || !Array.isArray(kb.reply_markup.inline_keyboard)) return kb;
+  return {
+    ...kb,
+    reply_markup: {
+      ...kb.reply_markup,
+      inline_keyboard: kb.reply_markup.inline_keyboard.map((row) => (Array.isArray(row) ? [...row] : row)),
+    },
+  };
+}
+
 function getBlocksKeyboard(subjectKey, page = 0, userId = null) {
   const isFlashcardEnabled = featureFlagService
     ? featureFlagService.isFeatureEnabledSync('FEATURE_BLITZ_FLASHCARD', userId)
     : false;
   const cacheKey = `${subjectKey}:${page}:${isFlashcardEnabled ? 1 : 0}`;
-  if (blocksKbCache.has(cacheKey)) return blocksKbCache.get(cacheKey);
+  if (blocksKbCache.has(cacheKey)) return cloneInlineKeyboardMarkup(blocksKbCache.get(cacheKey));
 
   const db = _memoryDb || {};
   const subjectTests = db[subjectKey] || {};
@@ -146,7 +157,7 @@ function getBlocksKeyboard(subjectKey, page = 0, userId = null) {
 
   const kb = Markup.inlineKeyboard(buttons);
   blocksKbCache.set(cacheKey, kb);
-  return kb;
+  return cloneInlineKeyboardMarkup(kb);
 }
 
 function getTimetableKeyboard() {

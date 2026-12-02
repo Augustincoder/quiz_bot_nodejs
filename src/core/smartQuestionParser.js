@@ -239,7 +239,7 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
 
   // Can we use `+` as correct option marker?
   // Yes, if optionDelimiter is NOT `+` (e.g. in HEMIS where +Option indicates correct answer)
-  const canUsePlusAsAnswerKey = hierarchy.optionDelimiter !== /\+{3,}/ && hierarchy.type !== 'EQUAL_QUESTION_PLUS_OPTION';
+  const canUsePlusAsAnswerKey = hierarchy.type !== 'EQUAL_QUESTION_PLUS_OPTION';
 
   for (let bIdx = 0; bIdx < rawBlocks.length; bIdx++) {
     const block = rawBlocks[bIdx];

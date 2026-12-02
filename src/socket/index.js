@@ -5,6 +5,7 @@ const { socketAuthMiddleware } = require("./auth");
 const roomManager = require("./roomManager");
 const { isPostgresAvailable, query: pgQuery } = require("../lib/postgres");
 const { advanceQuestion, showLeaderboard } = require('./gameLoop');
+const logger = require('../core/logger');
 
 let io;
 

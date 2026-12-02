@@ -22,11 +22,6 @@ function isPostgresAvailable() {
 
 if (!databaseUrl) {
   logger.warn('DATABASE_URL is not set in environment. PostgreSQL disabled; running in offline/in-memory mode.');
-  pool = new Pool({
-    connectionTimeoutMillis: 5000,
-    idleTimeoutMillis: 30000,
-  });
-  pool.on('error', () => {});
 } else {
   try {
     let normalizedUrl = databaseUrl;

@@ -707,9 +707,21 @@ async function updateNoteStatus(noteId, telegramId, newStatus, newTargetDate = n
         sets.push(`target_start_time = $${pIdx++}`);
       }
       if (extraFields && typeof extraFields === 'object') {
+        const ALLOWED_NOTE_EXTRA_FIELDS = new Set([
+          'notified_evening_at',
+          'notified_before_class_at',
+          'note_text',
+          'media_file_id',
+          'media_type',
+          'subject_name',
+          'subject_norm',
+          'target_lesson_type',
+        ]);
         for (const [k, v] of Object.entries(extraFields)) {
-          params.push(v);
-          sets.push(`${k} = $${pIdx++}`);
+          if (ALLOWED_NOTE_EXTRA_FIELDS.has(k)) {
+            params.push(v);
+            sets.push(`${k} = $${pIdx++}`);
+          }
         }
       }
 

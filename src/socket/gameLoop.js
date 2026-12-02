@@ -66,6 +66,7 @@ async function advanceQuestion(roomCode) {
     mode: 'kahoot'
   });
 
+  const actionTimeoutMs = Math.max(5, Number(questionPayload.timeLimit) || 20) * 1000;
   room.readTimer = setTimeout(() => {
     room.readTimer = null;
     room.status = 'action';
@@ -77,8 +78,10 @@ async function advanceQuestion(roomCode) {
         if (room.status === 'action' && room.currentIndex === qIndex + 1) {
             showLeaderboard(roomCode, room);
         }
-    }, 20000); // 20s Kahoot timer
+    }, actionTimeoutMs);
+    if (room.actionTimer.unref) room.actionTimer.unref();
   }, readTimerMs);
+  if (room.readTimer.unref) room.readTimer.unref();
 }
 
 function showLeaderboard(roomCode, room) {

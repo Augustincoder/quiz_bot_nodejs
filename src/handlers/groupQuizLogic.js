@@ -6,6 +6,7 @@ const sessionService = require('../services/sessionService');
 const dbService = require('../services/dbService');
 const { resolveShareParam } = require('../services/shareService');
 const { safeDelete, escapeHtml, naturalSortBlocks } = require('../core/utils');
+const logger = require('../core/logger');
 
 // Kutish zalini chizish (yaratish yoki yangilash) uchun yordamchi funksiya
 async function renderLobby(ctx, chatId, room, messageId = null) {
@@ -54,7 +55,7 @@ async function renderLobby(ctx, chatId, room, messageId = null) {
       ...Markup.inlineKeyboard(buttons)
     }).catch((err) => {
       if (!err?.description?.includes('message is not modified')) {
-        console.error('renderLobby edit error:', err.message);
+        logger.error('renderLobby edit error:', { error: err.message });
       }
     });
   } else {
@@ -63,7 +64,7 @@ async function renderLobby(ctx, chatId, room, messageId = null) {
       ...Markup.inlineKeyboard(buttons)
     };
     if (room.messageThreadId) sendOpts.message_thread_id = room.messageThreadId;
-    await ctx.telegram.sendMessage(chatId, text, sendOpts).catch((err) => console.error('renderLobby send error:', err.message));
+    await ctx.telegram.sendMessage(chatId, text, sendOpts).catch((err) => logger.error('renderLobby send error:', { error: err.message }));
   }
 }
 
@@ -129,10 +130,13 @@ async function createLobby(ctx, param) {
     const parts = param.split('_');
     const testId = parts.pop();
     const subject = parts.slice(1).join('_');
-    testData = (memDb[subject] || {})[testId];
-    if (!testData) return ctx.reply("❌ Rasmiy test topilmadi.");
-    testData.subject = subject; 
-    testData.block_name = `${testId}-Blok`;
+    const rawTestData = (memDb[subject] || {})[testId];
+    if (!rawTestData) return ctx.reply("❌ Rasmiy test topilmadi.");
+    testData = {
+      ...rawTestData,
+      subject,
+      block_name: `${testId}-Blok`,
+    };
     mode = 'block';
     isOfficial = true;
   } else if (param.startsWith('offs_')) { 
@@ -141,8 +145,12 @@ async function createLobby(ctx, param) {
     const blocks = memDb[subject] || {};
     const firstBlockId = Object.keys(blocks)[0];
     if (!firstBlockId) return ctx.reply("❌ Bu fanda rasmiy testlar yo'q.");
-    testData = blocks[firstBlockId];
-    testData.subject = subject;
+    const rawFirstBlock = blocks[firstBlockId];
+    testData = {
+      ...rawFirstBlock,
+      subject,
+      block_name: rawFirstBlock.block_name || `${firstBlockId}-Blok`,
+    };
     mode = 'marathon';
     isOfficial = true;
   } else {
@@ -186,7 +194,7 @@ async function cbRoomReady(ctx) {
     await renderLobby(ctx, chatId, room, ctx.callbackQuery.message.message_id);
     await ctx.answerCbQuery("Ro'yxatga qo'shildingiz!").catch(() => {});
   } catch (e) {
-    console.error('cbRoomReady error:', e.message);
+    logger.error('cbRoomReady error:', { error: e.message });
   } finally {
     unlock();
   }
@@ -231,7 +239,7 @@ async function cbRoomToggleAuto(ctx) {
       : '⏱ O\'chirildi: Har bir savol to\'liq 30 soniya davom etadi!';
     await ctx.answerCbQuery(statusMsg, { show_alert: false }).catch(() => {});
   } catch (e) {
-    console.error('cbRoomToggleAuto error:', e.message);
+    logger.error('cbRoomToggleAuto error:', { error: e.message });
   } finally {
     unlock();
   }
@@ -377,7 +385,7 @@ async function cbRoomStart(ctx) {
     await sendNextQuestion(chatId, ctx.telegram);
 
   } catch (e) {
-    console.error('cbRoomStart error:', e.message);
+    logger.error('cbRoomStart error:', { error: e.message });
   } finally {
     unlock();
   }
@@ -399,7 +407,7 @@ async function cbRoomCancel(ctx) {
     await safeDelete(ctx);
     await ctx.reply("❌ Musobaqa bekor qilindi.");
   } catch (e) {
-    console.error('cbRoomCancel error:', e.message);
+    logger.error('cbRoomCancel error:', { error: e.message });
   }
 }
 // 5. Marafonda keyingi blokni boshlash tugmasi (Muallif yoki Guruh Admini uchun)
@@ -440,7 +448,7 @@ async function cbRoomNextBlock(ctx) {
      const { sendNextQuestion } = require('./coreQuiz');
      await sendNextQuestion(chatId, ctx.telegram);
   } catch(e) {
-     console.error('cbRoomNextBlock err:', e.message);
+     logger.error('cbRoomNextBlock err:', { error: e.message });
   } finally {
      unlock();
   }

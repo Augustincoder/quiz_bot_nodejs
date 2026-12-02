@@ -282,7 +282,13 @@ async function getAllUserStats(options = {}) {
 
   if (isPostgresAvailable()) {
     try {
-      const res = await pgQuery(`SELECT ${selectFields} FROM user_stats`);
+      const limitVal = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : null;
+      const offsetVal = Number.isInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
+      const sql = limitVal
+        ? `SELECT ${selectFields} FROM user_stats ORDER BY user_id ASC LIMIT $1 OFFSET $2`
+        : `SELECT ${selectFields} FROM user_stats`;
+      const params = limitVal ? [limitVal, offsetVal] : [];
+      const res = await pgQuery(sql, params);
       clearDbError();
       return res.rows;
     } catch (pgErr) {
@@ -416,13 +422,10 @@ async function getAggregatedAdminStats() {
     let totalWrong   = 0;
 
     for (const stat of allStats) {
-      const history = stat.history;
-      if (!Array.isArray(history) || !history.length) {
-        totalCorrect += stat.total_correct || 0;
-        totalWrong   += stat.total_wrong   || 0;
-        totalTests   += stat.tests_completed || 0;
-        continue;
-      }
+      const history = Array.isArray(stat.history) ? stat.history : [];
+      totalCorrect += Number(stat.total_correct) || 0;
+      totalWrong   += Number(stat.total_wrong)   || 0;
+      totalTests   += Math.max(Number(stat.tests_completed) || 0, history.length);
 
       let isActive    = false;
       let todayCount  = 0;
@@ -431,12 +434,9 @@ async function getAggregatedAdminStats() {
         const ts = h.timestamp ? (typeof h.timestamp === 'string' ? new Date(h.timestamp).getTime() : h.timestamp) : 0;
         if (!isActive && ts > sevenDaysAgo) isActive = true;
         if (ts > todayStart) todayCount++;
-        totalCorrect += h.correct || 0;
-        totalWrong   += h.wrong   || 0;
       }
 
       if (isActive) activeUsers++;
-      totalTests += history.length;
       todayTests += todayCount;
     }
 
@@ -629,10 +629,16 @@ async function getAllUserNames() {
   return [];
 }
 
-async function getAllUsers() {
+async function getAllUsers(options = {}) {
   if (isPostgresAvailable()) {
     try {
-      const res = await pgQuery('SELECT * FROM users ORDER BY created_at DESC');
+      const limitVal = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : null;
+      const offsetVal = Number.isInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
+      const sql = limitVal
+        ? 'SELECT * FROM users ORDER BY created_at DESC LIMIT $1 OFFSET $2'
+        : 'SELECT * FROM users ORDER BY created_at DESC';
+      const params = limitVal ? [limitVal, offsetVal] : [];
+      const res = await pgQuery(sql, params);
       clearDbError();
       return res.rows;
     } catch (pgErr) {

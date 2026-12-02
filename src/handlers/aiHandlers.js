@@ -2,7 +2,8 @@
 const { Markup } = require('telegraf');
 const aiService = require('../services/aiService');
 const aiRateLimiter = require('../services/aiRateLimiter');
-const { States, setState, safeEdit, clearState, backToMainKb, isAdmin: checkIsAdmin, TTLMap } = require('../core/utils');
+const { States, setState, safeEdit, clearState, backToMainKb, isAdmin: checkIsAdmin, TTLMap, truncateText } = require('../core/utils');
+const logger = require('../core/logger');
 
 // ============================================
 // 📊 RATE LIMITING VA USAGE TRACKING
@@ -238,23 +239,35 @@ async function onEssayInput(ctx) {
 
             const remaining = userCheck.remaining !== undefined ? userCheck.remaining : '∞';
             const footer = `\n\n📊 Qolgan limitingiz: ${remaining}\n${AI_WARNING_TEXT}`;
+            const formattedBody = truncateText(`${analysis}${footer}`, 4000);
 
-            await ctx.telegram.editMessageText(
-                ctx.chat.id,
-                msg.message_id,
-                undefined,
-                `${analysis}${footer}`,
-                { parse_mode: 'HTML', ...backToMainKb() }
-            );
+            try {
+                await ctx.telegram.editMessageText(
+                    ctx.chat.id,
+                    msg.message_id,
+                    undefined,
+                    formattedBody,
+                    { parse_mode: 'HTML', ...backToMainKb() }
+                );
+            } catch (editErr) {
+                const plainText = formattedBody.replace(/<[^>]+>/g, '');
+                await ctx.telegram.editMessageText(
+                    ctx.chat.id,
+                    msg.message_id,
+                    undefined,
+                    plainText.slice(0, 4000),
+                    backToMainKb()
+                ).catch(() => ctx.reply(plainText.slice(0, 4000), backToMainKb()).catch(() => {}));
+            }
         } catch (e) {
-            console.error("AI tahlil xatosi:", e.message);
+            logger.error("AI tahlil xatosi:", { userId, error: e.message });
             await ctx.telegram.editMessageText(
                 ctx.chat.id,
                 msg.message_id,
                 undefined,
                 "❌ Xatolik yuz berdi. Iltimos, keyinroq urinib ko'ring.\n\nAdmin: @AvazovM",
                 backToMainKb()
-            );
+            ).catch(() => {});
         }
 
         clearState(ctx);

@@ -3,7 +3,6 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const https = require("https");
 const { Markup } = require("telegraf");
 const {
   States,
@@ -13,17 +12,23 @@ const {
   safeEdit,
   parseSuffix,
   isAdmin,
+  downloadFile,
+  TTLMap,
 } = require("../../core/utils");
+const logger = require("../../core/logger");
 const aiRateLimiter = require("../../services/aiRateLimiter");
+
+const activeAiGenUsers = new TTLMap(2 * 60 * 1000, 1000);
 
 const AI_WARNING_TEXT = `\n\n⚠️ <b>Eslatma:</b> <i>Bu javoblar tezkor AI modellarida tayyorlanmoqda va xatolar ehtimolligi bor. Rasmiy imtihonga tayyorlanayotganlar yoki Pro modellar uchun adminga murojaat qiling:</i> @AvazovM`;
 
 // Matn va savollar soni nisbatini tekshirish (1 savol = 8 so'z)
 function validateAiRequest(text, requestedCount) {
-  if (requestedCount === "auto") return { valid: true };
+  if (!requestedCount || requestedCount === "auto") return { valid: true };
 
-  const wordCount = text.trim().split(/\s+/).length;
   const count = parseInt(requestedCount, 10);
+  if (!Number.isInteger(count) || count < 1 || count > 50) return { valid: true };
+  const wordCount = String(text || "").trim().split(/\s+/).filter(Boolean).length;
   const minWordsRequired = count * 8;
 
   if (wordCount < minWordsRequired) {
@@ -126,6 +131,10 @@ async function cbAiModeImage(ctx) {
 
 async function onAiTextInput(ctx) {
   const userId = ctx.from?.id;
+  if (!userId) return;
+  if (activeAiGenUsers.has(userId)) {
+    return ctx.reply("⏳ Oldingi AI test so'rovingiz bajarilmoqda, iltimos biroz kuting...").catch(() => {});
+  }
   const limitCheck = await aiRateLimiter.checkUserLimit(userId, false, isAdmin(userId));
   if (!limitCheck.allowed) {
     return ctx.reply(
@@ -146,22 +155,34 @@ async function onAiTextInput(ctx) {
       ]),
     });
 
+  activeAiGenUsers.set(userId, true);
   const msg = await ctx.reply("⏳ <i>AI matnni tahlil qilmoqda...</i>", {
     parse_mode: "HTML",
   });
-  const aiService = require("../../services/aiService");
-  const generatedQuestions = await aiService.generateQuizFromText(
-    text,
-    data.ai_count,
-  );
-  if (generatedQuestions && generatedQuestions.length > 0) {
-    await aiRateLimiter.recordUserUsage(userId).catch(() => {});
+  try {
+    const aiService = require("../../services/aiService");
+    const generatedQuestions = await aiService.generateQuizFromText(
+      text,
+      data.ai_count,
+    );
+    if (generatedQuestions && generatedQuestions.length > 0) {
+      await aiRateLimiter.recordUserUsage(userId).catch(() => {});
+    }
+    await processAiResult(ctx, msg.message_id, generatedQuestions);
+  } catch (e) {
+    logger.error("onAiTextInput error:", { userId, error: e.message });
+    await processAiResult(ctx, msg.message_id, null);
+  } finally {
+    activeAiGenUsers.delete(userId);
   }
-  await processAiResult(ctx, msg.message_id, generatedQuestions);
 }
 
 async function onAiQuestionsInput(ctx) {
   const userId = ctx.from?.id;
+  if (!userId) return;
+  if (activeAiGenUsers.has(userId)) {
+    return ctx.reply("⏳ Oldingi AI test so'rovingiz bajarilmoqda, iltimos biroz kuting...").catch(() => {});
+  }
   const limitCheck = await aiRateLimiter.checkUserLimit(userId, false, isAdmin(userId));
   if (!limitCheck.allowed) {
     return ctx.reply(
@@ -172,19 +193,31 @@ async function onAiQuestionsInput(ctx) {
 
   const text = ctx.message.text;
   if (!text || text.length < 10) return ctx.reply("⚠️ Savollarni kiriting.");
+  activeAiGenUsers.set(userId, true);
   const msg = await ctx.reply("⏳ <i>AI javoblar tuzmoqda...</i>", {
     parse_mode: "HTML",
   });
-  const aiService = require("../../services/aiService");
-  const generatedQuestions = await aiService.generateOptionsForQuestions(text);
-  if (generatedQuestions && generatedQuestions.length > 0) {
-    await aiRateLimiter.recordUserUsage(userId).catch(() => {});
+  try {
+    const aiService = require("../../services/aiService");
+    const generatedQuestions = await aiService.generateOptionsForQuestions(text);
+    if (generatedQuestions && generatedQuestions.length > 0) {
+      await aiRateLimiter.recordUserUsage(userId).catch(() => {});
+    }
+    await processAiResult(ctx, msg.message_id, generatedQuestions);
+  } catch (e) {
+    logger.error("onAiQuestionsInput error:", { userId, error: e.message });
+    await processAiResult(ctx, msg.message_id, null);
+  } finally {
+    activeAiGenUsers.delete(userId);
   }
-  await processAiResult(ctx, msg.message_id, generatedQuestions);
 }
 
 async function onAiImageInput(ctx) {
   const userId = ctx.from?.id;
+  if (!userId) return;
+  if (activeAiGenUsers.has(userId)) {
+    return ctx.reply("⏳ Oldingi AI test so'rovingiz bajarilmoqda, iltimos biroz kuting...").catch(() => {});
+  }
   const limitCheck = await aiRateLimiter.checkUserLimit(userId, false, isAdmin(userId));
   if (!limitCheck.allowed) {
     return ctx.reply(
@@ -197,27 +230,17 @@ async function onAiImageInput(ctx) {
   if (!photoArray || photoArray.length === 0)
     return ctx.reply("⚠️ Iltimos, kitob yoki matnning rasmini yuboring.");
 
+  activeAiGenUsers.set(userId, true);
   const msg = await ctx.reply("⏳ <i>AI rasmni o'qimoqda va test tuzmoqda...</i>", {
     parse_mode: "HTML",
   });
 
-  const photo = photoArray[photoArray.length - 1];
-  const fileLink = await ctx.telegram.getFileLink(photo.file_id);
-  const filePath = path.join(os.tmpdir(), `ai_img_${Date.now()}.jpg`);
+  const filePath = path.join(os.tmpdir(), `ai_img_${userId}_${Date.now()}.jpg`);
 
   try {
-    await new Promise((resolve, reject) => {
-      const file = fs.createWriteStream(filePath);
-      https
-        .get(fileLink.href, (res) => {
-          res.pipe(file);
-          file.on("finish", () => {
-            file.close();
-            resolve();
-          });
-        })
-        .on("error", reject);
-    });
+    const photo = photoArray[photoArray.length - 1];
+    const fileLink = await ctx.telegram.getFileLink(photo.file_id);
+    await downloadFile(fileLink.href, filePath);
 
     const aiService = require("../../services/aiService");
     const data = await getData(ctx);
@@ -233,7 +256,7 @@ async function onAiImageInput(ctx) {
 
     await processAiResult(ctx, msg.message_id, generatedQuestions);
   } catch (e) {
-    console.error("Rasm qabul qilishda xato:", e);
+    logger.error("Rasm qabul qilishda xato:", { userId, error: e.message });
     await ctx.telegram.editMessageText(
       ctx.chat.id,
       msg.message_id,
@@ -244,8 +267,9 @@ async function onAiImageInput(ctx) {
           [Markup.button.callback("🔙 Ortga", "fmt_ai")],
         ]),
       },
-    );
+    ).catch(() => {});
   } finally {
+    activeAiGenUsers.delete(userId);
     if (filePath) await fs.promises.unlink(filePath).catch(() => {});
   }
 }
@@ -262,7 +286,7 @@ async function processAiResult(ctx, msgId, generatedQuestions) {
           [Markup.button.callback("🔙 Ortga (AI menyusiga)", "fmt_ai")],
         ]),
       },
-    );
+    ).catch(() => {});
   }
   const data = await getData(ctx);
   const questions = [...(data.questions || []), ...generatedQuestions];
@@ -289,7 +313,7 @@ async function processAiResult(ctx, msgId, generatedQuestions) {
         [Markup.button.callback(finishText, finishAction)],
       ]),
     },
-  );
+  ).catch(() => {});
 }
 
 module.exports = {

@@ -562,7 +562,14 @@ async function cbFixAutoAll(ctx) {
   }
 
   const questions = data.questions || [];
-  const res = await aiDocxHealer.batchAutoHeal(invalidQs, process.env.GEMINI_API_KEY);
+  let res;
+  try {
+    res = await aiDocxHealer.batchAutoHeal(invalidQs, process.env.GEMINI_API_KEY);
+  } catch (err) {
+    logger.error('cbFixAutoAll batchAutoHeal error:', { error: err?.message });
+    await ctx.reply("⚠️ AI avto-tuzatishda vaqtinchalik xatolik yuz berdi. Savollarni qo'lda ko'rib chiqishingiz mumkin.").catch(() => {});
+    return cbFixErrors(ctx, 0);
+  }
   const healed = res.healed || [];
   const remaining = res.remainingInvalid || [];
 
@@ -824,25 +831,31 @@ async function handleDocxWidgetQuery(ctx, query) {
         invalidQs,
         ...(data.is_auto_docx ? { chunks } : {}),
       });
+      if (fakeCtx._lastSyncedSessionStr) ctx._lastSyncedSessionStr = fakeCtx._lastSyncedSessionStr;
     }
   } else if (action === 'docx_heal_all' && invalidQs.length > 0) {
-    const healRes = await aiDocxHealer.batchAutoHeal(invalidQs, process.env.GEMINI_API_KEY);
-    const healed = healRes.healed || [];
-    const remaining = healRes.remainingInvalid || [];
+    try {
+      const healRes = await aiDocxHealer.batchAutoHeal(invalidQs, process.env.GEMINI_API_KEY);
+      const healed = healRes.healed || [];
+      const remaining = healRes.remainingInvalid || [];
 
-    if (healed.length > 0) {
-      questions.push(...healed);
-      const chunks = [];
-      if (data.is_auto_docx) {
-        for (let i = 0; i < questions.length; i += 25) {
-          chunks.push(questions.slice(i, i + 25));
+      if (healed.length > 0) {
+        questions.push(...healed);
+        const chunks = [];
+        if (data.is_auto_docx) {
+          for (let i = 0; i < questions.length; i += 25) {
+            chunks.push(questions.slice(i, i + 25));
+          }
         }
+        await updateData(fakeCtx, {
+          questions,
+          invalidQs: remaining,
+          ...(data.is_auto_docx ? { chunks } : {}),
+        });
+        if (fakeCtx._lastSyncedSessionStr) ctx._lastSyncedSessionStr = fakeCtx._lastSyncedSessionStr;
       }
-      await updateData(fakeCtx, {
-        questions,
-        invalidQs: remaining,
-        ...(data.is_auto_docx ? { chunks } : {}),
-      });
+    } catch (err) {
+      logger.warn('docx_heal_all widget query error:', { error: err?.message });
     }
   }
 

@@ -272,17 +272,14 @@ async function batchAutoHeal(invalidQuestions, geminiApiKey = null) {
           correctIdx = detected.correctIndex;
         }
       }
-      if (correctIdx === -1) {
-        // Default to first option in auto-heal
-        correctIdx = 0;
+      if (correctIdx !== -1) {
+        healed.push({
+          question: smashed.questionText,
+          options: smashed.options.map(o => o.cleanText),
+          correct_index: correctIdx,
+        });
+        continue;
       }
-
-      healed.push({
-        question: smashed.questionText,
-        options: smashed.options.map(o => o.cleanText),
-        correct_index: correctIdx,
-      });
-      continue;
     }
 
     // Step 3: Try multi-line recovery with detectFormattedKey
@@ -314,12 +311,10 @@ async function batchAutoHeal(invalidQuestions, geminiApiKey = null) {
         const detected = detectFormattedKey(raw);
         if (detected.correctIndex >= 0 && detected.correctIndex < opts.length) {
           foundCorrect = detected.correctIndex;
-        } else {
-          foundCorrect = 0; // Default first option in auto-heal
         }
       }
 
-      if (opts.length >= 2) {
+      if (opts.length >= 2 && foundCorrect !== -1) {
         healed.push({
           question,
           options: opts,

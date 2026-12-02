@@ -339,6 +339,7 @@ bot.catch((err, ctx) => {
 
 // ═══ REGISTER HANDLERS ═══════════════════════════════════════
 Object.values(handlers).forEach(h => h.register && h.register(bot));
+bot.action("noop", (ctx) => ctx.answerCbQuery().catch(() => {}));
 
 bot.command("start", (ctx) => (handlers.start.cbStart || handlers.start.cmdStart)(ctx));
 bot.command("profile", (ctx) => handlers.profile.cbProfile(ctx));
