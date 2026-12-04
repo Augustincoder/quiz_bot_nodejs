@@ -38,3 +38,8 @@ previews/
 eslint.config.js
 CHANGELOG.md
 README.md
+
+# Rust build artifacts (keep only Linux x64 prebuilt .node binary from CI)
+rust-core/target/
+*.node
+!rust-core/quiz_rust_core.linux-x64-gnu.node

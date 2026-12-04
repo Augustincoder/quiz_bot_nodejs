@@ -44,6 +44,10 @@ __pycache__/
 # Previews
 previews/
 
+# Rust / NAPI-RS build artifacts
+*.node
+rust-core/target/
+
 # Superpowers and worktrees
 .superpowers/
 .worktrees/

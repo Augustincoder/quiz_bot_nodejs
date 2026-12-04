@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const sharp = require('sharp');
+const rustBridge = require('./rustBridge');
 
 // Disable internal libvips cache and concurrency to prevent memory leaks/buildup
 sharp.cache(false);
@@ -1341,6 +1342,27 @@ async function generateScheduleImage(className, schedule, themeName = 'dark', op
 
   if (numRows === 0) throw new Error("Jadval bo'sh");
 
+  const displayGroupName = resolveRawGroupName(className);
+
+  // Fast-path: Rust NAPI-RS 2D renderer (tiny-skia + cosmic-text) guarded by FEATURE_RUST_IMAGE + RenderSemaphore
+  if (!(options && options.returnSvg) && rustBridge.isFlagEnabled(rustBridge.FEATURE_RUST_IMAGE, options)) {
+    const rustBuf = await renderSemaphore.run(() =>
+      rustBridge.renderSchedulePng({
+        className: displayGroupName,
+        schedule,
+        themeName,
+        userId: options?.userId,
+        chatId: options?.chatId,
+        isAdmin: options?.isAdmin,
+        isGroup: options?.isGroup,
+        bypassFlag: options?.bypassFlag,
+      })
+    );
+    if (rustBuf) {
+      return rustBuf;
+    }
+  }
+
   // Guaranteed minimum width per period at crisp 1080p scale (~1920px base width)
   const TARGET_MIN_CELL_W = 350;
   const CONTENT_W = Math.max(1770, maxPeriod * TARGET_MIN_CELL_W);
@@ -1464,8 +1486,6 @@ async function generateScheduleImage(className, schedule, themeName = 'dark', op
       pNum += span;
     }
   }
-
-  const displayGroupName = resolveRawGroupName(className);
 
   let svgString = `
 <svg width="${SVG_W}" height="${svgH}" viewBox="0 0 ${SVG_W} ${svgH}"

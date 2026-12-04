@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const { Worker, isMainThread } = require('worker_threads');
 const logger = require('../../core/logger');
 const {
   normalizeGroupName,
@@ -29,6 +30,7 @@ const {
 const FALLBACK_DEFAULT_NUM = '94';
 const L1_CACHE_TTL = 3 * 60 * 1000;
 const REDIS_TTL_SEC = 10 * 60;
+const WORKER_TIMEOUT_MS = 15000;
 
 let cachedDefaultNum = FALLBACK_DEFAULT_NUM;
 let cachedDefaultNumTime = Date.now();
@@ -365,6 +367,122 @@ function buildIndexedDatabase(raw, defaultNum) {
   };
 }
 
+function syncCanonicalGroupsFromDatabase(db) {
+  if (!db || !db.classesById) return;
+  for (const c of db.classesById.values()) {
+    if (c?.name) registerCanonicalGroup(c.name.trim());
+    if (c?.short) registerCanonicalGroup(c.short.trim());
+  }
+}
+
+function buildIndexedDatabaseSyncFromInput(rawOrPath, defaultNum) {
+  if (typeof rawOrPath === 'string') {
+    const content = fs.readFileSync(rawOrPath);
+    const rawBuf = (content.length >= 2 && content[0] === 0x1f && content[1] === 0x8b)
+      ? zlib.gunzipSync(content)
+      : content;
+    const raw = JSON.parse(rawBuf.toString('utf8'));
+    return buildIndexedDatabase(raw, defaultNum || raw?._defaultNum || FALLBACK_DEFAULT_NUM);
+  }
+  if (Buffer.isBuffer(rawOrPath)) {
+    const rawBuf = (rawOrPath.length >= 2 && rawOrPath[0] === 0x1f && rawOrPath[1] === 0x8b)
+      ? zlib.gunzipSync(rawOrPath)
+      : rawOrPath;
+    const raw = JSON.parse(rawBuf.toString('utf8'));
+    return buildIndexedDatabase(raw, defaultNum || raw?._defaultNum || FALLBACK_DEFAULT_NUM);
+  }
+  return buildIndexedDatabase(rawOrPath, defaultNum || rawOrPath?._defaultNum || FALLBACK_DEFAULT_NUM);
+}
+
+/**
+ * Builds the indexed EduPage database off the main event loop via worker_threads
+ * (with a 15s timeout and automatic synchronous fallback on failure).
+ *
+ * @param {string|Buffer|Object} rawOrPath Disk path, gzip/utf8 Buffer, or parsed JSON object
+ * @param {string} [defaultNum]
+ * @returns {Promise<Object>}
+ */
+async function buildIndexedDatabaseAsync(rawOrPath, defaultNum, options = {}) {
+  if (!rawOrPath) {
+    throw new Error('buildIndexedDatabaseAsync requires rawOrPath');
+  }
+
+  // Try Rust NAPI-RS AsyncTask indexer first when FEATURE_RUST_INDEXER is enabled
+  try {
+    const rustBridge = require('../rustBridge');
+    if (rustBridge.isAvailable()) {
+      if (typeof rawOrPath === 'string') {
+        const rustDb = await rustBridge.indexTimetableFromFile(rawOrPath, defaultNum, options);
+        if (rustDb) return rustDb;
+      } else if (Buffer.isBuffer(rawOrPath)) {
+        const rustDb = await rustBridge.indexTimetableFromBuffer(rawOrPath, defaultNum, options);
+        if (rustDb) return rustDb;
+      }
+    }
+  } catch (rustErr) {
+    logger.debug('Rust indexer bridge skipped, using worker_threads fallback', { error: rustErr.message });
+  }
+
+  if (!isMainThread || (typeof rawOrPath === 'object' && !Buffer.isBuffer(rawOrPath))) {
+    return buildIndexedDatabaseSyncFromInput(rawOrPath, defaultNum);
+  }
+
+  const workerPath = path.resolve(__dirname, '../../workers/timetableIndexWorker.js');
+  const workerData = typeof rawOrPath === 'string'
+    ? { diskPath: rawOrPath, defaultNum }
+    : { rawBuffer: rawOrPath, defaultNum };
+
+  try {
+    const result = await new Promise((resolve, reject) => {
+      let settled = false;
+      const worker = new Worker(workerPath, { workerData });
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        worker.terminate().catch(() => {});
+        reject(new Error(`timetableIndexWorker timed out after ${WORKER_TIMEOUT_MS}ms`));
+      }, WORKER_TIMEOUT_MS);
+      if (timer.unref) timer.unref();
+
+      worker.once('message', (msg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        worker.terminate().catch(() => {});
+        if (msg && msg.ok && msg.result) {
+          resolve(msg.result);
+        } else {
+          reject(new Error(msg?.error || 'timetableIndexWorker returned failure'));
+        }
+      });
+
+      worker.once('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        worker.terminate().catch(() => {});
+        reject(err);
+      });
+
+      worker.once('exit', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`timetableIndexWorker exited unexpectedly with code ${code}`));
+      });
+    });
+
+    syncCanonicalGroupsFromDatabase(result);
+    return result;
+  } catch (err) {
+    logger.warn('buildIndexedDatabaseAsync worker failed, falling back to synchronous indexing', {
+      error: err.message,
+    });
+    return buildIndexedDatabaseSyncFromInput(rawOrPath, defaultNum);
+  }
+}
+
 function getCachedIndexedDatabaseSync() {
   if (l1IndexedDatabase) return l1IndexedDatabase;
   const diskPath = resolveDiskCachePath();
@@ -443,10 +561,10 @@ async function getOrFetchIndexedData(forceRefresh = false) {
   }
 
   if (!forceRefresh && !l1IndexedDatabase) {
-    const diskRaw = await readDiskCacheSafe();
-    if (diskRaw) {
+    const diskPath = resolveDiskCachePath();
+    if (fs.existsSync(diskPath)) {
       try {
-        l1IndexedDatabase = buildIndexedDatabase(diskRaw, diskRaw._defaultNum || FALLBACK_DEFAULT_NUM);
+        l1IndexedDatabase = await buildIndexedDatabaseAsync(diskPath);
         l1CacheTime = Date.now();
         logger.info('EduPage schedule cache instantly restored from L3 Disk Cache on cold boot', {
           classesCount: l1IndexedDatabase.schedulesByClassId.size,
@@ -478,15 +596,10 @@ async function getOrFetchIndexedData(forceRefresh = false) {
             ? await redis.getBuffer(redisKey)
             : await redis.get(redisKey);
           if (cachedData) {
-            let jsonStr;
-            if (Buffer.isBuffer(cachedData) && cachedData.length >= 2 && cachedData[0] === 0x1f && cachedData[1] === 0x8b) {
-              jsonStr = zlib.gunzipSync(cachedData).toString('utf8');
-            } else {
-              jsonStr = cachedData.toString('utf8');
-            }
-            const raw = JSON.parse(jsonStr);
-            if (raw?.r?.dbiAccessorRes?.tables) {
-              l1IndexedDatabase = buildIndexedDatabase(raw, defaultNum);
+            const rawBuf = Buffer.isBuffer(cachedData) ? cachedData : Buffer.from(String(cachedData), 'utf8');
+            const built = await buildIndexedDatabaseAsync(rawBuf, defaultNum);
+            if (built && built.schedulesByClassId) {
+              l1IndexedDatabase = built;
               l1CacheTime = Date.now();
               return l1IndexedDatabase;
             }
@@ -505,9 +618,9 @@ async function getOrFetchIndexedData(forceRefresh = false) {
           l1IndexedDatabase.isFromCircuitBreakerFallback = true;
           return l1IndexedDatabase;
         }
-        const diskRaw = await readDiskCacheSafe();
-        if (diskRaw) {
-          l1IndexedDatabase = buildIndexedDatabase(diskRaw, diskRaw._defaultNum || defaultNum);
+        const diskPath = resolveDiskCachePath();
+        if (fs.existsSync(diskPath)) {
+          l1IndexedDatabase = await buildIndexedDatabaseAsync(diskPath, defaultNum);
           l1IndexedDatabase.isFromCircuitBreakerFallback = true;
           return l1IndexedDatabase;
         }
@@ -527,9 +640,9 @@ async function getOrFetchIndexedData(forceRefresh = false) {
           l1IndexedDatabase.isFromCircuitBreakerFallback = true;
           return l1IndexedDatabase;
         }
-        const diskRaw = await readDiskCacheSafe();
-        if (diskRaw) {
-          l1IndexedDatabase = buildIndexedDatabase(diskRaw, diskRaw._defaultNum || defaultNum);
+        const diskPath = resolveDiskCachePath();
+        if (fs.existsSync(diskPath)) {
+          l1IndexedDatabase = await buildIndexedDatabaseAsync(diskPath, defaultNum);
           l1IndexedDatabase.isFromCircuitBreakerFallback = true;
           return l1IndexedDatabase;
         }
@@ -549,16 +662,16 @@ async function getOrFetchIndexedData(forceRefresh = false) {
       if (!validateTimetablePayload(raw, l1IndexedDatabase)) {
         logger.error('CRITICAL: Fetched EduPage payload failed Sanity Validation. Aborting overwrite to prevent data corruption.');
         if (l1IndexedDatabase) return l1IndexedDatabase;
-        const diskRaw = await readDiskCacheSafe();
-        if (diskRaw) return buildIndexedDatabase(diskRaw, diskRaw._defaultNum || defaultNum);
+        const diskPath = resolveDiskCachePath();
+        if (fs.existsSync(diskPath)) return buildIndexedDatabaseAsync(diskPath, defaultNum);
         throw new Error('Live timetable payload failed sanity validation and no valid cache available');
       }
 
       lastRawTimetableHash = newHash;
       raw._defaultNum = defaultNum;
 
-      // 1. Build in-memory index first so users & watchers get instant access
-      l1IndexedDatabase = buildIndexedDatabase(raw, defaultNum);
+      // 1. Build in-memory index off the event loop (Rust NAPI-RS / worker_threads) so users & watchers get instant access
+      l1IndexedDatabase = await buildIndexedDatabaseAsync(Buffer.from(rawString, 'utf8'), defaultNum);
       l1CacheTime = Date.now();
       l1IndexedDatabase.isUnchanged = false;
       l1IndexedDatabase.isFromCircuitBreakerFallback = false;
@@ -699,7 +812,7 @@ async function manuallyIngestTimetable(payload, source = 'admin') {
     await redis.set(redisKey, JSON.stringify(raw), 'EX', REDIS_TTL_SEC).catch(() => {});
   }
 
-  l1IndexedDatabase = buildIndexedDatabase(raw, defaultNum);
+  l1IndexedDatabase = await buildIndexedDatabaseAsync(Buffer.from(JSON.stringify(raw), 'utf8'), defaultNum);
   l1CacheTime = Date.now();
   recordEduPageSuccess();
 
@@ -771,10 +884,12 @@ async function warmUpCache() {
 }
 
 module.exports = {
+  FALLBACK_DEFAULT_NUM,
   resolveDiskCachePath,
   saveTimetableCacheAtomically,
   validateTimetablePayload,
   buildIndexedDatabase,
+  buildIndexedDatabaseAsync,
   getCachedIndexedDatabaseSync,
   warmUpCache,
   getOrFetchIndexedData,

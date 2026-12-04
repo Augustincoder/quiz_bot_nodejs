@@ -6,6 +6,7 @@ const edupageService = require('./edupageService');
 const scheduleService = require('./scheduleService');
 const { normalizeGroupName } = require('./edupageService');
 const { escapeHtml, truncateText, TTLMap } = require('../core/utils');
+const rustBridge = require('./rustBridge');
 
 const recentAlertsSent = new TTLMap(2 * 60 * 60 * 1000, 2000); // 2-hour deduplication cache for all 1335+ groups
 
@@ -874,7 +875,38 @@ async function checkScheduleChanges(forceOrOptions = false) {
     const changedGroups = [];
     const newHashesForRedis = {};
 
-    // DIRECT SYNCHRONOUS MAP ITERATION (~25ms for 1,342 classes!)
+    // Optional Rust NAPI-RS parallel batch hashing + semantic diffing (falls back seamlessly to JS loop)
+    let rustBatchMap = null;
+    const rustOpts = (typeof forceOrOptions === 'object' && forceOrOptions !== null)
+      ? { userId: forceOrOptions.userId, chatId: forceOrOptions.chatId, isAdmin: forceOrOptions.isAdmin, bypassFlag: forceOrOptions.bypassFlag }
+      : {};
+    if (rustBridge.isFlagEnabled(rustBridge.FEATURE_RUST_INDEXER, rustOpts)) {
+      const batchItems = [];
+      for (const [classId, currentRawSchedule] of indexedDb.schedulesByClassId.entries()) {
+        const c = indexedDb.classesById.get(classId);
+        if (!c) continue;
+        const gName = (c.name || c.short || '').trim();
+        if (!gName || gName.includes('FAKULTET') || gName.includes('KURS')) continue;
+        const canonical = edupageService.getCanonicalGroupName(gName) || gName;
+        const norm = normalizeGroupName(canonical);
+        const rawNorm = normalizeGroupName(gName);
+        if (!norm) continue;
+        const hasActiveUsers = (usersByGroupNorm.has(norm) && usersByGroupNorm.get(norm).length > 0) ||
+                               (rawNorm && usersByGroupNorm.has(rawNorm) && usersByGroupNorm.get(rawNorm).length > 0);
+        batchItems.push({ classId: String(classId), schedule: currentRawSchedule, includeSimplified: hasActiveUsers });
+      }
+      const rustResults = await rustBridge.computeScheduleHashesBatch(batchItems, rustOpts);
+      if (Array.isArray(rustResults)) {
+        rustBatchMap = new Map();
+        for (const item of rustResults) {
+          if (item && item.classId) {
+            rustBatchMap.set(String(item.classId), { hash: item.hash, simplified: item.simplified || null });
+          }
+        }
+      }
+    }
+
+    // DIRECT SYNCHRONOUS MAP ITERATION (~25ms for 1,342 classes, or ~3ms via Rust batch)
     for (const [classId, currentRawSchedule] of indexedDb.schedulesByClassId.entries()) {
       const c = indexedDb.classesById.get(classId);
       if (!c) continue;
@@ -887,10 +919,16 @@ async function checkScheduleChanges(forceOrOptions = false) {
       const rawNorm = normalizeGroupName(gName);
       if (!norm) continue;
 
-      const currentSimplified = getSimplifiedSchedule(currentRawSchedule);
-      const currentHash = computeScheduleHash(currentSimplified, true);
-
       const cidStr = String(classId);
+      const rustEntry = rustBatchMap ? rustBatchMap.get(cidStr) : null;
+      let currentSimplified = rustEntry ? rustEntry.simplified : getSimplifiedSchedule(currentRawSchedule);
+      const ensureSimplified = () => {
+        if (!currentSimplified) {
+          currentSimplified = getSimplifiedSchedule(currentRawSchedule);
+        }
+        return currentSimplified;
+      };
+      const currentHash = rustEntry ? rustEntry.hash : computeScheduleHash(currentSimplified, true);
       const oldEntry = groupSnapshots.get(cidStr);
       const oldSchedule = oldEntry?.schedule || activeSnapshotsMap.get(norm) || (rawNorm ? activeSnapshotsMap.get(rawNorm) : null);
       const oldHash = oldEntry?.hash;
@@ -903,7 +941,7 @@ async function checkScheduleChanges(forceOrOptions = false) {
 
       // Memory optimization: only save simplified schedule for active groups to save 90% heap
       if (hasActiveUsers) {
-        newHashesForRedis[cidStr] = { hash: currentHash, schedule: currentSimplified, groupName: canonical, norm };
+        newHashesForRedis[cidStr] = { hash: currentHash, schedule: ensureSimplified(), groupName: canonical, norm };
       } else {
         newHashesForRedis[cidStr] = { hash: currentHash, groupName: canonical, norm };
       }
@@ -913,7 +951,7 @@ async function checkScheduleChanges(forceOrOptions = false) {
         alertedHashesMap.set(norm, currentHash);
         if (redis) {
           redis.set(`cache:schedule:last_alerted_hash:${norm}`, currentHash, 'EX', 86400 * 30).catch(() => {});
-          redis.set(`cache:schedule:active_snapshot:${norm}`, JSON.stringify(currentSimplified), 'EX', 86400 * 30).catch(() => {});
+          redis.set(`cache:schedule:active_snapshot:${norm}`, JSON.stringify(ensureSimplified()), 'EX', 86400 * 30).catch(() => {});
         }
       }
 
@@ -923,39 +961,51 @@ async function checkScheduleChanges(forceOrOptions = false) {
       let hasChanged = false;
       let diffs = [];
 
+      const computeDiffs = async () => {
+        const simplified = ensureSimplified();
+        if (rustBatchMap) {
+          return rustBridge.diffSchedules(oldSchedule || {}, simplified, {
+            ...rustOpts,
+            fallback: () => diffGroupSchedules(oldSchedule || {}, simplified),
+          });
+        }
+        return diffGroupSchedules(oldSchedule || {}, simplified);
+      };
+
       // Detection Condition 1: Runtime in-memory hash change
       if (isBaselineReady && oldEntry && oldHash && oldHash !== currentHash) {
         hasChanged = true;
-        diffs = diffGroupSchedules(oldSchedule || {}, currentSimplified);
+        diffs = await computeDiffs();
       }
       // Detection Condition 2: Active registered group whose DB/CDN cache is stale
       else if (hasActiveUsers && isDbCacheStale && !hasSentRecentAlert) {
         logger.info(`🚨 Stale DB/CDN cache detected for active group "${canonical}" (EduPage: ${currentHash.slice(0, 10)}...)`);
         hasChanged = true;
-        diffs = diffGroupSchedules(oldSchedule || {}, currentSimplified);
+        diffs = await computeDiffs();
       }
       // Detection Condition 3: Active group whose schedule hash has changed since the last alerted hash
       else if (hasActiveUsers && lastAlertedHash && lastAlertedHash !== currentHash && !hasSentRecentAlert) {
         logger.info(`📢 Schedule hash changed since last alert for "${canonical}" (Alerted: ${lastAlertedHash.slice(0, 10)}... -> Current: ${currentHash.slice(0, 10)}...)`);
         hasChanged = true;
-        diffs = diffGroupSchedules(oldSchedule || {}, currentSimplified);
+        diffs = await computeDiffs();
       }
       // Explicit admin checks (e.g. /check_schedule force or /check_schedule 56i)
       else if (hasActiveUsers && (forceCheckAllActive || isTargetGroup) && !hasSentRecentAlert) {
         logger.info(`📢 Force checking active group "${canonical}" (Current: ${currentHash.slice(0, 10)}...)`);
         hasChanged = true;
-        diffs = diffGroupSchedules(oldSchedule || {}, currentSimplified);
+        diffs = await computeDiffs();
       }
 
       if (hasChanged) {
-        if (!diffs || diffs.length === 0) diffs = [{ type: 'SCHEDULE_FULL_OVERVIEW', schedule: currentSimplified }];
-        changedGroups.push({ classId: cidStr, groupName: canonical, norm, rawNorm, diffs, currentHash, schedule: currentSimplified });
+        const simplified = ensureSimplified();
+        if (!diffs || diffs.length === 0) diffs = [{ type: 'SCHEDULE_FULL_OVERVIEW', schedule: simplified }];
+        changedGroups.push({ classId: cidStr, groupName: canonical, norm, rawNorm, diffs, currentHash, schedule: simplified });
       }
 
       // Update in-memory snapshot
       groupSnapshots.set(cidStr, hasActiveUsers ? {
         hash: currentHash,
-        schedule: currentSimplified,
+        schedule: ensureSimplified(),
         groupName: canonical,
         norm,
       } : {
