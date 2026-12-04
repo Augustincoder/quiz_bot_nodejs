@@ -47,30 +47,28 @@ RUN apt-get update \
 ENV NODE_ENV=production \
     PORT=8080 \
     MALLOC_ARENA_MAX=2 \
+    RAYON_NUM_THREADS=2 \
     NODE_OPTIONS="--expose-gc --max-old-space-size=300"
 
 # 3. Create required runtime directory structure & permissions
-RUN mkdir -p /app/data /app/logs /home/node/.fonts \
-    && chown -R node:node /app /home/node
+RUN mkdir -p /app/data /app/logs \
+    && chown -R node:node /app
 
 # 4. Copy custom project fonts and register with fontconfig
 COPY --chown=node:node assets/fonts/ /usr/local/share/fonts/
-COPY --chown=node:node assets/fonts/ /home/node/.fonts/
 RUN fc-cache -fv
 
 # 5. Copy pre-built production node_modules from deps stage
 COPY --from=deps --chown=node:node /app/node_modules ./node_modules
 
-# 6. Copy application code and resources
+# 6. Copy application code, prebuilt Rust NAPI-RS binary (if bundled by CI), and resources
 COPY --chown=node:node package.json ./
 COPY --chown=node:node index.js ./
 COPY --chown=node:node src/ ./src/
+COPY --chown=node:node rust-core/package.json rust-core/*.node ./rust-core/
 COPY --chown=node:node data/ ./data/
 COPY --chown=node:node assets/ ./assets/
 COPY --chown=node:node scripts/ ./scripts/
-
-# Ensure all files in /app are owned by unprivileged node user
-RUN chown -R node:node /app
 
 # 7. Drop root privileges - Run as unprivileged node user (Least Privilege)
 USER node

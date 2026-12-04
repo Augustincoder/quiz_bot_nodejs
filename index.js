@@ -30,6 +30,7 @@ const scheduleService = require("./src/services/scheduleService");
 const edupageService = require("./src/services/edupageService");
 const scheduleWatcher = require("./src/services/scheduleWatcherService");
 const watchdogService = require("./src/services/watchdogService");
+const rustBridge = require("./src/services/rustBridge");
 const { BOT_TOKEN } = require("./src/config/config");
 const dbService = require("./src/services/dbService");
 const { getState, States, isAdmin, clearState, resetUserFlows, getTashkentDayOfWeek, isMainMenuButton } = require("./src/core/utils");
@@ -902,7 +903,7 @@ async function main() {
   app.use("/api/admin", adminRouter);
   app.use("/widget", widgetRouter);
   app.get("/", (_, res) => res.send("Bot 100% aktiv va ishlab turibdi! 🚀"));
-  app.get("/health", (_, res) => res.status(200).json({ status: "ok", uptime: Math.floor(process.uptime()), memory: process.memoryUsage().rss }));
+  app.get("/health", (_, res) => res.status(200).json({ status: "ok", uptime: Math.floor(process.uptime()), memory: process.memoryUsage().rss, rustCore: rustBridge.isAvailable() }));
 
   // Express Global Error Handler
   app.use((err, req, res, next) => {
@@ -914,7 +915,10 @@ async function main() {
   initSocket(server);
 
   const port = parseInt(process.env.PORT || "8080", 10);
-  server.listen(port, "0.0.0.0", () => logger.info(`🌐 Web & Socket.io server started on port ${port}`));
+  server.listen(port, "0.0.0.0", () => {
+    logger.info(`🌐 Web & Socket.io server started on port ${port}`);
+    logger.info("🦀 Rust NAPI-RS native core status", rustBridge.getStatus());
+  });
 
   await bot.telegram.deleteWebhook({ drop_pending_updates: true });
   await bot.launch();

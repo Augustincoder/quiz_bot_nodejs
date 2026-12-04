@@ -1,0 +1,155 @@
+name: Build Rust Core & Push GHCR Docker Image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.js'
+      - 'data/**'
+      - 'rust-core/**'
+      - 'src/**'
+      - 'assets/fonts/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile'
+      - '.github/workflows/build-rust-core.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'rust-core/**'
+      - 'Dockerfile'
+      - '.github/workflows/build-rust-core.yml'
+  workflow_dispatch:
+
+jobs:
+  build-rust-core:
+    name: Build quiz_rust_core.linux-x64-gnu.node (Debian Bookworm glibc 2.36)
+    runs-on: ubuntu-latest
+    # Debian 12 Bookworm (glibc 2.36) matches node:22-bookworm-slim so no GLIBC_2.38+ mismatch occurs.
+    # Rust 1.88 satisfies napi-build 2.7.0 MSRV while remaining on Debian Bookworm.
+    container: rust:1.88-bookworm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust-core -> target"
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust-core/Cargo.toml
+
+      - name: Build release NAPI-RS cdylib
+        run: |
+          cargo build --release --manifest-path rust-core/Cargo.toml
+          cp rust-core/target/release/libquiz_rust_core.so rust-core/quiz_rust_core.linux-x64-gnu.node
+          ls -lh rust-core/quiz_rust_core.linux-x64-gnu.node
+          ldd rust-core/quiz_rust_core.linux-x64-gnu.node || true
+
+      - name: Upload prebuilt Linux .node artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-core-linux-x64
+          path: rust-core/quiz_rust_core.linux-x64-gnu.node
+          retention-days: 14
+
+  build-and-push-docker:
+    name: Build & Push Docker Image to GHCR
+    needs: [build-rust-core]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download prebuilt Rust .node binary
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-core-linux-x64
+          path: rust-core
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+
+      - name: Build Docker image locally for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: quiz-bot-ci:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test Rust NAPI-RS inside container
+        run: |
+          docker run --rm -e BOT_TOKEN=ci_smoke_token quiz-bot-ci:smoke sh -c '
+            node -e "
+              const rb = require(\"./src/services/rustBridge\");
+              if (rb.healthCheck() !== \"ok\") process.exit(1);
+              (async () => {
+                const hash = await rb.computeScheduleHash({ 0: { 1: [{ subject: \"Matematika\", room: \"101\", teacher: \"Aliyev\" }] } }, { bypassFlag: true });
+                if (!hash || hash.length !== 64) throw new Error(\"Invalid hash: \" + hash);
+                const png = await rb.renderSchedulePng({ className: \"TEST-1\", schedule: { 0: { 1: [{ subject: \"Matematika (Ma)\", room: \"101\", teacher: \"Aliyev\", weight: 1 }] } }, themeName: \"dark\", bypassFlag: true });
+                if (!png || png[0] !== 0x89 || png[1] !== 0x50) throw new Error(\"Invalid PNG header\");
+                console.log(\"Container Rust smoke test passed: health=ok, hash=\" + hash.slice(0, 12) + \", pngBytes=\" + png.length);
+              })().catch((e) => { console.error(e); process.exit(1); });
+            " &&
+            if [ -f tests/fixtures/rust_parity_fixture.json ]; then
+              BOT_TOKEN=ci_smoke_token node scripts/test_rust_indexer_parity.js
+            fi
+          '
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push Docker image to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trigger Northflank Deploy
+        if: github.event_name != 'pull_request'
+        env:
+          NORTHFLANK_API_TOKEN: ${{ secrets.NORTHFLANK_API_TOKEN }}
+          NORTHFLANK_PROJECT_ID: ${{ secrets.NORTHFLANK_PROJECT_ID }}
+          NORTHFLANK_SERVICE_ID: ${{ secrets.NORTHFLANK_SERVICE_ID }}
+        run: |
+          if [ -z "${NORTHFLANK_API_TOKEN}" ] || [ -z "${NORTHFLANK_PROJECT_ID}" ] || [ -z "${NORTHFLANK_SERVICE_ID}" ]; then
+            echo "Northflank secrets to'liq emas — avto-deploy o'tkazib yuborildi."
+            exit 0
+          fi
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          IMAGE_REF="ghcr.io/${REPO_LOWER}:sha-${SHORT_SHA}"
+          echo "Deploying Northflank service to ${IMAGE_REF}..."
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${NORTHFLANK_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"external\":{\"imagePath\":\"${IMAGE_REF}\"},\"docker\":{\"configType\":\"default\"}}" \
+            "https://api.northflank.com/v1/projects/${NORTHFLANK_PROJECT_ID}/services/${NORTHFLANK_SERVICE_ID}/deployment"

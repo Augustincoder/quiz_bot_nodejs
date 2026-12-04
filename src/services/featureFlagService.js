@@ -82,6 +82,26 @@ const KNOWN_CORE_FEATURES = Object.freeze({
     trippedReason: null,
     errorCount: 0,
   },
+  FEATURE_RUST_INDEXER: {
+    key: 'FEATURE_RUST_INDEXER',
+    name: 'Rust NAPI-RS EduPage Indexer & Diff Engine',
+    state: STATES.ADMIN_ONLY,
+    updatedAt: 0,
+    autoKillTriggered: false,
+    trippedAt: null,
+    trippedReason: null,
+    errorCount: 0,
+  },
+  FEATURE_RUST_IMAGE: {
+    key: 'FEATURE_RUST_IMAGE',
+    name: 'Rust NAPI-RS 2D Timetable Renderer (tiny-skia)',
+    state: STATES.ADMIN_ONLY,
+    updatedAt: 0,
+    autoKillTriggered: false,
+    trippedAt: null,
+    trippedReason: null,
+    errorCount: 0,
+  },
 });
 
 function createInitialFeatures() {
