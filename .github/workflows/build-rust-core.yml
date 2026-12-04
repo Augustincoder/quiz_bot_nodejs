@@ -18,6 +18,7 @@ on:
     paths:
       - 'rust-core/**'
       - 'Dockerfile'
+      - '.github/workflows/build-rust-core.yml'
   workflow_dispatch:
 
 jobs:
@@ -133,12 +134,16 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Trigger Northflank Deploy
-        if: github.event_name != 'pull_request' && secrets.NORTHFLANK_API_TOKEN != '' && secrets.NORTHFLANK_PROJECT_ID != '' && secrets.NORTHFLANK_SERVICE_ID != ''
+        if: github.event_name != 'pull_request'
         env:
           NORTHFLANK_API_TOKEN: ${{ secrets.NORTHFLANK_API_TOKEN }}
           NORTHFLANK_PROJECT_ID: ${{ secrets.NORTHFLANK_PROJECT_ID }}
           NORTHFLANK_SERVICE_ID: ${{ secrets.NORTHFLANK_SERVICE_ID }}
         run: |
+          if [ -z "${NORTHFLANK_API_TOKEN}" ] || [ -z "${NORTHFLANK_PROJECT_ID}" ] || [ -z "${NORTHFLANK_SERVICE_ID}" ]; then
+            echo "Northflank secrets to'liq emas — avto-deploy o'tkazib yuborildi."
+            exit 0
+          fi
           REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           SHORT_SHA="${GITHUB_SHA::7}"
           IMAGE_REF="ghcr.io/${REPO_LOWER}:sha-${SHORT_SHA}"
