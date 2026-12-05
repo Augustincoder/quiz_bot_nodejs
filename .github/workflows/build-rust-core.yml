@@ -139,6 +139,8 @@ jobs:
           NORTHFLANK_API_TOKEN: ${{ secrets.NORTHFLANK_API_TOKEN }}
           NORTHFLANK_PROJECT_ID: ${{ secrets.NORTHFLANK_PROJECT_ID }}
           NORTHFLANK_SERVICE_ID: ${{ secrets.NORTHFLANK_SERVICE_ID }}
+          NORTHFLANK_TEAM_ID: ${{ secrets.NORTHFLANK_TEAM_ID }}
+          NORTHFLANK_REGISTRY_CREDENTIALS_ID: ${{ secrets.NORTHFLANK_REGISTRY_CREDENTIALS_ID }}
         run: |
           if [ -z "${NORTHFLANK_API_TOKEN}" ] || [ -z "${NORTHFLANK_PROJECT_ID}" ] || [ -z "${NORTHFLANK_SERVICE_ID}" ]; then
             echo "Northflank secrets to'liq emas — avto-deploy o'tkazib yuborildi."
@@ -146,10 +148,90 @@ jobs:
           fi
           REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           SHORT_SHA="${GITHUB_SHA::7}"
-          IMAGE_REF="ghcr.io/${REPO_LOWER}:sha-${SHORT_SHA}"
+          export IMAGE_REF="ghcr.io/${REPO_LOWER}:sha-${SHORT_SHA}"
           echo "Deploying Northflank service to ${IMAGE_REF}..."
-          curl -fsSL -X POST \
-            -H "Authorization: Bearer ${NORTHFLANK_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "{\"external\":{\"imagePath\":\"${IMAGE_REF}\"},\"docker\":{\"configType\":\"default\"}}" \
-            "https://api.northflank.com/v1/projects/${NORTHFLANK_PROJECT_ID}/services/${NORTHFLANK_SERVICE_ID}/deployment"
+          node << 'EOF'
+          (async () => {
+            const token = (process.env.NORTHFLANK_API_TOKEN || '').trim();
+            const projectId = (process.env.NORTHFLANK_PROJECT_ID || '').trim();
+            const serviceId = (process.env.NORTHFLANK_SERVICE_ID || '').trim();
+            const teamId = (process.env.NORTHFLANK_TEAM_ID || '').trim();
+            const overrideCreds = (process.env.NORTHFLANK_REGISTRY_CREDENTIALS_ID || '').trim();
+            const imagePath = (process.env.IMAGE_REF || '').trim();
+
+            const base = teamId
+              ? `https://api.northflank.com/v1/teams/${encodeURIComponent(teamId)}/projects/${encodeURIComponent(projectId)}`
+              : `https://api.northflank.com/v1/projects/${encodeURIComponent(projectId)}`;
+
+            const headers = {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            };
+
+            async function nfRequest(method, url, body) {
+              const res = await fetch(url, {
+                method,
+                headers,
+                body: body ? JSON.stringify(body) : undefined,
+              });
+              const text = await res.text();
+              let json = null;
+              try { json = JSON.parse(text); } catch {}
+              return { ok: res.ok, status: res.status, text, json };
+            }
+
+            // 1. Inspect current service to detect serviceType & preserve registry credentials
+            const info = await nfRequest('GET', `${base}/services/${encodeURIComponent(serviceId)}`);
+            let existingCreds = '';
+            if (info.ok) {
+              const svc = info.json?.data || info.json || {};
+              const serviceType = svc.serviceType;
+              console.log(`Northflank service inspected: id=${svc.id || serviceId}, type=${serviceType}`);
+
+              if (serviceType && serviceType !== 'deployment') {
+                console.error(
+                  `ERROR: Northflank service "${serviceId}" has serviceType="${serviceType}". ` +
+                  `External GHCR image deployment requires a "deployment" service (not "${serviceType}"). ` +
+                  `Create a Deployment service on Northflank pointing to ghcr.io/${(process.env.GITHUB_REPOSITORY || '').toLowerCase()} ` +
+                  `and update NORTHFLANK_SERVICE_ID.`
+                );
+                process.exit(1);
+              }
+              existingCreds = svc.deployment?.external?.credentials || '';
+            } else if (info.status === 403) {
+              console.warn(`Northflank GET service returned 403 (skipping preflight check): ${info.text}`);
+            } else {
+              console.error(`Northflank GET service failed (${info.status}): ${info.text}`);
+              process.exit(1);
+            }
+
+            const credentials = overrideCreds || existingCreds;
+            const external = credentials ? { imagePath, credentials } : { imagePath };
+
+            // 2. Prefer modern PATCH /services/deployment/{serviceId}; fallback to legacy POST /services/{serviceId}/deployment
+            let deploy = await nfRequest(
+              'PATCH',
+              `${base}/services/deployment/${encodeURIComponent(serviceId)}`,
+              { deployment: { external } }
+            );
+
+            if (!deploy.ok && (deploy.status === 404 || deploy.status === 405)) {
+              console.log(`PATCH returned ${deploy.status}; falling back to legacy POST /deployment...`);
+              deploy = await nfRequest(
+                'POST',
+                `${base}/services/${encodeURIComponent(serviceId)}/deployment`,
+                { external }
+              );
+            }
+
+            if (!deploy.ok) {
+              console.error(`Northflank deploy failed (${deploy.status}): ${deploy.text}`);
+              process.exit(1);
+            }
+
+            console.log(`Successfully triggered Northflank deployment for ${imagePath}`);
+          })().catch((err) => {
+            console.error('Unexpected Northflank deploy error:', err);
+            process.exit(1);
+          });
+          EOF
