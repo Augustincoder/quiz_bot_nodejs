@@ -8,6 +8,23 @@ use indexer::IndexedTimetableResult;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_glibc_heap() -> bool {
+    // SAFETY: glibc malloc_trim(0) returns freed arena pages above threshold to the OS kernel.
+    unsafe { libc::malloc_trim(0) != 0 }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_glibc_heap() -> bool {
+    false
+}
+
+/// Releases freed glibc arena pages back to the Linux OS; returns false on other platforms.
+#[napi]
+pub fn trim_native_memory() -> bool {
+    trim_glibc_heap()
+}
+
 #[napi]
 pub fn health_check() -> String {
     "ok".to_string()
@@ -26,7 +43,10 @@ impl Task for IndexFileTask {
     fn compute(&mut self) -> Result<Self::Output> {
         let bytes = std::fs::read(&self.file_path)
             .map_err(|e| Error::from_reason(format!("Failed to read timetable file '{}': {e}", self.file_path)))?;
-        indexer::index_timetable_from_bytes(&bytes, &self.default_num).map_err(Error::from_reason)
+        let res = indexer::index_timetable_from_bytes(&bytes, &self.default_num).map_err(Error::from_reason);
+        drop(bytes);
+        trim_glibc_heap();
+        res
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -56,8 +76,12 @@ impl Task for IndexBufferTask {
     type JsValue = IndexedTimetableResult;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        indexer::index_timetable_from_bytes(&self.bytes, &self.default_num)
-            .map_err(Error::from_reason)
+        let bytes = std::mem::take(&mut self.bytes);
+        let res = indexer::index_timetable_from_bytes(&bytes, &self.default_num)
+            .map_err(Error::from_reason);
+        drop(bytes);
+        trim_glibc_heap();
+        res
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -158,8 +182,12 @@ impl Task for RenderSchedulePngTask {
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        renderer::render_schedule_to_png(&self.class_name, &self.schedule_json, &self.theme_name)
-            .map_err(Error::from_reason)
+        let schedule_json = std::mem::take(&mut self.schedule_json);
+        let res = renderer::render_schedule_to_png(&self.class_name, &schedule_json, &self.theme_name)
+            .map_err(Error::from_reason);
+        drop(schedule_json);
+        trim_glibc_heap();
+        res
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -178,4 +206,18 @@ pub fn render_schedule_png(
         schedule_json,
         theme_name: theme_name.unwrap_or_else(|| "dark".to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_trim_native_memory_safe() {
+        let trimmed = trim_native_memory();
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        assert!(!trimmed);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let _ = trimmed;
+    }
 }

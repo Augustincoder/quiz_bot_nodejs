@@ -20,9 +20,11 @@ async function runTests() {
   console.log('1. Testing Dockerfile MALLOC_ARENA_MAX & NODE_OPTIONS');
   const dockerfile = fs.readFileSync(path.join(__dirname, '../Dockerfile'), 'utf8');
   assert(dockerfile.includes('MALLOC_ARENA_MAX=2'), 'Dockerfile must define MALLOC_ARENA_MAX=2');
+  assert(dockerfile.includes('MALLOC_MMAP_THRESHOLD_=131072'), 'Dockerfile must define MALLOC_MMAP_THRESHOLD_=131072');
+  assert(dockerfile.includes('MALLOC_TRIM_THRESHOLD_=131072'), 'Dockerfile must define MALLOC_TRIM_THRESHOLD_=131072');
   assert(dockerfile.includes('--max-old-space-size=300'), 'Dockerfile must define max-old-space-size=300');
   assert(dockerfile.includes('--expose-gc'), 'Dockerfile must expose GC');
-  pass('Dockerfile configured with MALLOC_ARENA_MAX=2 and 300MB V8 heap ceiling');
+  pass('Dockerfile configured with MALLOC_ARENA_MAX=2, malloc thresholds=131072, and 300MB V8 heap ceiling');
 
   // --- Test 2: BullMQ Queue Retention Policy ---
   console.log('\n2. Testing BullMQ Queue Retention Policy in queues.js');
@@ -136,8 +138,59 @@ async function runTests() {
   assert(imageServiceSrc.includes('svgString = null'), 'imageService must nullify svgString in finally');
   pass('imageService dereferences input buffers and SVG strings immediately after Sharp conversion');
 
+  // --- Test 13: rustBridge.trimNativeMemory & watchdogService low-heap RSS GC cooldown ---
+  console.log('\n13. Testing rustBridge.trimNativeMemory & watchdogService GC cooldown');
+  const rustBridge = require('../src/services/rustBridge');
+  const watchdogService = require('../src/services/watchdogService');
+  assert.strictEqual(typeof rustBridge.trimNativeMemory, 'function', 'rustBridge must export trimNativeMemory');
+  assert.strictEqual(typeof rustBridge.trimNativeMemory(), 'boolean', 'trimNativeMemory must return a boolean');
+
+  const origMemoryUsage = process.memoryUsage;
+  const origGc = global.gc;
+  const origTrim = rustBridge.trimNativeMemory;
+  let trimCalls = 0;
+  let gcCalls = 0;
+  let fakeHeap = 44 * 1024 * 1024;
+  let fakeRss = 388 * 1024 * 1024;
+  let fakeExternal = 5 * 1024 * 1024;
+
+  try {
+    watchdogService.resetGcCooldownForTests();
+    rustBridge.trimNativeMemory = () => { trimCalls++; return true; };
+    global.gc = () => { gcCalls++; };
+    process.memoryUsage = () => ({
+      heapUsed: fakeHeap,
+      heapTotal: 64 * 1024 * 1024,
+      rss: fakeRss,
+      external: fakeExternal,
+      arrayBuffers: 0,
+    });
+
+    // 1st RSS > 360MB with low heap (44MB < 100MB): trims native & triggers initial GC
+    watchdogService.checkMemory();
+    assert.strictEqual(trimCalls, 1, 'checkMemory must call trimNativeMemory when RSS > 360MB');
+    assert.strictEqual(gcCalls, 1, 'First RSS-only alert may trigger GC once');
+
+    // 2nd RSS > 360MB within 5m with low heap (44MB < 100MB): trims native, SKIPS global.gc()
+    watchdogService.checkMemory();
+    assert.strictEqual(trimCalls, 2, 'checkMemory must still call trimNativeMemory on repeat alert');
+    assert.strictEqual(gcCalls, 1, 'Repeat RSS-only alert within 5m must NOT stall event loop with global.gc()');
+
+    // 3rd check with high heap (>= 100MB): must bypass low-heap cooldown and invoke global.gc() immediately
+    fakeHeap = 290 * 1024 * 1024;
+    watchdogService.checkMemory();
+    assert.strictEqual(trimCalls, 3, 'checkMemory must call trimNativeMemory when RSS > 360MB');
+    assert.strictEqual(gcCalls, 2, 'High heap (>= 100MB) must trigger global.gc() immediately without cooldown');
+  } finally {
+    process.memoryUsage = origMemoryUsage;
+    global.gc = origGc;
+    rustBridge.trimNativeMemory = origTrim;
+    watchdogService.resetGcCooldownForTests();
+  }
+  pass('watchdogService calls trimNativeMemory on RSS > 360MB and enforces 5m GC cooldown on low-heap RSS spikes');
+
   console.log(`\n==================================================`);
-  console.log(`🎉 ALL 12 MEMORY LEAK & ARCHITECTURE AUDIT VERIFICATIONS PASSED (${passedTests}/12)!`);
+  console.log(`🎉 ALL ${passedTests} MEMORY LEAK & ARCHITECTURE AUDIT VERIFICATIONS PASSED (${passedTests}/${passedTests})!`);
   console.log(`==================================================\n`);
 }
 

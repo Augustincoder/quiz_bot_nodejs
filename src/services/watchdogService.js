@@ -2,22 +2,43 @@
 
 const logger = require('../core/logger');
 const scheduleService = require('./scheduleService');
+const rustBridge = require('./rustBridge');
 
 // Northflank / Render 512MB RAM safety thresholds:
 // 1. Heap threshold: 280MB V8 heap
 // 2. RSS threshold: 360MB process resident memory (Northflank/Render SIGKILLs container at 512MB)
 // 3. Native Off-Heap threshold: 40MB C++ / Sharp buffers
+// 4. Low-heap RSS-only GC cooldown: prevents 600-900ms global.gc() stalls every 30s when memory is retained in glibc arenas
 const HEAP_THRESHOLD_BYTES = 280 * 1024 * 1024;
 const RSS_THRESHOLD_BYTES = 360 * 1024 * 1024;
 const EXTERNAL_THRESHOLD_BYTES = 40 * 1024 * 1024;
+const LOW_HEAP_THRESHOLD_BYTES = 100 * 1024 * 1024;
+const RSS_ONLY_GC_COOLDOWN_MS = 5 * 60 * 1000;
 const CHECK_INTERVAL_MS = 30 * 1000;
 const HYGIENE_INTERVAL_MS = 5 * 60 * 1000;
 
 let _timer = null;
 let _hygieneTimer = null;
 let _isRunning = false;
+let _lastRssOnlyGcAt = 0;
 
-function runMemoryHygieneSweep() {
+function canTriggerGc(mem, now = Date.now()) {
+  if (typeof global.gc !== 'function') return false;
+  const externalBytes = (mem.external || 0) + (mem.arrayBuffers || 0);
+  const isRssOnlyLowHeap =
+    mem.heapUsed < LOW_HEAP_THRESHOLD_BYTES &&
+    externalBytes <= EXTERNAL_THRESHOLD_BYTES;
+
+  if (isRssOnlyLowHeap) {
+    if (now - _lastRssOnlyGcAt < RSS_ONLY_GC_COOLDOWN_MS) {
+      return false;
+    }
+    _lastRssOnlyGcAt = now;
+  }
+  return true;
+}
+
+function runMemoryHygieneSweep(options = {}) {
   try {
     const now = Date.now();
     try {
@@ -70,9 +91,14 @@ function runMemoryHygieneSweep() {
     const rssMb = Math.round(mem.rss / 1024 / 1024);
     const externalMb = Math.round(((mem.external || 0) + (mem.arrayBuffers || 0)) / 1024 / 1024);
 
-    if ((rssMb > 350 || externalMb > 40) && typeof global.gc === 'function') {
-      global.gc();
-      logger.debug('Proactive memory hygiene sweep GC completed', { rssMb, externalMb });
+    if (!options.skipGc) {
+      if (mem.rss > RSS_THRESHOLD_BYTES) {
+        rustBridge.trimNativeMemory();
+      }
+      if ((rssMb > 350 || externalMb > 40) && canTriggerGc(mem, now)) {
+        global.gc();
+        logger.debug('Proactive memory hygiene sweep GC completed', { rssMb, externalMb });
+      }
     }
   } catch (err) {
     logger.debug('Memory hygiene sweep error:', { error: err.message });
@@ -107,19 +133,37 @@ function checkMemory() {
         logger.debug('Watchdog prewarm stop check:', { error: e.message });
       }
 
-      // 3. Proactive sweep of state stores
-      runMemoryHygieneSweep();
+      // 3. Proactive sweep of state stores (skip duplicate GC inside sweep; handled below with cooldown)
+      runMemoryHygieneSweep({ skipGc: true });
 
-      // 4. Invoke V8 garbage collector if exposed
-      if (typeof global.gc === 'function') {
+      // 4. Trim native glibc arenas when RSS exceeds ceiling (fast, zero V8 pause)
+      let trimmedNative = false;
+      if (isRssHigh) {
+        trimmedNative = rustBridge.trimNativeMemory();
+      }
+
+      // 5. Invoke V8 garbage collector if exposed, respecting 5m cooldown for low-heap RSS-only spikes
+      const postTrimMem = process.memoryUsage();
+      const postTrimExternalBytes = (postTrimMem.external || 0) + (postTrimMem.arrayBuffers || 0);
+      const stillOverLimit =
+        isHeapHigh ||
+        postTrimExternalBytes > EXTERNAL_THRESHOLD_BYTES ||
+        postTrimMem.rss > RSS_THRESHOLD_BYTES;
+
+      if (typeof global.gc !== 'function') {
+        logger.warn('⚠️ Surgical RAM Watchdog: Disposable image cache cleared, but global.gc is not exposed.');
+      } else if (!stillOverLimit) {
+        const postTrimRssMb = Math.round(postTrimMem.rss / 1024 / 1024);
+        logger.info(`✅ Surgical RAM Watchdog: Native trim reclaimed RSS (${rssMb}MB -> ${postTrimRssMb}MB), V8 GC not needed.`);
+      } else if (canTriggerGc(postTrimMem, Date.now())) {
         global.gc();
         const afterMem = process.memoryUsage();
         const afterHeapMb = Math.round(afterMem.heapUsed / 1024 / 1024);
         const afterRssMb = Math.round(afterMem.rss / 1024 / 1024);
         const freedMb = heapUsedMb - afterHeapMb;
-        logger.info(`✅ Surgical RAM Watchdog: GC completed. Heap ${heapUsedMb}MB -> ${afterHeapMb}MB (Freed: ${freedMb}MB), RSS: ${afterRssMb}MB. Active quizzes remain 100% intact.`);
+        logger.info(`✅ Surgical RAM Watchdog: GC completed. Heap ${heapUsedMb}MB -> ${afterHeapMb}MB (Freed: ${freedMb}MB), RSS: ${afterRssMb}MB, nativeTrim=${trimmedNative}. Active quizzes remain 100% intact.`);
       } else {
-        logger.warn('⚠️ Surgical RAM Watchdog: Disposable image cache cleared, but global.gc is not exposed.');
+        logger.info(`⏭️ Surgical RAM Watchdog: Skipped V8 GC (5m cooldown active for low-heap RSS spike: Heap=${heapUsedMb}MB < 100MB, RSS=${rssMb}MB, nativeTrim=${trimmedNative}).`);
       }
     }
   } catch (err) {
@@ -151,12 +195,18 @@ function stopWatchdog() {
   _isRunning = false;
 }
 
+function resetGcCooldownForTests() {
+  _lastRssOnlyGcAt = 0;
+}
+
 const { CircuitBreaker } = require('../core/circuitBreaker');
 
 module.exports = {
   startWatchdog,
   stopWatchdog,
   checkMemory,
+  runMemoryHygieneSweep,
+  resetGcCooldownForTests,
   CircuitBreaker,
 };
 

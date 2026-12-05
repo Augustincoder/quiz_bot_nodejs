@@ -24,29 +24,33 @@ static INTER_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-Bold.otf"
 struct FontEngine {
     font_system: FontSystem,
     supported_primary_id: Option<fontdb::ID>,
+    render_count: u64,
 }
 
 static FONT_ENGINE: OnceLock<Mutex<FontEngine>> = OnceLock::new();
 
+fn create_font_engine() -> FontEngine {
+    let mut db = fontdb::Database::new();
+    db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_REGULAR)));
+    db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_SEMIBOLD)));
+    db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_BOLD)));
+    db.set_sans_serif_family("Inter");
+
+    let primary_id = db.faces().next().map(|f| f.id);
+    let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+    if let Some(id) = primary_id {
+        let _ = font_system.get_font(id);
+    }
+
+    FontEngine {
+        font_system,
+        supported_primary_id: primary_id,
+        render_count: 0,
+    }
+}
+
 fn get_font_engine() -> &'static Mutex<FontEngine> {
-    FONT_ENGINE.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_REGULAR)));
-        db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_SEMIBOLD)));
-        db.load_font_source(fontdb::Source::Binary(Arc::new(INTER_BOLD)));
-        db.set_sans_serif_family("Inter");
-
-        let primary_id = db.faces().next().map(|f| f.id);
-        let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
-        if let Some(id) = primary_id {
-            let _ = font_system.get_font(id);
-        }
-
-        Mutex::new(FontEngine {
-            font_system,
-            supported_primary_id: primary_id,
-        })
-    })
+    FONT_ENGINE.get_or_init(|| Mutex::new(create_font_engine()))
 }
 
 fn map_uzbek_cyrillic_fallback(ch: char) -> Option<char> {
@@ -975,6 +979,16 @@ pub fn render_schedule_to_png(
         }
     }
 
+    // Periodically rebuild FontSystem from static font slices every 50 renders to bound internal caches
+    let next_count = engine.render_count.saturating_add(1);
+    if next_count % 50 == 0 {
+        let mut fresh = create_font_engine();
+        fresh.render_count = next_count;
+        *engine = fresh;
+    } else {
+        engine.render_count = next_count;
+    }
+
     drop(engine);
 
     // Outer border
@@ -1032,5 +1046,17 @@ mod tests {
         } else {
             panic!("font engine lock failed");
         }
+    }
+
+    #[test]
+    fn test_shape_run_cache_trim_every_50_renders() {
+        let schedule_json = r#"{"0":{"1":[{"subject":"Matematika","room":"101","teacher":"Aliyev","weight":1}]}}"#;
+        if let Ok(mut engine) = get_font_engine().lock() {
+            engine.render_count = 49;
+        }
+        let png = render_schedule_to_png("TEST-TRIM", schedule_json, "dark").expect("render ok");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let count = get_font_engine().lock().expect("lock").render_count;
+        assert_eq!(count, 50);
     }
 }

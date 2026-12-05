@@ -95,6 +95,22 @@ function healthCheck() {
   }
 }
 
+/**
+ * Triggers glibc malloc_trim(0) on Linux to return retained native arena pages to the OS.
+ * Returns false safely on non-Linux hosts or when the native module is unavailable.
+ */
+function trimNativeMemory() {
+  if (!nativeBinding || typeof nativeBinding.trimNativeMemory !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(nativeBinding.trimNativeMemory());
+  } catch (err) {
+    logger.debug('rustBridge.trimNativeMemory failed', { error: err.message });
+    return false;
+  }
+}
+
 function isFlagEnabled(flagKey, options = {}) {
   if (!isAvailable()) return false;
   if (options.bypassFlag === true) return true;
@@ -276,6 +292,7 @@ module.exports = {
   isFlagEnabled,
   getStatus,
   healthCheck,
+  trimNativeMemory,
   tryLoadNativeBinding,
   indexTimetableFromFile,
   indexTimetableFromBuffer,

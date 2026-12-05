@@ -47,6 +47,8 @@ RUN apt-get update \
 ENV NODE_ENV=production \
     PORT=8080 \
     MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072 \
+    MALLOC_TRIM_THRESHOLD_=131072 \
     RAYON_NUM_THREADS=2 \
     NODE_OPTIONS="--expose-gc --max-old-space-size=300"
 

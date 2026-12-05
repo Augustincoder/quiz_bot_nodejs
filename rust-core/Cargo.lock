@@ -423,6 +423,7 @@ dependencies = [
  "cosmic-text",
  "flate2",
  "hex",
+ "libc",
  "napi",
  "napi-build",
  "napi-derive",
