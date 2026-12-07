@@ -21,6 +21,9 @@ const {
 async function getUserActivityContext(userId) {
   try {
     const stats = await dbService.getUserStats(userId);
+    if (stats?._unavailable || stats?._fetchFailed || stats?._status === 'Unavailable') {
+      return '📊 <i>Statistika vaqtincha mavjud emas (DB aloqasi yo\'q)</i>';
+    }
     const history = stats?.history || [];
     
     if (!history.length) {

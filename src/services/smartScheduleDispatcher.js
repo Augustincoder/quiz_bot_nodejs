@@ -5,6 +5,7 @@ const edupageService = require('./edupageService');
 const scheduleService = require('./scheduleService');
 const { normalizeGroupName } = require('./edupageService');
 const { escapeHtml, truncateText, TTLMap } = require('../core/utils');
+const { acquireDistributedLock, releaseDistributedLock } = require('../core/mutex');
 
 let _dbService = null;
 function getDbService() {
@@ -208,9 +209,17 @@ async function runSmartScheduleIntervalTick(bot) {
   if (isIntervalTickRunning) return;
   isIntervalTickRunning = true;
 
+  const cronRedis = getRedisClient();
+  const cronLock = await acquireDistributedLock(cronRedis, 'cron:smart_schedule_tick', 45000);
+  if (!cronLock.acquired) {
+    isIntervalTickRunning = false;
+    logger.debug('runSmartScheduleIntervalTick skipped: another instance holds distributed cron lock');
+    return;
+  }
+
   try {
     const db = getDbService();
-    const redis = getRedisClient();
+    const redis = cronRedis;
     const { broadcastQueue } = require('../jobs/queues');
     const useQueue = Boolean(
       broadcastQueue &&
@@ -486,6 +495,7 @@ async function runSmartScheduleIntervalTick(bot) {
   } catch (err) {
     logger.error('runSmartScheduleIntervalTick error:', { error: err.message });
   } finally {
+    await releaseDistributedLock(cronRedis, cronLock).catch(() => {});
     isIntervalTickRunning = false;
   }
 }

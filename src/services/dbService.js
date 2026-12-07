@@ -74,6 +74,8 @@ module.exports = {
   updateUserShelf: testRepository.updateUserShelf,
 
   // User accounts, stats & rankings
+  STATS_FETCH_STATUS: userRepository.STATS_FETCH_STATUS,
+  getUserStatsResult: userRepository.getUserStatsResult,
   getUserStats: userRepository.getUserStats,
   getUsersStatsSummaryByIds: userRepository.getUsersStatsSummaryByIds,
   updateUserStats: userRepository.updateUserStats,

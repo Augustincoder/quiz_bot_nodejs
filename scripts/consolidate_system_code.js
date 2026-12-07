@@ -115,6 +115,7 @@ const sections = [
     title: '7. REST API va Multiplayer Real-Time Soketlar (API & Socket Server)',
     files: [
       'src/api/admin.js',
+      'src/api/health.js',
       'src/socket/index.js',
       'src/socket/auth.js',
       'src/socket/gameLoop.js',

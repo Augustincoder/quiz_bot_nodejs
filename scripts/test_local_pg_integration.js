@@ -97,7 +97,24 @@ async function runTests() {
 
   const top = await userRepository.getTopUsers(5);
   assert(top.length >= 2 && String(top[0].user_id) === '100000001', 'Expected ranked top users from PostgreSQL');
-  console.log(`  ✅ userRepository verified (users=${aggStats.totalUsers}, active=${aggStats.activeUsers}, avg=${aggStats.avgScore}%)`);
+
+  // 2b. Atomic concurrent SQL stats increment + eventId idempotency deduplication
+  const atomicUid = '100000099';
+  const dupEvtId = 'evt_pg_integ_dedup_1';
+  await postgres.query('DELETE FROM public.user_stats WHERE user_id = $1', [atomicUid]);
+  await postgres.query('DELETE FROM public.user_test_events WHERE user_id = $1', [atomicUid]);
+  await Promise.all([
+    userRepository.updateUserStats(atomicUid, 8, 2, 'korporativ', 1, [], { eventId: dupEvtId }),
+    userRepository.updateUserStats(atomicUid, 8, 2, 'korporativ', 1, [], { eventId: dupEvtId }),
+    userRepository.updateUserStats(atomicUid, 7, 3, 'moliyaviy', 2, [], { eventId: 'evt_pg_integ_2' }),
+  ]);
+  const atomicRow = (await postgres.query('SELECT tests_completed, total_correct, total_wrong FROM public.user_stats WHERE user_id = $1', [atomicUid])).rows[0];
+  assert.strictEqual(Number(atomicRow.tests_completed), 2, 'Duplicate eventId must count once (1 + 1 = 2)');
+  assert.strictEqual(Number(atomicRow.total_correct), 15, 'Concurrent atomic increments must sum cleanly (8 + 7 = 15)');
+  assert.strictEqual(Number(atomicRow.total_wrong), 5, 'Concurrent atomic wrong increments must sum cleanly (2 + 3 = 5)');
+  await postgres.query('DELETE FROM public.user_stats WHERE user_id = $1', [atomicUid]);
+  await postgres.query('DELETE FROM public.user_test_events WHERE user_id = $1', [atomicUid]);
+  console.log(`  ✅ userRepository verified (users=${aggStats.totalUsers}, active=${aggStats.activeUsers}, avg=${aggStats.avgScore}%, atomic SQL + eventId dedup)`);
 
   // 3. Test Repository + Transaction against real PostgreSQL
   const officialDb = await testRepository.loadAllOfficialTests();

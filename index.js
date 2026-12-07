@@ -749,6 +749,18 @@ process.once("SIGTERM", () => gracefulShutdown("SIGTERM"));
 
 // ═══ MAIN STARTUP ════════════════════════════════════════════
 async function main() {
+  const isProduction = process.env.NODE_ENV === "production";
+  const missingInfra = [];
+  if (!process.env.DATABASE_URL) missingInfra.push("DATABASE_URL");
+  if (!process.env.REDIS_URL) missingInfra.push("REDIS_URL");
+  if (isProduction && missingInfra.length > 0) {
+    const msg = `CRITICAL INFRASTRUCTURE MISSING IN PRODUCTION (${missingInfra.join(", ")}). Distributed locks, shared sessions, and persistent queues operate in DEGRADED single-instance mode.`;
+    logger.error(msg);
+    if (process.env.STRICT_INFRA_CHECKS === "true") {
+      throw new Error(msg);
+    }
+  }
+
   await loadAllTests();
   await syncUserNames();
 
@@ -903,10 +915,11 @@ async function main() {
     if (req.path === "/api/admin/timetable/upload") return next();
     return defaultJsonParser(req, res, next);
   });
+  const healthRouter = require("./src/api/health").createHealthRouter();
   app.use("/api/admin", adminRouter);
   app.use("/widget", widgetRouter);
+  app.use(healthRouter);
   app.get("/", (_, res) => res.send("Bot 100% aktiv va ishlab turibdi! 🚀"));
-  app.get("/health", (_, res) => res.status(200).json({ status: "ok" }));
 
   // Express Global Error Handler
   app.use((err, req, res, next) => {

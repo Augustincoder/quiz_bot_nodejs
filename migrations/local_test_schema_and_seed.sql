@@ -69,6 +69,21 @@ CREATE TABLE IF NOT EXISTS public.user_stats (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 5b. USER_TEST_EVENTS (Idempotent event history & multi-instance deduplication)
+CREATE TABLE IF NOT EXISTS public.user_test_events (
+  id BIGSERIAL PRIMARY KEY,
+  event_id TEXT UNIQUE NOT NULL,
+  user_id TEXT NOT NULL,
+  subject TEXT,
+  test_id TEXT,
+  correct INTEGER NOT NULL DEFAULT 0,
+  wrong INTEGER NOT NULL DEFAULT 0,
+  percent INTEGER NOT NULL DEFAULT 0,
+  mistakes JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_user_test_events_user_created ON public.user_test_events (user_id, created_at DESC);
+
 -- 6. TIMETABLE_CACHE (Telegram CDN Rasm Keshlari)
 CREATE TABLE IF NOT EXISTS public.timetable_cache (
   id BIGSERIAL PRIMARY KEY,

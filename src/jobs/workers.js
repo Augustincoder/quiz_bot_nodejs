@@ -6,10 +6,57 @@ const { escapeHtml, truncateText } = require('../core/utils');
 const logger = require('../core/logger');
 const dbService = require('../services/dbService');
 
-// Idempotency tracking to prevent duplicate message sends when BullMQ retries failed jobs (Bug 52)
+// Two-phase delivery ledger + idempotency tracking for BullMQ at-least-once jobs (Bug 52).
+// Pre-send claim uses NX lock; confirmation sets permanent 24h ledger state ('sent').
+// Release on pre-send transient error allows BullMQ retry while protecting concurrent duplicate execution.
+async function claimDeliverySlot(jobId, userId) {
+  if (!jobId || !userId) return { claimed: true, state: 'untracked' };
+  try {
+    const sentSetKey = `bullmq:job_sent:${jobId}`;
+    if (typeof redisConnection.sismember === 'function') {
+      if ((await redisConnection.sismember(sentSetKey, String(userId))) === 1) {
+        return { claimed: false, state: 'sent' };
+      }
+    } else if (typeof redisConnection.smembers === 'function') {
+      const mem = await redisConnection.smembers(sentSetKey);
+      if (Array.isArray(mem) && mem.includes(String(userId))) {
+        return { claimed: false, state: 'sent' };
+      }
+    }
+
+    const ledgerKey = `bullmq:ledger:${jobId}:${userId}`;
+    if (typeof redisConnection.set === 'function') {
+      const ok = await redisConnection.set(ledgerKey, 'claiming', 'EX', 86400, 'NX');
+      if (ok !== 'OK') {
+        const current = await redisConnection.get?.(ledgerKey).catch(() => null);
+        return { claimed: false, state: current || 'claiming' };
+      }
+    }
+    return { claimed: true, state: 'claiming', ledgerKey };
+  } catch (err) {
+    logger.warn('Failed to claim delivery ledger slot in Redis', { jobId, userId, error: err.message });
+    return { claimed: true, state: 'fallback' };
+  }
+}
+
+async function releaseDeliveryClaim(jobId, userId) {
+  if (!jobId || !userId) return;
+  try {
+    const ledgerKey = `bullmq:ledger:${jobId}:${userId}`;
+    const cur = await redisConnection.get?.(ledgerKey).catch(() => null);
+    if (cur === 'claiming' && typeof redisConnection.del === 'function') {
+      await redisConnection.del(ledgerKey);
+    }
+  } catch {}
+}
+
 async function isUserSentInJob(jobId, userId) {
   if (!jobId || !userId) return false;
   try {
+    const ledgerKey = `bullmq:ledger:${jobId}:${userId}`;
+    const ledgerVal = await redisConnection.get?.(ledgerKey).catch(() => null);
+    if (ledgerVal === 'sent') return true;
+
     const key = `bullmq:job_sent:${jobId}`;
     if (typeof redisConnection.sismember === 'function') {
       return (await redisConnection.sismember(key, String(userId))) === 1;
@@ -28,6 +75,8 @@ async function markUserSentInJob(jobId, userId) {
     const key = `bullmq:job_sent:${jobId}`;
     await redisConnection.sadd(key, String(userId));
     await redisConnection.expire(key, 86400); // 24-hour TTL for idempotency record
+    const ledgerKey = `bullmq:ledger:${jobId}:${userId}`;
+    await redisConnection.set?.(ledgerKey, 'sent', 'EX', 86400);
   } catch (err) {
     logger.warn('Failed to mark user sent in Redis', { jobId, userId, error: err.message });
   }
@@ -72,9 +121,12 @@ function initWorkers(bot, scheduleService) {
     };
 
     const deliverBroadcastTarget = async (uid, payload) => {
-      if (job.id && await isUserSentInJob(job.id, uid)) {
-        logger.info('User already received broadcast in previous attempt, skipping duplicate', { jobId: job.id, userId: uid });
-        return;
+      if (job.id) {
+        const claim = await claimDeliverySlot(job.id, uid);
+        if (!claim.claimed) {
+          logger.info('User delivery already claimed or sent in ledger, skipping duplicate', { jobId: job.id, userId: uid, state: claim.state });
+          return;
+        }
       }
       try {
         await sendBroadcastPayload(uid, payload);
@@ -106,11 +158,13 @@ function initWorkers(bot, scheduleService) {
               dbService.markUserBlocked(uid, true).catch(() => {});
               if (job.id) await markUserSentInJob(job.id, uid);
             } else {
+              if (job.id) await releaseDeliveryClaim(job.id, uid);
               logger.error('Broadcast retry failed after backoff, re-throwing for BullMQ', { userId: uid, error: retryErr.message });
               throw retryErr;
             }
           }
         } else {
+          if (job.id) await releaseDeliveryClaim(job.id, uid);
           logger.error('Broadcast failed for user, throwing for BullMQ retry', { userId: uid, error: err.message });
           throw err;
         }
@@ -362,6 +416,8 @@ function initWorkers(bot, scheduleService) {
   return { broadcastWorker, quizTimerWorker, broadcastWorkerConn, quizTimerWorkerConn };
 }
 
+initWorkers.claimDeliverySlot = claimDeliverySlot;
+initWorkers.releaseDeliveryClaim = releaseDeliveryClaim;
 initWorkers.isUserSentInJob = isUserSentInJob;
 initWorkers.markUserSentInJob = markUserSentInJob;
 

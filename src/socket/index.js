@@ -1,6 +1,7 @@
 'use strict';
 
 const { Server } = require("socket.io");
+const { z } = require("zod");
 const { socketAuthMiddleware } = require("./auth");
 const roomManager = require("./roomManager");
 const { isPostgresAvailable, query: pgQuery } = require("../lib/postgres");
@@ -9,8 +10,21 @@ const logger = require('../core/logger');
 
 let io;
 
+const RoomCodeStringSchema = z.string().trim().regex(/^[a-zA-Z0-9_-]{1,32}$/);
+const RoomCodePayloadSchema = z.object({
+  roomCode: RoomCodeStringSchema,
+}).passthrough();
+const RoomJoinPayloadSchema = z.object({
+  roomCode: RoomCodeStringSchema,
+  displayName: z.string().max(100).optional(),
+}).passthrough();
+const AnswerSubmitPayloadSchema = z.object({
+  roomCode: RoomCodeStringSchema,
+  answerIndex: z.coerce.number().int().min(0).max(10),
+}).passthrough();
+
 function isValidRoomCode(code) {
-  return typeof code === 'string' && /^[a-zA-Z0-9_-]{1,32}$/.test(code.trim());
+  return RoomCodeStringSchema.safeParse(code).success;
 }
 
 /**
@@ -49,14 +63,16 @@ function initSocket(httpServer) {
     console.log(`🔌 Socket connected: ${socket.id} (User: ${userId})`);
 
     // --- Room Management ---
-    socket.on("room:create", async ({ roomCode } = {}) => {
+    socket.on("room:create", async (rawPayload = {}) => {
       try {
         if (!allowEvent()) {
           return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
         }
-        if (!isValidRoomCode(roomCode)) {
+        const parsed = RoomCodePayloadSchema.safeParse(rawPayload);
+        if (!parsed.success) {
           return socket.emit("room:error", { code: 400, message: "Noto'g'ri xona kodi (Invalid room code)" });
         }
+        const { roomCode } = parsed.data;
         const activeHostRoom = roomManager.getActiveRoomByHost(userId);
         if (activeHostRoom) {
           return socket.emit("room:error", { code: 429, message: "Sizda allaqachon faol xona mavjud" });
@@ -77,13 +93,15 @@ function initSocket(httpServer) {
       }
     });
 
-    socket.on("room:join", async ({ roomCode, displayName: reqDisplayName } = {}) => {
+    socket.on("room:join", async (rawPayload = {}) => {
       if (!allowEvent()) {
         return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
       }
-      if (!isValidRoomCode(roomCode)) {
+      const parsed = RoomJoinPayloadSchema.safeParse(rawPayload);
+      if (!parsed.success) {
         return socket.emit("room:error", { code: 400, message: "Noto'g'ri xona kodi (Invalid room code)" });
       }
+      const { roomCode, displayName: reqDisplayName } = parsed.data;
       const idToJoin = userId;
       const cleanName = (reqDisplayName && typeof reqDisplayName === 'string')
         ? reqDisplayName.trim().substring(0, 30)
@@ -122,14 +140,16 @@ function initSocket(httpServer) {
       }
     });
 
-    socket.on("room:start", async ({ roomCode } = {}) => {
+    socket.on("room:start", async (rawPayload = {}) => {
       try {
         if (!allowEvent()) {
           return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
         }
-        if (!isValidRoomCode(roomCode)) {
+        const parsed = RoomCodePayloadSchema.safeParse(rawPayload);
+        if (!parsed.success) {
           return socket.emit("room:error", { code: 400, message: "Noto'g'ri xona kodi (Invalid room code)" });
         }
+        const { roomCode } = parsed.data;
         const room = await roomManager.getRoom(roomCode);
         if (!room) return socket.emit("room:error", { code: 404, message: "Room not found" });
 
@@ -197,13 +217,13 @@ function initSocket(httpServer) {
     });
 
     // --- Kahoot Game Logic ---
-    socket.on("kahoot:answer_submit", async ({ roomCode, answerIndex } = {}) => {
+    socket.on("kahoot:answer_submit", async (rawPayload = {}) => {
         if (!allowEvent()) {
           return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
         }
-        if (!isValidRoomCode(roomCode)) return;
-        const parsedIdx = typeof answerIndex === 'number' ? answerIndex : parseInt(String(answerIndex), 10);
-        if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx > 10) return;
+        const parsed = AnswerSubmitPayloadSchema.safeParse(rawPayload);
+        if (!parsed.success) return;
+        const { roomCode, answerIndex: parsedIdx } = parsed.data;
         // Synchronous lookup from in-memory Map (Bug 39 fix: zero async tick delay)
         const room = roomManager.rooms?.get(roomCode);
         if (!room || room.status !== 'action') return;
@@ -225,11 +245,13 @@ function initSocket(httpServer) {
         }
     });
     
-    socket.on("game:leaderboard_ack", async ({ roomCode } = {}) => {
+    socket.on("game:leaderboard_ack", async (rawPayload = {}) => {
       if (!allowEvent()) {
         return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
       }
-      if (!isValidRoomCode(roomCode)) return;
+      const parsed = RoomCodePayloadSchema.safeParse(rawPayload);
+      if (!parsed.success) return;
+      const { roomCode } = parsed.data;
       const room = await roomManager.getRoom(roomCode);
       if (!room || room.status !== 'leaderboard') return;
       

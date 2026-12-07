@@ -323,6 +323,14 @@ async function onAiTestsAdaptiveCount(ctx) {
   try {
     // Foydalanuvchi statistikasidan xatolarni olish
     const userStats = await dbService.getUserStats(userId);
+    if (userStats?._unavailable || userStats?._fetchFailed || userStats?._status === 'Unavailable') {
+      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
+        `⚠️ <b>Ma'lumotlar bazasi vaqtincha ishlamayapti</b>\n\nID: ${userId}\nStatistika yuklanmadi.`,
+        { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Bekor qilish', 'admin_cancel')]]) },
+      ).catch(() => {});
+      clearState(ctx);
+      return;
+    }
     const mistakes = (userStats?.history || []).flatMap(h => h.mistakes || []);
     
     if (!mistakes.length) {
@@ -472,6 +480,12 @@ async function cbAiTestsRegenerate(ctx) {
       return;
     } else if (type === 'adaptive') {
       const userStats = await dbService.getUserStats(data.adaptive_user_id);
+      if (userStats?._unavailable || userStats?._fetchFailed || userStats?._status === 'Unavailable') {
+        await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
+          "⚠️ Ma'lumotlar bazasi bilan aloqa uzilganligi sababli foydalanuvchi statistikasini yuklab bo'lmadi."
+        ).catch(() => {});
+        return;
+      }
       const mistakes = (userStats?.history || []).flatMap(h => h.mistakes || []);
       questions = await aiService.generateAdaptiveQuiz(subject, mistakes, count);
     }

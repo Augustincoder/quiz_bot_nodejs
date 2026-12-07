@@ -3,8 +3,13 @@ const { URLSearchParams } = require("url");
 const { BOT_TOKEN } = require("../config/config");
 const logger = require("../core/logger");
 
-function validateTelegramInitData(initData) {
+const DEFAULT_INITDATA_MAX_AGE_SEC = parseInt(process.env.TELEGRAM_INITDATA_MAX_AGE_SEC, 10) || 3600; // 1 hour replay window
+
+function validateTelegramInitData(initData, options = {}) {
   if (!initData || !BOT_TOKEN) return false;
+  const maxAgeSeconds = (typeof options.maxAgeSeconds === "number" && options.maxAgeSeconds > 0)
+    ? options.maxAgeSeconds
+    : DEFAULT_INITDATA_MAX_AGE_SEC;
 
   try {
     const urlParams = new URLSearchParams(initData);
@@ -19,8 +24,8 @@ function validateTelegramInitData(initData) {
     if (!Number.isFinite(authDate) || authDate <= 0) return false;
 
     const now = Math.floor(Date.now() / 1000);
-    // Allow up to 60s future drift (clock skew) and reject expired initData (> 24 hours)
-    if (authDate > now + 60 || (now - authDate) > 86400) {
+    // Allow up to 60s future drift (clock skew) and reject expired initData (> maxAgeSeconds, default 1h)
+    if (authDate > now + 60 || (now - authDate) > maxAgeSeconds) {
       return false;
     }
 

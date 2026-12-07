@@ -21,6 +21,21 @@ async function cbStatsMenu(ctx) {
   await safeAnswerCb(ctx);
   try {
     const stats = await dbService.getUserStats(ctx.from.id);
+    if (stats?._unavailable || stats?._fetchFailed || stats?._status === 'Unavailable') {
+      return safeEdit(
+        ctx,
+        `⚠️ <b>Statistika xizmati vaqtincha mavjud emas</b>\n\n` +
+          `Ma'lumotlar bazasi bilan aloqa vaqtincha uzildi. Tarixiy natijalaringiz xavfsiz saqlangan — birozdan so'ng qayta urinib ko'ring.`,
+        {
+          parse_mode: "HTML",
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback("🔄 Qayta urinish", "stats_menu")],
+            [Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")],
+          ]),
+        },
+      );
+    }
+
     const correct = stats.total_correct || 0;
     const wrong = stats.total_wrong || 0;
     const rank = await dbService.getUserRank(ctx.from.id, correct);
@@ -130,6 +145,20 @@ async function cbHistoryPage(ctx) {
     const page = Math.max(0, parseInt(raw, 10) || 0);
 
     const stats = await dbService.getUserStats(ctx.from.id);
+    if (stats?._unavailable || stats?._fetchFailed || stats?._status === 'Unavailable') {
+      return safeEdit(
+        ctx,
+        "⚠️ <b>Test tarixini yuklab bo'lmadi</b>\n\nMa'lumotlar bazasi bilan aloqa vaqtincha uzilgan. Keyinroq qayta urinib ko'ring.",
+        {
+          parse_mode: "HTML",
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback("🔄 Qayta urinish", `stats_history_${page}`)],
+            [Markup.button.callback("🔙 Orqaga", "stats_menu")],
+          ]),
+        },
+      );
+    }
+
     const history = Array.isArray(stats.history) ? stats.history : []; // newest first (unshifted)
 
     if (!history.length) {

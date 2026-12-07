@@ -107,8 +107,9 @@ async function cbAdminUsersList(ctx) {
 
     const lines = chunk.map((u, i) => {
       const st = statsMap.get(String(u.telegram_id)) || null;
+      const isUnavailable = Boolean(st?._unavailable);
       const history = Array.isArray(st?.history) ? st.history : [];
-      const isActive = history.some(h => (h.timestamp || 0) > sevenDaysAgo);
+      const isActive = !isUnavailable && history.some(h => (h.timestamp || 0) > sevenDaysAgo);
       const safeName = safeUserText(u.full_name, 25);
 
       let unameDisplay = '';
@@ -122,11 +123,13 @@ async function cbAdminUsersList(ctx) {
       }
 
       const uid = Number.isSafeInteger(Number(u.telegram_id)) ? u.telegram_id : 0;
+      const statusBadge = isUnavailable ? '⚠️' : (isActive ? '🟢' : '⚫');
+      const statsLine = isUnavailable ? '⚠️ Statistika vaqtincha mavjud emas' : `📝 ${history.length} ta test`;
 
       return (
-        `${isActive ? '🟢' : '⚫'} <b>${p * PER_PAGE + i + 1}.</b> ` +
+        `${statusBadge} <b>${p * PER_PAGE + i + 1}.</b> ` +
         `<a href="tg://user?id=${uid}">${safeName}</a>${unameDisplay}\n` +
-        `   📝 ${history.length} ta test`
+        `   ${statsLine}`
       );
     });
 
@@ -261,6 +264,7 @@ async function onAdminSearchInput(ctx) {
 async function showUserDetails(ctx, user) {
   try {
     const stats = await dbService.getUserStats(user.telegram_id);
+    const isStatsUnavailable = Boolean(stats?._unavailable || stats?._fetchFailed || stats?._status === 'Unavailable');
     const history = Array.isArray(stats?.history) ? stats.history : [];
     const mistakes = history.flatMap(h => h.mistakes || []);
 
@@ -281,11 +285,19 @@ async function showUserDetails(ctx, user) {
       : '—';
 
     const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
-    const isActive = history.some(h => (h.timestamp || 0) > sevenDaysAgo);
+    const isActive = !isStatsUnavailable && history.some(h => (h.timestamp || 0) > sevenDaysAgo);
     const lastTs = history.length
       ? history.reduce((max, h) => Math.max(max, h.timestamp || 0), 0)
       : 0;
     const lastActivity = lastTs ? new Date(lastTs).toLocaleDateString('uz-UZ') : '—';
+
+    const statsSection = isStatsUnavailable
+      ? `⚠️ <b>STATISTIKA VAQTINCHA MAVJUD EMAS</b>\n<i>Ma'lumotlar bazasi bilan aloqa tiklanganda ko'rinadi.</i>`
+      : `📊 <b>STATISTIKA:</b>\n` +
+        `├─ Testlar: <b>${history.length} ta</b>\n` +
+        `├─ O'rtacha ball: <b>${avgScore}%</b>\n` +
+        `└─ Xatolar: <b>${mistakes.length} ta</b>\n\n` +
+        `${progressBar(avgScore, 100)}`;
 
     await ctx.reply(
       `👤 <b>FOYDALANUVCHI PROFILI</b>\n` +
@@ -295,12 +307,8 @@ async function showUserDetails(ctx, user) {
       `📧 Username: ${uname}\n` +
       `🎓 Guruh: ${escapeHtml(user.class_name || '—')}\n` +
       `📅 Oxirgi faollik: ${lastActivity}\n` +
-      `${isActive ? '🟢 Faol' : '⚫ Nofaol'}\n\n` +
-      `📊 <b>STATISTIKA:</b>\n` +
-      `├─ Testlar: <b>${history.length} ta</b>\n` +
-      `├─ O'rtacha ball: <b>${avgScore}%</b>\n` +
-      `└─ Xatolar: <b>${mistakes.length} ta</b>\n\n` +
-      `${progressBar(avgScore, 100)}`,
+      `${isStatsUnavailable ? '⚠️ DB uzilgan' : (isActive ? '🟢 Faol' : '⚫ Nofaol')}\n\n` +
+      statsSection,
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
@@ -349,6 +357,16 @@ async function cbAdminUserStats(ctx) {
   try {
     const user = await dbService.getUserByTelegramId(userId);
     const stats = await dbService.getUserStats(userId);
+    if (stats?._unavailable || stats?._fetchFailed || stats?._status === 'Unavailable') {
+      return ctx.reply(
+        `⚠️ <b>Foydalanuvchi statistikasi vaqtincha mavjud emas</b>\n\nID: <code>${userId}</code>\nMa'lumotlar bazasi bilan aloqa uzilgan.`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Dashboard', 'admin_panel_main')]]),
+        }
+      );
+    }
+
     const history = stats?.history || [];
     const safeName = escapeHtml(user?.full_name || 'Talaba');
     const userClass = escapeHtml(user?.class_name || '—');

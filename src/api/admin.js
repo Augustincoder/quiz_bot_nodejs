@@ -58,29 +58,55 @@ function safeCompare(a, b) {
  * 1. Admin API key via header 'x-admin-key' or 'Authorization: Bearer <key>'
  * 2. Telegram WebApp initData with admin user ID in header 'x-telegram-init-data'
  */
+const ADMIN_INITDATA_MAX_AGE_SEC = parseInt(process.env.ADMIN_INITDATA_MAX_AGE_SEC, 10) || 900; // 15 minutes for admin endpoints
+
 function adminAuthMiddleware(req, res, next) {
   const envAdminKey = process.env.ADMIN_API_KEY || process.env.ADMIN_SECRET;
   const apiKeyHeader = req.headers['x-admin-key'] || req.headers['x-api-key'];
   const authHeader = req.headers['authorization'];
   const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
 
-  // 1. API key authentication with constant-time comparison
+  // 1. API key authentication with constant-time comparison + service attribution
   if (envAdminKey && envAdminKey.trim().length > 0) {
     if ((apiKeyHeader && safeCompare(apiKeyHeader, envAdminKey)) || (bearerToken && safeCompare(bearerToken, envAdminKey))) {
+      const actorHeader = String(req.headers['x-admin-actor'] || '').replace(/[^\w.-]/g, '').slice(0, 64);
+      req.adminUser = {
+        id: 'service_api_key',
+        username: actorHeader || 'admin-service-key',
+        authMethod: 'api_key',
+      };
+      logger.info('admin:api:audit', {
+        method: req.method,
+        path: req.path,
+        actor: req.adminUser.username,
+        authMethod: req.adminUser.authMethod,
+        ip: req.ip,
+      });
       return next();
     }
   }
 
-  // 2. Telegram WebApp initData authentication (header-only; never accept query param tokens)
+  // 2. Telegram WebApp initData authentication (header-only + strict 15m replay window)
   const initData = req.headers['x-telegram-init-data'];
-  if (initData && validateTelegramInitData(initData)) {
+  if (initData && validateTelegramInitData(initData, { maxAgeSeconds: ADMIN_INITDATA_MAX_AGE_SEC })) {
     try {
       const urlParams = new URLSearchParams(initData);
       const userStr = urlParams.get('user');
       if (userStr) {
         const user = JSON.parse(decodeURIComponent(userStr));
         if (user && isAdmin(user.id)) {
-          req.adminUser = user;
+          req.adminUser = {
+            ...user,
+            authMethod: 'telegram_init_data',
+          };
+          logger.info('admin:api:audit', {
+            method: req.method,
+            path: req.path,
+            actor: user.username || String(user.id),
+            userId: user.id,
+            authMethod: 'telegram_init_data',
+            ip: req.ip,
+          });
           return next();
         }
       }

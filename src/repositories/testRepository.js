@@ -622,7 +622,11 @@ async function updateUserTestQuestions(testId, creatorId, newQuestions) {
 
 async function getUserShelf(userId) {
   const stats = await userRepository.getUserStats(userId);
-  return stats.shelf || {};
+  const shelf = stats.shelf || {};
+  if (stats?._unavailable || stats?._fetchFailed) {
+    Object.defineProperty(shelf, '_unavailable', { value: true, enumerable: false });
+  }
+  return shelf;
 }
 
 async function updateUserShelf(userId, shelf) {
@@ -671,8 +675,8 @@ async function saveTestToShelf(userId, folderName, testInfo) {
 
     try {
       const stats = await userRepository.getUserStats(uid);
-      if (stats._fetchFailed) {
-        logger.error('saveTestToShelf aborted: could not retrieve user stats due to DB error', { userId: uid });
+      if (stats._unavailable || stats._fetchFailed) {
+        logger.error('saveTestToShelf aborted: could not retrieve user stats due to DB unavailability', { userId: uid });
         return 'error';
       }
 

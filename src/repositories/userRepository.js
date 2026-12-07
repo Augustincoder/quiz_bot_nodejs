@@ -5,15 +5,23 @@
  * Handles all user profile, statistics, ranking, ban/block, and preferences persistence.
  */
 
+const crypto = require('crypto');
 function getPg() {
   return require('../lib/postgres');
 }
 const pgQuery = (sql, params) => getPg().query(sql, params);
+const withTransaction = (fn) => getPg().withTransaction(fn);
 const isPostgresAvailable = () => getPg().isPostgresAvailable();
 const { TTLMap } = require('../core/utils');
 const redis = require('../services/redisService');
 const logger = require('../core/logger');
 const { recordDbError, clearDbError } = require('./dbHelper');
+
+const STATS_FETCH_STATUS = Object.freeze({
+  SUCCESS: 'Success',
+  NOT_FOUND: 'NotFound',
+  UNAVAILABLE: 'Unavailable',
+});
 
 // Bounded in-memory caches (24-hour TTL, max 5,000 users)
 const localUserClasses = new TTLMap(24 * 60 * 60 * 1000, 5000);
@@ -33,12 +41,61 @@ function sweepUserCaches() {
   } catch {}
 }
 
-async function getUserStats(userId) {
+function buildEmptyStatsRecord(uid, status) {
+  const isUnavailable = status === STATS_FETCH_STATUS.UNAVAILABLE;
+  const isNotFound = status === STATS_FETCH_STATUS.NOT_FOUND;
+  return {
+    user_id: uid,
+    tests_completed: 0,
+    total_correct: 0,
+    total_wrong: 0,
+    history: [],
+    shelf: {},
+    _status: status,
+    _notFound: isNotFound,
+    _unavailable: isUnavailable,
+    _fetchFailed: isUnavailable,
+  };
+}
+
+function stripInternalStatsFlags(statsObj) {
+  if (!statsObj || typeof statsObj !== 'object') return statsObj;
+  const clean = { ...statsObj };
+  delete clean._status;
+  delete clean._notFound;
+  delete clean._unavailable;
+  delete clean._fetchFailed;
+  return clean;
+}
+
+/**
+ * Fetches user statistics with explicit tri-state discrimination:
+ * - Success: Found in Redis cache or PostgreSQL
+ * - NotFound: PostgreSQL reachable and confirmed user has no stats row yet
+ * - Unavailable: Redis miss AND PostgreSQL offline, circuit-broken, or errored
+ */
+async function getUserStatsResult(userId) {
   const uid = String(userId);
   const cacheKey = `cache:user_stats:${uid}`;
   try {
     const cached = await redis.get(cacheKey);
-    if (cached) return JSON.parse(cached);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (parsed && !parsed._unavailable && !parsed._fetchFailed) {
+        return {
+          status: STATS_FETCH_STATUS.SUCCESS,
+          data: {
+            ...parsed,
+            history: Array.isArray(parsed.history) ? parsed.history : [],
+            shelf: parsed.shelf || {},
+            _status: STATS_FETCH_STATUS.SUCCESS,
+            _notFound: false,
+            _unavailable: false,
+            _fetchFailed: false,
+          },
+        };
+      }
+    }
 
     if (isPostgresAvailable()) {
       try {
@@ -52,25 +109,44 @@ async function getUserStats(userId) {
           if (typeof data.shelf === 'string') {
             try { data.shelf = JSON.parse(data.shelf); } catch { data.shelf = {}; }
           }
-          if (!data.history) data.history = [];
+          if (!Array.isArray(data.history)) data.history = [];
           if (!data.shelf) data.shelf = {};
           await redis.set(cacheKey, JSON.stringify(data), 'EX', 86400).catch(() => {});
-          return data;
+          return {
+            status: STATS_FETCH_STATUS.SUCCESS,
+            data: {
+              ...data,
+              _status: STATS_FETCH_STATUS.SUCCESS,
+              _notFound: false,
+              _unavailable: false,
+              _fetchFailed: false,
+            },
+          };
         }
-        return { user_id: uid, tests_completed: 0, total_correct: 0, total_wrong: 0, history: [], shelf: {} };
+        return { status: STATS_FETCH_STATUS.NOT_FOUND, data: null };
       } catch (pgErr) {
         logger.error('getUserStats pg error:', { userId: uid, error: pgErr.message });
         recordDbError(pgErr);
-        return { user_id: uid, tests_completed: 0, total_correct: 0, total_wrong: 0, history: [], _fetchFailed: true };
+        return { status: STATS_FETCH_STATUS.UNAVAILABLE, data: null };
       }
     }
 
-    return { user_id: uid, tests_completed: 0, total_correct: 0, total_wrong: 0, history: [] };
+    logger.warn('getUserStats: PostgreSQL unavailable and Redis cache missed', { userId: uid });
+    return { status: STATS_FETCH_STATUS.UNAVAILABLE, data: null };
   } catch (err) {
     logger.error('getUserStats error:', { userId: uid, error: err.message });
     recordDbError(err);
-    return { user_id: uid, tests_completed: 0, total_correct: 0, total_wrong: 0, history: [], _fetchFailed: true };
+    return { status: STATS_FETCH_STATUS.UNAVAILABLE, data: null };
   }
+}
+
+async function getUserStats(userId) {
+  const uid = String(userId);
+  const { status, data } = await getUserStatsResult(uid);
+  if (status === STATS_FETCH_STATUS.SUCCESS && data) {
+    return data;
+  }
+  return buildEmptyStatsRecord(uid, status);
 }
 
 async function getUsersStatsSummaryByIds(userIds) {
@@ -101,31 +177,38 @@ async function getUsersStatsSummaryByIds(userIds) {
     })
   );
 
-  if (missingIds.length > 0 && isPostgresAvailable()) {
-    try {
-      const res = await pgQuery(
-        'SELECT user_id, tests_completed, total_correct, total_wrong, history FROM user_stats WHERE user_id = ANY($1)',
-        [missingIds]
-      );
-      clearDbError();
-      for (const row of res.rows) {
-        let history = row.history;
-        if (typeof history === 'string') {
-          try { history = JSON.parse(history); } catch { history = []; }
+  let summaryFetchUnavailable = false;
+  if (missingIds.length > 0) {
+    if (isPostgresAvailable()) {
+      try {
+        const res = await pgQuery(
+          'SELECT user_id, tests_completed, total_correct, total_wrong, history FROM user_stats WHERE user_id = ANY($1)',
+          [missingIds]
+        );
+        clearDbError();
+        for (const row of res.rows) {
+          let history = row.history;
+          if (typeof history === 'string') {
+            try { history = JSON.parse(history); } catch { history = []; }
+          }
+          resultMap.set(String(row.user_id), {
+            user_id: String(row.user_id),
+            tests_completed: row.tests_completed || 0,
+            total_correct: row.total_correct || 0,
+            total_wrong: row.total_wrong || 0,
+            history: Array.isArray(history) ? history : [],
+            _status: STATS_FETCH_STATUS.SUCCESS,
+          });
+          if (redis) {
+            redis.set(`cache:user_stats_summary:${row.user_id}`, JSON.stringify(row), 'EX', 300).catch(() => {});
+          }
         }
-        resultMap.set(String(row.user_id), {
-          user_id: String(row.user_id),
-          tests_completed: row.tests_completed || 0,
-          total_correct: row.total_correct || 0,
-          total_wrong: row.total_wrong || 0,
-          history: Array.isArray(history) ? history : [],
-        });
-        if (redis) {
-          redis.set(`cache:user_stats_summary:${row.user_id}`, JSON.stringify(row), 'EX', 300).catch(() => {});
-        }
+      } catch (pgErr) {
+        summaryFetchUnavailable = true;
+        logger.error('getUsersStatsSummaryByIds pg error:', { error: pgErr.message, missingIds });
       }
-    } catch (pgErr) {
-      logger.error('getUsersStatsSummaryByIds pg error:', { error: pgErr.message, missingIds });
+    } else {
+      summaryFetchUnavailable = true;
     }
   }
 
@@ -137,6 +220,8 @@ async function getUsersStatsSummaryByIds(userIds) {
         total_correct: 0,
         total_wrong: 0,
         history: [],
+        _status: summaryFetchUnavailable ? STATS_FETCH_STATUS.UNAVAILABLE : STATS_FETCH_STATUS.NOT_FOUND,
+        _unavailable: summaryFetchUnavailable,
       });
     }
   }
@@ -144,9 +229,13 @@ async function getUsersStatsSummaryByIds(userIds) {
   return resultMap;
 }
 
-async function updateUserStats(userId, correct, wrong, subjectKey, testId, mistakes) {
+async function updateUserStats(userId, correct, wrong, subjectKey, testId, mistakes, options = {}) {
   const uid = String(userId);
   const prevPromise = userStatsQueues.get(uid) || Promise.resolve();
+  const explicitEventId = options?.eventId ? String(options.eventId) : null;
+  const eventId = explicitEventId || crypto.randomUUID();
+  const incCorrect = Number(correct) || 0;
+  const incWrong = Number(wrong) || 0;
 
   const currentPromise = (async () => {
     try {
@@ -154,56 +243,129 @@ async function updateUserStats(userId, correct, wrong, subjectKey, testId, mista
     } catch {}
 
     const stats = await getUserStats(uid);
-    if (stats._fetchFailed) {
-      logger.error('updateUserStats aborted: could not retrieve user stats due to DB error. Historical data protected.', { userId: uid });
-      return;
+    if (stats._unavailable || stats._fetchFailed || stats._status === STATS_FETCH_STATUS.UNAVAILABLE) {
+      logger.error('updateUserStats aborted: stats Unavailable due to DB outage. Historical data protected.', { userId: uid });
+      return { updated: false, status: STATS_FETCH_STATUS.UNAVAILABLE };
     }
-    stats.tests_completed = (stats.tests_completed || 0) + 1;
-    stats.total_correct = (stats.total_correct || 0) + correct;
-    stats.total_wrong = (stats.total_wrong || 0) + wrong;
 
-    const totalQ = (correct || 0) + (wrong || 0);
-    const percent = totalQ > 0 ? Math.round(((correct || 0) / totalQ) * 100) : 0;
+    const totalQ = incCorrect + incWrong;
+    const percent = totalQ > 0 ? Math.round((incCorrect / totalQ) * 100) : 0;
     const entry = {
+      event_id: eventId,
       date: new Date().toISOString().slice(0, 16).replace('T', ' '),
       timestamp: Date.now(),
       subject: subjectKey,
       test_id: testId,
-      correct,
-      wrong,
+      correct: incCorrect,
+      wrong: incWrong,
       percent,
       mistakes,
     };
-    if (!Array.isArray(stats.history)) stats.history = [];
-    stats.history.unshift(entry);
-    stats.history = stats.history.slice(0, 15);
 
     try {
-      delete stats._fetchFailed;
-      stats.user_id = uid;
+      let updatedCleanStats = null;
 
       if (isPostgresAvailable()) {
         try {
-          await pgQuery(`
-            INSERT INTO user_stats (user_id, tests_completed, total_correct, total_wrong, history)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (user_id)
-            DO UPDATE SET
-              tests_completed = EXCLUDED.tests_completed,
-              total_correct = EXCLUDED.total_correct,
-              total_wrong = EXCLUDED.total_wrong,
-              history = EXCLUDED.history;
-          `, [uid, stats.tests_completed, stats.total_correct, stats.total_wrong, JSON.stringify(stats.history)]);
+          const txResult = await withTransaction(async (client) => {
+            // Optional persistent event deduplication when user_test_events table exists
+            if (explicitEventId) {
+              try {
+                await client.query('SAVEPOINT sp_user_test_event');
+                const evtRes = await client.query(
+                  `INSERT INTO public.user_test_events (event_id, user_id, subject, test_id, correct, wrong, percent, mistakes)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                   ON CONFLICT (event_id) DO NOTHING
+                   RETURNING id`,
+                  [eventId, uid, String(subjectKey || ''), String(testId ?? ''), incCorrect, incWrong, percent, JSON.stringify(mistakes || [])]
+                );
+                await client.query('RELEASE SAVEPOINT sp_user_test_event');
+                if (evtRes.rows.length === 0) {
+                  return { duplicate: true };
+                }
+              } catch {
+                await client.query('ROLLBACK TO SAVEPOINT sp_user_test_event').catch(() => {});
+              }
+            }
+
+            // Lock existing row (if any) and perform atomic SQL increment inside transaction
+            const existingRes = await client.query(
+              'SELECT history FROM public.user_stats WHERE user_id = $1 FOR UPDATE',
+              [uid]
+            );
+            let dbHistory = [];
+            if (existingRes.rows.length > 0 && existingRes.rows[0].history) {
+              const rawHist = existingRes.rows[0].history;
+              if (typeof rawHist === 'string') {
+                try { dbHistory = JSON.parse(rawHist); } catch { dbHistory = []; }
+              } else if (Array.isArray(rawHist)) {
+                dbHistory = [...rawHist];
+              }
+            }
+            if (explicitEventId && dbHistory.some(h => h && h.event_id === explicitEventId)) {
+              return { duplicate: true };
+            }
+            const nextHistory = [entry, ...dbHistory].slice(0, 15);
+
+            const initTests = (stats.tests_completed || 0) + 1;
+            const initCorrect = (stats.total_correct || 0) + incCorrect;
+            const initWrong = (stats.total_wrong || 0) + incWrong;
+
+            const upsertRes = await client.query(`
+              INSERT INTO user_stats (user_id, tests_completed, total_correct, total_wrong, history)
+              VALUES ($1, $2, $3, $4, $5)
+              ON CONFLICT (user_id)
+              DO UPDATE SET
+                tests_completed = user_stats.tests_completed + 1,
+                total_correct = user_stats.total_correct + $6,
+                total_wrong = user_stats.total_wrong + $7,
+                history = EXCLUDED.history
+              RETURNING user_id, tests_completed, total_correct, total_wrong, history, shelf;
+            `, [uid, initTests, initCorrect, initWrong, JSON.stringify(nextHistory), incCorrect, incWrong]);
+            return { duplicate: false, row: upsertRes.rows[0] };
+          });
           clearDbError();
+
+          if (txResult?.duplicate) {
+            return { updated: false, duplicate: true, status: STATS_FETCH_STATUS.SUCCESS };
+          }
+          if (txResult?.row) {
+            const row = txResult.row;
+            let h = row.history;
+            if (typeof h === 'string') { try { h = JSON.parse(h); } catch { h = nextHistoryFallback(entry, stats); } }
+            let sh = row.shelf;
+            if (typeof sh === 'string') { try { sh = JSON.parse(sh); } catch { sh = {}; } }
+            updatedCleanStats = stripInternalStatsFlags({
+              user_id: uid,
+              tests_completed: Number(row.tests_completed) || 0,
+              total_correct: Number(row.total_correct) || 0,
+              total_wrong: Number(row.total_wrong) || 0,
+              history: Array.isArray(h) ? h : [],
+              shelf: sh || {},
+            });
+          }
         } catch (pgErr) {
           logger.error('updateUserStats pg error:', { userId: uid, error: pgErr.message });
+          // Invalidate cache if PG failed after Redis read so DB remains source of truth
+          await redis.del(`cache:user_stats:${uid}`).catch(() => {});
         }
       }
 
-      await redis.set(`cache:user_stats:${uid}`, JSON.stringify(stats), 'EX', 300).catch(() => {});
-      if (correct > 0) {
+      if (!updatedCleanStats) {
+        stats.tests_completed = (stats.tests_completed || 0) + 1;
+        stats.total_correct = (stats.total_correct || 0) + incCorrect;
+        stats.total_wrong = (stats.total_wrong || 0) + incWrong;
+        if (!Array.isArray(stats.history)) stats.history = [];
+        stats.history.unshift(entry);
+        stats.history = stats.history.slice(0, 15);
+        updatedCleanStats = stripInternalStatsFlags({ ...stats, user_id: uid });
+      }
+
+      await redis.set(`cache:user_stats:${uid}`, JSON.stringify(updatedCleanStats), 'EX', 300).catch(() => {});
+      if (incCorrect > 0) {
         await redis.del('cache:leaderboard:top10').catch(() => {});
       }
+      return { updated: true, eventId, status: STATS_FETCH_STATUS.SUCCESS };
     } catch (e) {
       logger.error('Stats saqlashda xato:', { userId: uid, error: e.message });
     }
@@ -219,12 +381,19 @@ async function updateUserStats(userId, correct, wrong, subjectKey, testId, mista
   }
 }
 
+function nextHistoryFallback(entry, stats) {
+  return [entry, ...(Array.isArray(stats?.history) ? stats.history : [])].slice(0, 15);
+}
+
 async function getUserRank(userId, knownTotalCorrect = null) {
   try {
     const uid = String(userId);
     let correct = knownTotalCorrect;
     if (correct === null || correct === undefined) {
       const stats = await getUserStats(uid);
+      if (stats?._unavailable || stats?._fetchFailed || stats?._status === STATS_FETCH_STATUS.UNAVAILABLE) {
+        return 'N/A';
+      }
       correct = stats?.total_correct ?? 0;
     }
     const numCorrect = parseInt(correct, 10);
@@ -948,6 +1117,8 @@ async function setUserNotificationPreference(userId, preference) {
 }
 
 module.exports = {
+  STATS_FETCH_STATUS,
+  getUserStatsResult,
   getUserStats,
   getUsersStatsSummaryByIds,
   updateUserStats,

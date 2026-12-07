@@ -8,6 +8,7 @@ const { normalizeGroupName } = require('./edupageService');
 const { escapeHtml, truncateText, TTLMap } = require('../core/utils');
 const { DAY_NAMES, PERIOD_TIMES } = require('../config/constants');
 const rustBridge = require('./rustBridge');
+const { acquireDistributedLock, releaseDistributedLock } = require('../core/mutex');
 
 const recentAlertsSent = new TTLMap(2 * 60 * 60 * 1000, 2000); // 2-hour deduplication cache for all 1335+ groups
 
@@ -565,9 +566,15 @@ async function checkScheduleChanges(forceOrOptions = false) {
   lastCheckStartedAt = Date.now();
   lastCheckStatus = 'checking';
   const t0 = Date.now();
+  const redis = getRedisClient();
+  const watcherLock = await acquireDistributedLock(redis, 'cron:schedule_watcher', 120000);
+  if (!watcherLock.acquired) {
+    isChecking = false;
+    logger.debug('Schedule check skipped: another instance holds distributed watcher lock');
+    return { checked: false, reason: 'distributed_lock_busy' };
+  }
 
   try {
-    const redis = getRedisClient();
 
     if (!isBaselineReady && redis) {
       try {
@@ -984,6 +991,7 @@ async function checkScheduleChanges(forceOrOptions = false) {
     logger.error('Error during schedule watcher check', { error: err.message, stack: err.stack });
     return { checked: false, error: err.message };
   } finally {
+    await releaseDistributedLock(redis, watcherLock).catch(() => {});
     isChecking = false;
   }
 }

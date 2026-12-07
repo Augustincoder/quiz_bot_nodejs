@@ -595,6 +595,303 @@ async function runTests() {
   assert.strictEqual(blockedRes, false, '403 blocked error must not throw even with throwOnTransient: true');
   console.log('  ✅ [PASS] Test 12: Note reminder markup & BullMQ retry semantics verified.');
 
+  // ─── 13. Stats Tri-State (Success / NotFound / Unavailable) & Anti-Zero-Overwrite ─
+  console.log('[Test 13] getUserStats Success/NotFound/Unavailable & updateUserStats safety...');
+  {
+    const userRepo = require('../src/repositories/userRepository');
+    const dbSvc = require('../src/services/dbService');
+    const statsHandlers = require('../src/handlers/statsHandlers');
+    const testUid = '999888776';
+    const cacheKey13 = `cache:user_stats:${testUid}`;
+
+    await redisSvc.del(cacheKey13).catch(() => {});
+    try {
+      // 13a. PostgreSQL circuit-breaker OPEN + Redis miss -> Unavailable (NEVER NotFound!)
+      pgMod.postgresBreaker.setState('OPEN', Date.now() + 60000, false);
+      const unavailRes = await userRepo.getUserStatsResult(testUid);
+      assert.strictEqual(unavailRes.status, userRepo.STATS_FETCH_STATUS.UNAVAILABLE);
+      assert.strictEqual(unavailRes.data, null);
+
+      const unavailStats = await dbSvc.getUserStats(testUid);
+      assert.strictEqual(unavailStats._status, 'Unavailable');
+      assert.strictEqual(unavailStats._unavailable, true);
+      assert.strictEqual(unavailStats._fetchFailed, true);
+      assert.strictEqual(unavailStats._notFound, false);
+
+      // updateUserStats MUST abort without writing zero-based fake stats to Redis or DB
+      const updUnavail = await dbSvc.updateUserStats(testUid, 10, 0, 'korporativ', 1, []);
+      assert.strictEqual(updUnavail.updated, false);
+      assert.strictEqual(updUnavail.status, 'Unavailable');
+      assert.strictEqual(await redisSvc.get(cacheKey13), null, 'Unavailable update must NOT poison Redis cache');
+
+      // UI must NOT present 0% / "hali test yechmagansiz" when Unavailable
+      let renderedMenuText = '';
+      let renderedHistText = '';
+      await statsHandlers.cbStatsMenu({
+        from: { id: testUid },
+        chat: { id: testUid, type: 'private' },
+        answerCbQuery: async () => true,
+        reply: async (t) => { renderedMenuText = t; },
+        editMessageText: async (t) => { renderedMenuText = t; },
+      });
+      assert(renderedMenuText.includes('vaqtincha mavjud emas'), 'cbStatsMenu must warn user on Unavailable');
+      assert(!renderedMenuText.includes('0%'), 'cbStatsMenu must NOT show 0% when DB is Unavailable');
+
+      await statsHandlers.cbHistoryPage({
+        from: { id: testUid },
+        chat: { id: testUid, type: 'private' },
+        callbackQuery: { data: 'stats_history_0' },
+        answerCbQuery: async () => true,
+        reply: async (t) => { renderedHistText = t; },
+        editMessageText: async (t) => { renderedHistText = t; },
+      });
+      assert(renderedHistText.includes("yuklab bo'lmadi"), 'cbHistoryPage must warn user on Unavailable');
+      assert(!renderedHistText.includes('yakunlamagansiz'), 'cbHistoryPage must NOT claim no tests when DB is Unavailable');
+
+      // 13b. PostgreSQL reachable + 0 rows -> NotFound (genuine new user allowed to initialize)
+      pgMod.postgresBreaker.setState('CLOSED', 0, false);
+      const origPoolConnect = pgMod.pool.connect.bind(pgMod.pool);
+      try {
+        pgMod.pool.query = async (sql) => {
+          if (String(sql).includes('SELECT * FROM user_stats')) return { rows: [] };
+          return { rows: [] };
+        };
+        pgMod.pool.connect = async () => ({
+          query: async (sql, params) => {
+            const s = String(sql);
+            if (s.includes('INSERT INTO user_stats')) {
+              return {
+                rows: [{
+                  user_id: testUid,
+                  tests_completed: params[1],
+                  total_correct: params[2],
+                  total_wrong: params[3],
+                  history: JSON.parse(params[4]),
+                  shelf: {},
+                }],
+              };
+            }
+            return { rows: [] };
+          },
+          release: () => {},
+        });
+        const notFoundRes = await userRepo.getUserStatsResult(testUid);
+        assert.strictEqual(notFoundRes.status, 'NotFound');
+        const notFoundStats = await userRepo.getUserStats(testUid);
+        assert.strictEqual(notFoundStats._notFound, true);
+        assert.strictEqual(notFoundStats._unavailable, false);
+
+        const updNew = await dbSvc.updateUserStats(testUid, 8, 2, 'korporativ', 1, []);
+        assert.strictEqual(updNew.updated, true);
+        const cachedAfterNew = JSON.parse(await redisSvc.get(cacheKey13));
+        assert.strictEqual(cachedAfterNew.tests_completed, 1);
+        assert.strictEqual(cachedAfterNew._unavailable, undefined, 'Redis cache must stay clean without internal flags');
+      } finally {
+        pgMod.pool.connect = origPoolConnect;
+      }
+
+      // 13c. Success from DB -> returns real historical data cleanly
+      await redisSvc.del(cacheKey13).catch(() => {});
+      pgMod.pool.query = async () => ({
+        rows: [{
+          user_id: testUid,
+          tests_completed: 7,
+          total_correct: 65,
+          total_wrong: 5,
+          history: [{ subject: 'korporativ', correct: 9, wrong: 1, timestamp: Date.now() }],
+          shelf: { MyFolder: [{ testId: '1' }] },
+        }],
+      });
+      const successRes = await userRepo.getUserStatsResult(testUid);
+      assert.strictEqual(successRes.status, 'Success');
+      assert.strictEqual(successRes.data.tests_completed, 7);
+      assert.strictEqual(successRes.data._unavailable, false);
+    } finally {
+      pgMod.pool.query = origPoolQuery;
+      pgMod.postgresBreaker.setState('CLOSED', 0, false);
+      await redisSvc.del(cacheKey13).catch(() => {});
+    }
+  }
+  console.log('  ✅ [PASS] Test 13: Success/NotFound/Unavailable discrimination & zero-overwrite guard verified.');
+
+  // ─── 14. Concurrency: Mutex AbortSignal/Fencing, Redis DLock & Widget Revocation ─
+  console.log('[Test 14] Mutex AbortSignal/fencing, distributed lock & widget revocation...');
+  {
+    const mutexMod = require('../src/core/mutex');
+    const widgetSvc = require('../src/services/widgetService');
+    const testM = new mutexMod.Mutex(50);
+
+    let capturedCtx = null;
+    let leaseRejectedAfterTimeout = false;
+    try {
+      await testM.runExclusive('abort_key', async (ctx) => {
+        capturedCtx = ctx;
+        assert.strictEqual(typeof ctx.fencingToken, 'number');
+        assert.strictEqual(ctx.signal.aborted, false);
+        await new Promise(r => setTimeout(r, 80));
+        try {
+          ctx.assertActive();
+        } catch (leaseErr) {
+          if (leaseErr.code === 'MUTEX_LEASE_EXPIRED') leaseRejectedAfterTimeout = true;
+        }
+      }, 30);
+    } catch (err) {
+      assert(err.message.includes('timeout'));
+    }
+    assert(capturedCtx && capturedCtx.signal.aborted === true, 'Timeout must abort AbortSignal immediately');
+    await new Promise(r => setTimeout(r, 70));
+    assert.strictEqual(leaseRejectedAfterTimeout, true, 'Stale continuation calling assertActive() must throw MUTEX_LEASE_EXPIRED');
+
+    // Distributed lock with simulated Redis NX + Lua owner check
+    const prevDummy = redisSvc.isDummy;
+    const prevSet = redisSvc.set;
+    const prevGet = redisSvc.get;
+    const prevEval = redisSvc.eval;
+    const prevIncr = redisSvc.incr;
+    const prevDel = redisSvc.del;
+    const dlockKv = new Map();
+    try {
+      redisSvc.isDummy = false;
+      redisSvc.set = async (k, v, ...args) => {
+        const hasNx = args.includes('NX');
+        if (hasNx && dlockKv.has(k)) return null;
+        dlockKv.set(k, String(v));
+        return 'OK';
+      };
+      redisSvc.get = async (k) => (dlockKv.has(k) ? dlockKv.get(k) : null);
+      redisSvc.del = async (k) => (dlockKv.delete(k) ? 1 : 0);
+      redisSvc.incr = async (k) => {
+        const n = Number(dlockKv.get(k) || 0) + 1;
+        dlockKv.set(k, String(n));
+        return n;
+      };
+      redisSvc.eval = async (script, numKeys, k, arg1) => {
+        if (script.includes('DEL') && script.includes('GET')) {
+          if (dlockKv.get(k) === arg1) {
+            dlockKv.delete(k);
+            return 1;
+          }
+          return 0;
+        }
+        return 1;
+      };
+
+      const l1 = await mutexMod.acquireDistributedLock(redisSvc, 'cron:tick', 5000);
+      assert.strictEqual(l1.acquired, true);
+      const l2 = await mutexMod.acquireDistributedLock(redisSvc, 'cron:tick', 5000);
+      assert.strictEqual(l2.acquired, false, 'Second instance must NOT acquire held distributed lock');
+
+      // Wrong token cannot release l1
+      await mutexMod.releaseDistributedLock(redisSvc, { ...l1, ownerToken: 'wrong_token' });
+      assert(dlockKv.has(l1.lockKey), 'Wrong owner token must NOT delete distributed lock');
+      await mutexMod.releaseDistributedLock(redisSvc, l1);
+      assert(!dlockKv.has(l1.lockKey), 'Owner token must cleanly release distributed lock');
+    } finally {
+      redisSvc.isDummy = prevDummy;
+      redisSvc.set = prevSet;
+      redisSvc.get = prevGet;
+      redisSvc.eval = prevEval;
+      redisSvc.incr = prevIncr;
+      redisSvc.del = prevDel;
+    }
+
+    // Widget token revocation & user session version bump
+    const wt1 = widgetSvc.createWidgetToken(90011, 'podium', { score: 1 });
+    assert(widgetSvc.verifyWidgetToken(wt1), 'Fresh widget token must verify');
+    await widgetSvc.revokeWidgetToken(wt1);
+    assert.strictEqual(widgetSvc.verifyWidgetToken(wt1), null, 'Revoked jti token must fail verification');
+    assert.strictEqual(await widgetSvc.verifyWidgetTokenAsync(wt1), null);
+
+    const wt2 = widgetSvc.createWidgetToken(90012, 'podium', { score: 2 });
+    assert(widgetSvc.verifyWidgetToken(wt2));
+    await widgetSvc.bumpUserWidgetVersion(90012);
+    assert.strictEqual(widgetSvc.verifyWidgetToken(wt2), null, 'Older session version token must be rejected after version bump');
+    const wt3 = widgetSvc.createWidgetToken(90012, 'podium', { score: 3 });
+    assert(widgetSvc.verifyWidgetToken(wt3), 'New token with bumped version must verify');
+  }
+  console.log('  ✅ [PASS] Test 14: Mutex abort/fencing, Redis DLock & widget revocation verified.');
+
+  // ─── 15. Readiness Probes, Tighter Replay Window, Admin Attribution & Ledger ──
+  console.log('[Test 15] /health/live vs /health/ready, initData replay window, API attribution & ledger...');
+  {
+    const { createHealthRouter } = require('../src/api/health');
+    const { validateTelegramInitData } = require('../src/socket/auth');
+    const adminRouter15 = require('../src/api/admin');
+    const initWorkers = require('../src/jobs/workers');
+
+    const hApp = express();
+    hApp.use(createHealthRouter());
+    const hSrv = hApp.listen(0, '127.0.0.1');
+    await new Promise(r => hSrv.once('listening', r));
+    const hPort = hSrv.address().port;
+
+    try {
+      pgMod.postgresBreaker.setState('OPEN', Date.now() + 60000, false);
+      const liveRes = await fetch(`http://127.0.0.1:${hPort}/health/live`);
+      assert.strictEqual(liveRes.status, 200);
+      assert.strictEqual((await liveRes.json()).status, 'live');
+
+      const notReadyRes = await fetch(`http://127.0.0.1:${hPort}/health/ready`);
+      assert.strictEqual(notReadyRes.status, 503, '/health/ready must return 503 when PostgreSQL is unavailable');
+      assert.strictEqual((await notReadyRes.json()).status, 'not_ready');
+
+      pgMod.postgresBreaker.setState('CLOSED', 0, false);
+      pgMod.pool.query = async () => ({ rows: [{ ready_probe: 1 }] });
+      const readyRes = await fetch(`http://127.0.0.1:${hPort}/health/ready`);
+      assert.strictEqual(readyRes.status, 200);
+      assert.strictEqual((await readyRes.json()).status, 'ready');
+    } finally {
+      pgMod.pool.query = origPoolQuery;
+      pgMod.postgresBreaker.setState('CLOSED', 0, false);
+      hSrv.close();
+    }
+
+    // Tighter initData replay window: 2-hour-old initData rejected by default (1h), 20m rejected by admin (15m)
+    const { BOT_TOKEN } = require('../src/config/config');
+    const crypto = require('crypto');
+    const { URLSearchParams } = require('url');
+    const signInitData = (ageSec, uid) => {
+      const authDate = String(Math.floor(Date.now() / 1000) - ageSec);
+      const userJson = JSON.stringify({ id: uid, first_name: 'Admin' });
+      const pr = new URLSearchParams({ auth_date: authDate, user: userJson });
+      const dcs = Array.from(pr.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join('\n');
+      const sk = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
+      pr.set('hash', crypto.createHmac('sha256', sk).update(dcs).digest('hex'));
+      return pr.toString();
+    };
+
+    const twoHoursOld = signInitData(7200, 100000001);
+    assert.strictEqual(validateTelegramInitData(twoHoursOld), false, '2h-old initData must be rejected by default 1h window');
+    const twentyMinsOld = signInitData(1200, 100000001);
+    assert.strictEqual(validateTelegramInitData(twentyMinsOld), true, '20m-old initData allowed for 1h socket window');
+    assert.strictEqual(validateTelegramInitData(twentyMinsOld, { maxAgeSeconds: 900 }), false, '20m-old initData must be rejected by 15m admin window');
+
+    // API key attribution check
+    const origKey = process.env.ADMIN_API_KEY;
+    process.env.ADMIN_API_KEY = 'secret-test-key-attribution';
+    const aApp = express();
+    aApp.use('/api/admin', (req, res, next) => next(), adminRouter15);
+    const aSrv = aApp.listen(0, '127.0.0.1');
+    await new Promise(r => aSrv.once('listening', r));
+    try {
+      const rKey = await fetch(`http://127.0.0.1:${aSrv.address().port}/api/admin/timetable/status`, {
+        headers: { 'x-admin-key': 'secret-test-key-attribution', 'x-admin-actor': 'ci-bot' },
+      });
+      assert.strictEqual(rKey.status, 200);
+    } finally {
+      if (origKey !== undefined) process.env.ADMIN_API_KEY = origKey;
+      else delete process.env.ADMIN_API_KEY;
+      aSrv.close();
+    }
+
+    // Delivery ledger claim/release/mark
+    const c1 = await initWorkers.claimDeliverySlot('job_ledger_15', 'u1');
+    assert.strictEqual(c1.claimed, true);
+    await initWorkers.markUserSentInJob('job_ledger_15', 'u1');
+    assert.strictEqual(await initWorkers.isUserSentInJob('job_ledger_15', 'u1'), true);
+  }
+  console.log('  ✅ [PASS] Test 15: /health/live & /health/ready, replay window, API attribution & ledger verified.');
+
   console.log('\n🎉 ALL SENIOR 9.5 AUDIT FIXES VERIFIED SUCCESSFULLY!\n');
 }
 

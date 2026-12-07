@@ -91,6 +91,87 @@ const { decodeHtmlEntities, escapeHtml: coreEscapeHtml, TTLMap } = require('../c
 
 // Bounded in-memory store for large payloads (> 400 bytes) with 60-minute TTL (matching DEFAULT_TTL_MS) to keep WebApp URL < 2048 bytes
 const widgetPayloadStore = new TTLMap(DEFAULT_TTL_MS, 2000);
+// Token revocation & per-user session version caches
+const revokedTokenStore = new TTLMap(DEFAULT_TTL_MS, 2000);
+const userVersionStore = new TTLMap(7 * 24 * 60 * 60 * 1000, 5000);
+
+function getUserWidgetVersionSync(userId) {
+  if (userId === undefined || userId === null) return 0;
+  return Number(userVersionStore.get(String(userId)) || 0);
+}
+
+async function bumpUserWidgetVersion(userId) {
+  if (userId === undefined || userId === null) return 0;
+  const uid = String(userId);
+  let nextVer = getUserWidgetVersionSync(uid) + 1;
+  try {
+    const redis = require('./redisService');
+    if (redis && !redis.isDummy && typeof redis.incr === 'function') {
+      const redisVer = Number(await redis.incr(`widget:user_ver:${uid}`));
+      if (Number.isFinite(redisVer) && redisVer > 0) {
+        nextVer = Math.max(nextVer, redisVer);
+      }
+      await redis.expire?.(`widget:user_ver:${uid}`, 86400 * 7).catch(() => {});
+    }
+  } catch {}
+  userVersionStore.set(uid, nextVer);
+  return nextVer;
+}
+
+async function revokeWidgetToken(tokenOrJti, ttlMs = DEFAULT_TTL_MS) {
+  if (!tokenOrJti || typeof tokenOrJti !== 'string') return false;
+  let jti = tokenOrJti.trim();
+  let remMs = ttlMs;
+  if (jti.includes('.')) {
+    const parsed = _verifyRawTokenPayload(jti);
+    if (parsed?.jti) {
+      jti = parsed.jti;
+      remMs = Math.max(1000, (parsed.exp || (Date.now() + ttlMs)) - Date.now());
+    }
+  }
+  revokedTokenStore.set(jti, true, remMs);
+  try {
+    const redis = require('./redisService');
+    if (redis && !redis.isDummy && typeof redis.set === 'function') {
+      await redis.set(`widget:revoked:${jti}`, '1', 'EX', Math.max(1, Math.ceil(remMs / 1000)));
+    }
+  } catch {}
+  return true;
+}
+
+function isTokenRevokedOrStaleSync(parsed) {
+  if (!parsed) return true;
+  if (parsed.jti && revokedTokenStore.get(parsed.jti)) return true;
+  const uid = parsed.userId !== undefined && parsed.userId !== null ? String(parsed.userId) : '';
+  const currentVer = uid ? getUserWidgetVersionSync(uid) : 0;
+  if (currentVer > 0 && (Number(parsed.ver) || 0) < currentVer) return true;
+  return false;
+}
+
+async function isTokenRevokedOrStaleAsync(parsed) {
+  if (isTokenRevokedOrStaleSync(parsed)) return true;
+  try {
+    const redis = require('./redisService');
+    if (!redis || redis.isDummy || typeof redis.get !== 'function') return false;
+    if (parsed.jti) {
+      const revoked = await redis.get(`widget:revoked:${parsed.jti}`);
+      if (revoked) {
+        revokedTokenStore.set(parsed.jti, true, Math.max(1000, (parsed.exp || Date.now() + DEFAULT_TTL_MS) - Date.now()));
+        return true;
+      }
+    }
+    const uid = parsed.userId !== undefined && parsed.userId !== null ? String(parsed.userId) : '';
+    if (uid) {
+      const rawVer = await redis.get(`widget:user_ver:${uid}`);
+      const redisVer = rawVer ? Number(rawVer) : 0;
+      if (redisVer > 0) {
+        userVersionStore.set(uid, redisVer);
+        if ((Number(parsed.ver) || 0) < redisVer) return true;
+      }
+    }
+  } catch {}
+  return false;
+}
 
 /**
  * Escapes HTML characters including single quotes for safe embedding in WebApp HTML and attributes.
@@ -140,9 +221,12 @@ function createWidgetToken(userId, type, payload = {}, ttlMs = DEFAULT_TTL_MS) {
     effectivePayload = { sid };
   }
 
+  const uidNum = userId !== undefined && userId !== null ? Number(userId) : 0;
   const tokenPayload = {
-    userId: userId !== undefined && userId !== null ? Number(userId) : 0,
+    userId: uidNum,
     type: String(type).trim(),
+    jti: crypto.randomBytes(8).toString('hex'),
+    ver: getUserWidgetVersionSync(uidNum),
     payload: effectivePayload,
     iat: now,
     exp: now + effectiveTtlMs,
@@ -205,7 +289,7 @@ function _verifyRawTokenPayload(token) {
  */
 function verifyWidgetToken(token) {
   const parsed = _verifyRawTokenPayload(token);
-  if (!parsed) return null;
+  if (!parsed || isTokenRevokedOrStaleSync(parsed)) return null;
 
   let payload = parsed.payload || {};
   if (payload.sid && typeof payload.sid === 'string') {
@@ -234,7 +318,7 @@ function verifyWidgetToken(token) {
  */
 async function verifyWidgetTokenAsync(token) {
   const parsed = _verifyRawTokenPayload(token);
-  if (!parsed) return null;
+  if (!parsed || await isTokenRevokedOrStaleAsync(parsed)) return null;
 
   let payload = parsed.payload || {};
   if (payload.sid && typeof payload.sid === 'string') {
@@ -541,6 +625,8 @@ module.exports = {
   createWidgetToken,
   verifyWidgetToken,
   verifyWidgetTokenAsync,
+  revokeWidgetToken,
+  bumpUserWidgetVersion,
   widgetPayloadStore,
   decodeHtmlEntities,
   escapeHtml,

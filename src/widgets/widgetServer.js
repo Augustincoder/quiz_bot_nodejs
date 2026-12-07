@@ -166,21 +166,54 @@ function registerQueryHandler(actionName, handlerFn, allowedTypes = null) {
   }
 }
 
+const CAS_SESSION_LUA = `
+local current = redis.call('GET', KEYS[1])
+local expected = ARGV[1]
+if (not current and expected == '') or (current == expected) then
+  redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+  return 1
+end
+return 0
+`;
+
 async function updateRedisSessionAtomically(userId, mutator) {
   if (!userId) return null;
-  return mutex.runExclusive(`tg_session:${userId}`, async () => {
-    const redisConnection = require('../services/redisService');
-    const sessionKey = `tg_session:${userId}`;
-    const raw = await redisConnection.get(sessionKey);
-    let session = raw ? JSON.parse(raw) : { data: {} };
-    if (!session || typeof session !== 'object') session = { data: {} };
-    if (!session.data || typeof session.data !== 'object') session.data = {};
+  const redisConnection = require('../services/redisService');
+  const sessionKey = `tg_session:${userId}`;
 
-    const result = await mutator(session);
-    if (result !== false) {
-      await redisConnection.set(sessionKey, JSON.stringify(session), 'EX', 86400);
+  return mutex.runExclusive(sessionKey, async (lockCtx) => {
+    const execWithCas = async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (lockCtx?.assertActive) lockCtx.assertActive();
+        const raw = await redisConnection.get(sessionKey);
+        const expectedRaw = raw || '';
+        let session = raw ? JSON.parse(raw) : { data: {} };
+        if (!session || typeof session !== 'object') session = { data: {} };
+        if (!session.data || typeof session.data !== 'object') session.data = {};
+
+        const result = await mutator(session);
+        if (result === false) return session;
+        if (lockCtx?.assertActive) lockCtx.assertActive();
+
+        session._v = (Number(session._v) || 0) + 1;
+        const nextRaw = JSON.stringify(session);
+
+        if (!redisConnection.isDummy && typeof redisConnection.eval === 'function') {
+          const ok = Number(await redisConnection.eval(CAS_SESSION_LUA, 1, sessionKey, expectedRaw, nextRaw, 86400));
+          if (ok === 1) return session;
+          // CAS conflict with another instance -> retry cleanly
+          continue;
+        }
+        await redisConnection.set(sessionKey, nextRaw, 'EX', 86400);
+        return session;
+      }
+      throw new Error(`CAS retry limit exceeded for session: ${sessionKey}`);
+    };
+
+    if (!redisConnection.isDummy && typeof mutex.runDistributedExclusive === 'function') {
+      return await mutex.runDistributedExclusive(redisConnection, sessionKey, execWithCas, 10000);
     }
-    return session;
+    return await execWithCas();
   });
 }
 
@@ -584,10 +617,9 @@ router.get(['/:token', '/widget/:token'], async (req, res) => {
     return res.status(400).send(renderErrorPage('Xatolik', 'Token ko\'rsatilmadi.'));
   }
 
-  let verified = widgetService.verifyWidgetToken(token);
-  if (!verified && typeof widgetService.verifyWidgetTokenAsync === 'function') {
-    verified = await widgetService.verifyWidgetTokenAsync(token);
-  }
+  const verified = typeof widgetService.verifyWidgetTokenAsync === 'function'
+    ? await widgetService.verifyWidgetTokenAsync(token)
+    : widgetService.verifyWidgetToken(token);
 
   if (!verified) {
     logger.warn('[widgetServer] GET widget rejected: Invalid or expired widget token', { token: String(token).slice(0, 10) });
@@ -631,10 +663,9 @@ router.post(['/query', '/widget/query'], async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Missing token' });
   }
 
-  let verified = widgetService.verifyWidgetToken(token);
-  if (!verified && typeof widgetService.verifyWidgetTokenAsync === 'function') {
-    verified = await widgetService.verifyWidgetTokenAsync(token);
-  }
+  const verified = typeof widgetService.verifyWidgetTokenAsync === 'function'
+    ? await widgetService.verifyWidgetTokenAsync(token)
+    : widgetService.verifyWidgetToken(token);
 
   if (!verified) {
     logger.warn('[widgetServer] Query rejected: Invalid or expired widget token', { token: token ? String(token).slice(0, 10) : '' });
