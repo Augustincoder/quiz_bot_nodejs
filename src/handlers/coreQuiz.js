@@ -15,6 +15,7 @@ const {
   truncateText,
   safeCallbackData,
   TTLMap,
+  getCachedBotUsername,
 } = require("../core/utils");
 const redisConnection = require("../services/redisService");
 const { buildShareLink } = require("../services/shareService");
@@ -1292,23 +1293,23 @@ async function finishTest(chatId, telegram) {
         return; // Sessiyani o'chirmaymiz
       } else {
         // YAKUNIY REYTING (Oddiy blok yoki Marafon oxiri)
-        const botInfo = await telegram.getMe();
+        const botUsername = await getCachedBotUsername(telegram);
         let targetLink = '';
         const isUgc = String(tId).startsWith('ugc_') || Boolean(session.creatorId) || Boolean(session.subjectId);
         if (isUgc) {
           if (session.isMarathon) {
             const mSubjId = session.subjectId || session.marathonBlocks?.[0]?.subject_id || session.marathonBlocks?.[0]?.test_id || 1;
-            targetLink = buildShareLink(botInfo.username, 's', mSubjId, true);
+            targetLink = buildShareLink(botUsername, 's', mSubjId, true);
           } else {
             const rawTestId = String(tId).startsWith('ugc_') ? parseInt(String(tId).replace('ugc_', ''), 10) : tId;
-            targetLink = buildShareLink(botInfo.username, 't', rawTestId, true);
+            targetLink = buildShareLink(botUsername, 't', rawTestId, true);
           }
         } else {
           // Rasmiy test havolasi
           if (session.isMarathon) {
-            targetLink = `https://t.me/${botInfo.username}?startgroup=offs_${session.subjectKey}`;
+            targetLink = `https://t.me/${botUsername}?startgroup=offs_${session.subjectKey}`;
           } else {
-            targetLink = `https://t.me/${botInfo.username}?startgroup=offt_${session.subjectKey}_${tId}`;
+            targetLink = `https://t.me/${botUsername}?startgroup=offt_${session.subjectKey}_${tId}`;
           }
         }
         const shareLink = `https://t.me/share/url?url=${encodeURIComponent(targetLink)}&text=${encodeURIComponent("🏆 Bizning guruh reytingimiz chiroyli chiqdi! Siz ham do'stlar bilan o'ynang.")}`;

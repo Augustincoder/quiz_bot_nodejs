@@ -2,90 +2,27 @@
 const { Markup } = require('telegraf');
 const aiService = require('../services/aiService');
 const aiRateLimiter = require('../services/aiRateLimiter');
-const { States, setState, safeEdit, clearState, backToMainKb, isAdmin: checkIsAdmin, TTLMap, truncateText } = require('../core/utils');
+const { USER_LIMITS } = aiRateLimiter;
+const { States, setState, safeEdit, clearState, backToMainKb, isAdmin: checkIsAdmin, truncateText } = require('../core/utils');
 const logger = require('../core/logger');
 
-// ============================================
-// 📊 RATE LIMITING VA USAGE TRACKING
-// ============================================
-
-// User-level rate limit (har bir user uchun xotira chegaralangan TTLMap)
-const userRateLimit = new TTLMap(24 * 60 * 60 * 1000, 1000); // 24 soatlik TTL, max 1000 ta slot
 // In-flight active request lock to prevent duplicate concurrent AI executions (Bug 45)
 const activeAiUsers = new Set();
 
-// Global daily usage tracker
-let dailyUsage = {
-    count: 0,
-    date: new Date().toDateString(),
-    maxDaily: 50 // kunlik maksimal so'rovlar soni
-};
-
-// Monthly usage tracker
-let monthlyUsage = {
-    count: 0,
-    month: new Date().getMonth(),
-    year: new Date().getFullYear(),
-    maxMonthly: 200 // oylik maksimal so'rovlar
-};
-
-// User limit settings
-const USER_LIMITS = {
-    FREE_USER_DAILY: 10,        // oddiy user uchun kunlik limit
-    FREE_USER_HOURLY: 5,       // soatlik limit
-    PREMIUM_USER_DAILY: 50,    // premium user uchun kunlik
-    ADMIN_UNLIMITED: true      // adminlar uchun cheksiz
-};
-
 const AI_WARNING_TEXT = `\n\n⚠️ <i>Eslatma: Bu javoblar tezkor AI modellarida tayyorlanmoqda va xatolar ehtimolligi bor. Rasmiy imtihonga tayyorlanayotganlar yoki Pro darajadagi kuchli modellar uchun adminga murojaat qiling: @AvazovM</i>`;
 
-// ============================================
-// 🔒 RATE LIMIT CHECK FUNCTIONS
-// ============================================
-
 /**
- * Global daily/monthly limitni tekshirish
+ * Global daily/monthly & per-function limit check delegated to unified Redis-backed aiRateLimiter
  */
-function checkGlobalLimit() {
-    const today = new Date().toDateString();
-    const currentMonth = new Date().getMonth();
-    const currentYear = new Date().getFullYear();
-
-    // Yangi kun boshlansa, reset qilamiz
-    if (dailyUsage.date !== today) {
-        dailyUsage = { count: 0, date: today, maxDaily: dailyUsage.maxDaily };
-    }
-
-    // Yangi oy boshlansa, reset
-    if (monthlyUsage.month !== currentMonth || monthlyUsage.year !== currentYear) {
-        monthlyUsage = { count: 0, month: currentMonth, year: currentYear, maxMonthly: monthlyUsage.maxMonthly };
-    }
-
-    // Limitni tekshirish
-    if (dailyUsage.count >= dailyUsage.maxDaily) {
-        return { allowed: false, reason: 'daily_limit' };
-    }
-
-    if (monthlyUsage.count >= monthlyUsage.maxMonthly) {
-        return { allowed: false, reason: 'monthly_limit' };
-    }
-
-    return { allowed: true };
+async function checkGlobalLimit() {
+    return aiRateLimiter.checkAIServiceLimit('analyzeEssay');
 }
 
 /**
- * User-level rate limit tekshirish
+ * User-level rate limit check
  */
 async function checkUserLimit(userId, isPremium = false, isAdmin = false) {
     return await aiRateLimiter.checkUserLimit(userId, isPremium, isAdmin);
-}
-
-/**
- * Global usageni increment qilish
- */
-function incrementGlobalUsage() {
-    dailyUsage.count++;
-    monthlyUsage.count++;
 }
 
 // ============================================
@@ -191,18 +128,21 @@ async function onEssayInput(ctx) {
         }
 
         // 🔒 Global limitni tekshirish
-        const globalCheck = checkGlobalLimit();
+        const globalCheck = await checkGlobalLimit();
         if (!globalCheck.allowed) {
-            if (globalCheck.reason === 'daily_limit') {
-                return ctx.reply(
-                    "⚠️ <b>Kunlik limit to'ldi!</b>\n\n" +
-                    "Tizim bugun maksimal so'rovlar soniga yetdi. Iltimos, ertaga qayta urinib ko'ring.\n\n" +
-                    "Premium foydalanuvchilar uchun: @AvazovM",
-                    { parse_mode: 'HTML' }
-                );
-            } else if (globalCheck.reason === 'monthly_limit') {
+            if (globalCheck.reason === 'monthly_limit') {
                 return ctx.reply(
                     "⚠️ <b>Oylik limit to'ldi!</b>\n\nKeyingi oy uchun admindan yangi kvota so'rang: @AvazovM",
+                    { parse_mode: 'HTML' }
+                );
+            } else {
+                const limitMsg = globalCheck.reason === 'function_daily_limit'
+                    ? "⚠️ <b>Kunlik insho tahlili limiti to'ldi!</b>\n\n"
+                    : "⚠️ <b>Kunlik limit to'ldi!</b>\n\n";
+                return ctx.reply(
+                    limitMsg +
+                    "Tizim bugun maksimal so'rovlar soniga yetdi. Iltimos, ertaga qayta urinib ko'ring.\n\n" +
+                    "Premium foydalanuvchilar uchun: @AvazovM",
                     { parse_mode: 'HTML' }
                 );
             }
@@ -233,9 +173,11 @@ async function onEssayInput(ctx) {
         try {
             const analysis = await aiService.analyzeEssay(text);
 
-            // ✅ Muvaffaqiyatli so'rov — usageni oshiramiz
-            incrementGlobalUsage();
-            await aiRateLimiter.recordUserUsage(userId).catch(() => {});
+            // ✅ Muvaffaqiyatli so'rov — faqat user limitini oshiramiz (global/fn kvota aiService ichida hisoblanadi)
+            const isAiErrorReply = !analysis || analysis.startsWith('⚠️') || analysis.startsWith('🤖 Kechirasiz');
+            if (!isAiErrorReply) {
+                await aiRateLimiter.recordUserUsage(userId).catch(() => {});
+            }
 
             const remaining = userCheck.remaining !== undefined ? userCheck.remaining : '∞';
             const footer = `\n\n📊 Qolgan limitingiz: ${remaining}\n${AI_WARNING_TEXT}`;
@@ -281,11 +223,7 @@ async function onEssayInput(ctx) {
 // ============================================
 
 function getUsageStats() {
-    return {
-        daily: dailyUsage,
-        monthly: monthlyUsage,
-        activeUsers: userRateLimit.size
-    };
+    return aiRateLimiter.getAIUsageStats();
 }
 
 // ============================================

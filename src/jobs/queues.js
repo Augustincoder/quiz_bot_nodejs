@@ -4,6 +4,7 @@ const redisConnection = require('../services/redisService');
 
 let broadcastQueue;
 let quizTimerQueue;
+let sharedQueueConn = null;
 
 if (!process.env.REDIS_URL || redisConnection.isDummy) {
   const dummyQueue = {
@@ -22,12 +23,13 @@ if (!process.env.REDIS_URL || redisConnection.isDummy) {
     removeOnComplete: { count: 100, age: 3600 }, // Keep last 100 or 1 hour
     removeOnFail: { count: 200, age: 86400 },     // Keep last 200 or 24 hours
   };
+  sharedQueueConn = redisConnection.createWorkerConnection();
   broadcastQueue = new Queue('broadcastQueue', {
-    connection: redisConnection.createWorkerConnection(),
+    connection: sharedQueueConn,
     defaultJobOptions,
   });
   quizTimerQueue = new Queue('quizTimerQueue', {
-    connection: redisConnection.createWorkerConnection(),
+    connection: sharedQueueConn,
     defaultJobOptions,
   });
   const logger = require('../core/logger');
@@ -39,4 +41,4 @@ if (!process.env.REDIS_URL || redisConnection.isDummy) {
   });
 }
 
-module.exports = { broadcastQueue, quizTimerQueue };
+module.exports = { broadcastQueue, quizTimerQueue, sharedQueueConn };

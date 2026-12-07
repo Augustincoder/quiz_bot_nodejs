@@ -16,8 +16,9 @@ class TTLMap {
     this._sweepInterval = setInterval(() => this.sweep(), Math.min(ttlMs, 5 * 60 * 1000));
     if (this._sweepInterval.unref) this._sweepInterval.unref();
   }
-  set(key, value) {
+  set(key, value, ttlMs = this._ttl) {
     const now = Date.now();
+    const effectiveTtl = (typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0) ? ttlMs : this._ttl;
     if (this._map.has(key)) {
       this._map.delete(key);
     } else if (this._map.size >= this._maxSize) {
@@ -29,7 +30,7 @@ class TTLMap {
         if (oldestKey !== undefined) this._map.delete(oldestKey);
       }
     }
-    this._map.set(key, { value, expiresAt: now + this._ttl });
+    this._map.set(key, { value, expiresAt: now + effectiveTtl });
   }
   get(key) {
     const entry = this._map.get(key);
@@ -483,52 +484,127 @@ async function getUserName(bot, userId) {
   } catch { return 'Sirli Talaba'; }
 }
 
-const downloadFile = (url, destPath, timeoutMs = 30_000) => new Promise((resolve, reject) => {
+const downloadFile = (url, destPath, timeoutMs = 30_000, maxBytes = 0) => new Promise((resolve, reject) => {
   const proto = url.startsWith('https') ? https : http;
   const file = fs.createWriteStream(destPath);
   let timer = null;
+  let settled = false;
+  let receivedBytes = 0;
 
-  if (timeoutMs > 0) {
-    timer = setTimeout(() => {
-      file.destroy();
-      fs.unlink(destPath, () => {});
-      reject(new Error('Download timeout'));
-    }, timeoutMs);
-  }
-
-  const req = proto.get(url, (res) => {
-    if (res.statusCode !== 200) {
-      if (timer) clearTimeout(timer);
-      file.destroy();
-      fs.unlink(destPath, () => {});
-      reject(new Error(`Download failed with status ${res.statusCode}`));
-      return;
-    }
-    res.pipe(file);
-    file.on('finish', () => {
-      if (timer) clearTimeout(timer);
-      file.close(resolve);
-    });
-    file.on('error', (err) => {
-      if (timer) clearTimeout(timer);
-      file.destroy();
-      fs.unlink(destPath, () => {});
-      reject(err);
-    });
-  });
-
-  req.on('error', (err) => {
+  const fail = (err) => {
+    if (settled) return;
+    settled = true;
     if (timer) clearTimeout(timer);
     file.destroy();
     fs.unlink(destPath, () => {});
     reject(err);
+  };
+
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      fail(new Error('Download timeout'));
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
+  }
+
+  const req = proto.get(url, (res) => {
+    if (res.statusCode !== 200) {
+      res.resume();
+      fail(new Error(`Download failed with status ${res.statusCode}`));
+      return;
+    }
+
+    const contentLength = parseInt(res.headers['content-length'] || '0', 10);
+    if (maxBytes > 0 && contentLength > maxBytes) {
+      req.destroy();
+      fail(new Error(`File size exceeds maximum limit (${Math.round(maxBytes / (1024 * 1024))}MB)`));
+      return;
+    }
+
+    if (maxBytes > 0) {
+      res.on('data', (chunk) => {
+        receivedBytes += chunk.length;
+        if (receivedBytes > maxBytes) {
+          req.destroy();
+          fail(new Error(`Downloaded file exceeded maximum limit (${Math.round(maxBytes / (1024 * 1024))}MB)`));
+        }
+      });
+    }
+
+    res.pipe(file);
+    file.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      file.close(resolve);
+    });
+    file.on('error', fail);
   });
+
+  req.on('error', fail);
 });
 
+const MAX_DOCX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_DOCX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024;
+const MAX_DOCX_EXTRACTED_CHARS = 1_000_000;
+
+/**
+ * Inspects ZIP Central Directory entries in a .docx buffer to guard against ZIP-bombs
+ * before mammoth decompresses XML streams into RAM.
+ */
+function inspectZipUncompressedBytes(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return 0;
+  // Find End of Central Directory record (PK\x05\x06) scanning backwards
+  const minOffset = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf[i] === 0x50 && buf[i + 1] === 0x4b && buf[i + 2] === 0x05 && buf[i + 3] === 0x06) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return 0;
+
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  if (cdOffset >= buf.length) return 0;
+
+  let totalUncompressed = 0;
+  let offset = cdOffset;
+  for (let idx = 0; idx < totalEntries && offset + 46 <= buf.length; idx++) {
+    if (buf.readUInt32LE(offset) !== 0x02014b50) break;
+    const uncompressedSize = buf.readUInt32LE(offset + 24);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    totalUncompressed += uncompressedSize;
+    if (totalUncompressed > MAX_DOCX_UNCOMPRESSED_BYTES) {
+      return totalUncompressed;
+    }
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+  return totalUncompressed;
+}
+
 async function parseDocxQuestions(filePath, mode = 'hash', options = {}) {
+  const stat = await fs.promises.stat(filePath);
+  if (stat.size > MAX_DOCX_FILE_BYTES) {
+    throw new Error(`DOCX fayl hajmi juda katta (${(stat.size / (1024 * 1024)).toFixed(1)}MB, max 5MB).`);
+  }
+
+  const fileBuf = await fs.promises.readFile(filePath);
+  const uncompressedTotal = inspectZipUncompressedBytes(fileBuf);
+  if (uncompressedTotal > MAX_DOCX_UNCOMPRESSED_BYTES) {
+    throw new Error('DOCX arxiv ichidagi ma\'lumot hajmi ruxsat etilgan chegaradan oshdi (ZIP-bomb himoyasi).');
+  }
+
   const mammoth = require('mammoth');
-  const result = await mammoth.extractRawText({ path: filePath });
-  return parseTextQuestions(result.value, mode, options);
+  const result = await mammoth.extractRawText({ buffer: fileBuf });
+  const text = result?.value || '';
+  if (text.length > MAX_DOCX_EXTRACTED_CHARS) {
+    throw new Error(`DOCX matn hajmi juda katta (${text.length} belgi, max ${MAX_DOCX_EXTRACTED_CHARS}).`);
+  }
+  return parseTextQuestions(text, mode, options);
 }
 
 function parseLegacyTextQuestions(text, mode = 'hash') {
@@ -699,13 +775,58 @@ const buildUserContext = (session) => {
   return parts.join('\n');
 };
 
+const TASHKENT_OFFSET_MS = 5 * 60 * 60 * 1000;
+
 /**
- * Resolves current Date in Asia/Tashkent (+05:00) timezone safely across any environment
+ * Resolves current Date in Asia/Tashkent (+05:00) timezone using pure UTC+5 arithmetic
+ * (Uzbekistan does not observe DST, making this 100x faster than ICU toLocaleString).
  */
 function getTashkentDate(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
-  const tzStr = d.toLocaleString('en-US', { timeZone: 'Asia/Tashkent' });
-  return new Date(tzStr);
+  const shifted = new Date(d.getTime() + TASHKENT_OFFSET_MS);
+  return new Date(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate(),
+    shifted.getUTCHours(),
+    shifted.getUTCMinutes(),
+    shifted.getUTCSeconds(),
+    shifted.getUTCMilliseconds()
+  );
+}
+
+let _cachedBotUsername = null;
+function setCachedBotUsername(username) {
+  if (username && typeof username === 'string') {
+    _cachedBotUsername = username;
+    try {
+      const cfg = require('../config/config');
+      cfg.BOT_USERNAME = username;
+    } catch {}
+  }
+}
+
+async function getCachedBotUsername(telegram, ctx = null) {
+  if (ctx?.botInfo?.username) {
+    setCachedBotUsername(ctx.botInfo.username);
+    return ctx.botInfo.username;
+  }
+  if (_cachedBotUsername) return _cachedBotUsername;
+  try {
+    const cfg = require('../config/config');
+    if (cfg.BOT_USERNAME) {
+      _cachedBotUsername = cfg.BOT_USERNAME;
+      return _cachedBotUsername;
+    }
+  } catch {}
+  if (telegram && typeof telegram.getMe === 'function') {
+    const me = await telegram.getMe();
+    if (me?.username) {
+      setCachedBotUsername(me.username);
+      return me.username;
+    }
+  }
+  return '';
 }
 
 /**
@@ -799,6 +920,7 @@ module.exports = {
   truncateText, splitMessage,
   downloadFile, isAdmin, adminGuard, buildUserContext,
   getTashkentDate, getTashkentDayOfWeek,
+  getCachedBotUsername, setCachedBotUsername,
   timeToMinutes, safeCallbackData, naturalSortBlocks,
   getLevenshteinDistance,
   MAIN_MENU_BUTTONS, isMainMenuButton,

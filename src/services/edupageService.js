@@ -12,26 +12,14 @@ if (typeof dns.setDefaultResultOrder === 'function') {
 }
 
 const logger = require('../core/logger');
-const { escapeHtml } = require('../core/utils');
+const { escapeHtml, getTashkentDate } = require('../core/utils');
+const { DAY_NAMES, PERIOD_TIMES } = require('../config/constants');
 
 // Submodules
 const groupNormalizer = require('./edupage/groupNormalizer');
 const smartScheduleHelper = require('./edupage/smartScheduleHelper');
 const edupageClient = require('./edupage/edupageClient');
 const timetableIndexer = require('./edupage/timetableIndexer');
-
-const DAY_NAMES = ['Dushanba', 'Seshanba', 'Chorshanba', 'Payshanba', 'Juma', 'Shanba', 'Yakshanba'];
-
-const PERIOD_TIMES = {
-  1: { start: '08:00', end: '09:20' },
-  2: { start: '09:30', end: '10:50' },
-  3: { start: '11:00', end: '12:20' },
-  4: { start: '13:00', end: '14:20' },
-  5: { start: '14:30', end: '15:50' },
-  6: { start: '16:00', end: '17:20' },
-  7: { start: '17:30', end: '18:50' },
-  8: { start: '19:00', end: '20:20' },
-};
 
 /**
  * Resolves all university campus buildings where a class/group has scheduled lessons
@@ -239,7 +227,7 @@ async function getEmptyRoomsText(className, dayIdx, periodNum, offsetDays = 0, b
       grouped[bino][qavat].push(xona);
     }
 
-    const tzDate = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tashkent' }));
+    const tzDate = getTashkentDate();
     if (offsetDays > 0) tzDate.setDate(tzDate.getDate() + offsetDays);
     const dateStr = `${String(tzDate.getDate()).padStart(2, '0')}.${String(tzDate.getMonth() + 1).padStart(2, '0')}.${tzDate.getFullYear()}`;
     const pTime = PERIOD_TIMES[periodNum] ? ` (${PERIOD_TIMES[periodNum].start}–${PERIOD_TIMES[periodNum].end})` : '';
@@ -300,6 +288,7 @@ module.exports = {
   // Normalizer methods & caches
   normalizeGroupName: groupNormalizer.normalizeGroupName,
   getCanonicalGroupName: groupNormalizer.getCanonicalGroupName,
+  getAllCanonicalGroups: groupNormalizer.getAllCanonicalGroups,
   extractGroupBase: groupNormalizer.extractGroupBase,
   parseRoomLocation: groupNormalizer.parseRoomLocation,
   registerCanonicalGroup: groupNormalizer.registerCanonicalGroup,

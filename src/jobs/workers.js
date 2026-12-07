@@ -39,7 +39,91 @@ function initWorkers(bot, scheduleService) {
     return { broadcastWorker: null, quizTimerWorker: null };
   }
 
+  const broadcastWorkerConn = redisConnection.createWorkerConnection();
   const broadcastWorker = new Worker('broadcastQueue', async (job) => {
+    const sendBroadcastPayload = async (uid, payload) => {
+      const { message, hasMedia, sourceChatId, sourceMessageId, isAlbum, albumPayload, albumCaption } = payload;
+      try {
+        if (isAlbum && Array.isArray(albumPayload)) {
+          await bot.telegram.sendMediaGroup(uid, albumPayload);
+        } else if (hasMedia && sourceChatId && sourceMessageId) {
+          await bot.telegram.copyMessage(uid, sourceChatId, sourceMessageId);
+        } else {
+          await bot.telegram.sendMessage(uid, message, { parse_mode: 'HTML' });
+        }
+      } catch (sendErr) {
+        if (sendErr?.message?.includes("can't parse entities")) {
+          if (isAlbum && Array.isArray(albumPayload)) {
+            const fallbackAlbum = albumPayload.map((item, idx) => ({
+              type: item.type,
+              media: item.media,
+              ...(idx === 0 && albumCaption ? { caption: albumCaption } : {}),
+            }));
+            await bot.telegram.sendMediaGroup(uid, fallbackAlbum);
+          } else if (!hasMedia) {
+            await bot.telegram.sendMessage(uid, message);
+          } else {
+            throw sendErr;
+          }
+        } else {
+          throw sendErr;
+        }
+      }
+    };
+
+    const deliverBroadcastTarget = async (uid, payload) => {
+      if (job.id && await isUserSentInJob(job.id, uid)) {
+        logger.info('User already received broadcast in previous attempt, skipping duplicate', { jobId: job.id, userId: uid });
+        return;
+      }
+      try {
+        await sendBroadcastPayload(uid, payload);
+        if (job.id) await markUserSentInJob(job.id, uid);
+      } catch (err) {
+        const isBlocked = err?.message?.includes('blocked') ||
+          err?.message?.includes('deactivated') ||
+          err?.message?.includes('chat not found') ||
+          err?.response?.error_code === 403;
+        if (isBlocked) {
+          logger.info('User blocked bot during broadcast, marking blocked', { userId: uid });
+          dbService.markUserBlocked(uid, true).catch(() => {});
+          if (job.id) await markUserSentInJob(job.id, uid);
+          return;
+        }
+        const retrySec = err?.response?.parameters?.retry_after || err?.parameters?.retry_after;
+        if (retrySec && retrySec <= 30) {
+          logger.warn(`Broadcast rate limit hit. Waiting ${retrySec}s`, { userId: uid });
+          await new Promise(r => setTimeout(r, (retrySec + 1) * 1000));
+          try {
+            await sendBroadcastPayload(uid, payload);
+            if (job.id) await markUserSentInJob(job.id, uid);
+          } catch (retryErr) {
+            const retryBlocked = retryErr?.message?.includes('blocked') ||
+              retryErr?.message?.includes('deactivated') ||
+              retryErr?.message?.includes('chat not found') ||
+              retryErr?.response?.error_code === 403;
+            if (retryBlocked) {
+              dbService.markUserBlocked(uid, true).catch(() => {});
+              if (job.id) await markUserSentInJob(job.id, uid);
+            } else {
+              logger.error('Broadcast retry failed after backoff, re-throwing for BullMQ', { userId: uid, error: retryErr.message });
+              throw retryErr;
+            }
+          }
+        } else {
+          logger.error('Broadcast failed for user, throwing for BullMQ retry', { userId: uid, error: err.message });
+          throw err;
+        }
+      }
+    };
+
+    if (job.name === 'send-broadcast-item') {
+      const uid = job.data?.targetUserId || job.data?.userId;
+      if (!uid) return;
+      await deliverBroadcastTarget(uid, job.data);
+      return;
+    }
+
     if (job.name === 'schedule-change-alert') {
       const { userId, message, users, recipients } = job.data;
       const targetUsers = Array.isArray(users)
@@ -102,58 +186,53 @@ function initWorkers(bot, scheduleService) {
       return;
     }
 
+    if (job.name === 'smart-briefing') {
+      const { userId, groupName, dayOfWeek, reasonHeader } = job.data || {};
+      if (!userId || !groupName) return;
+      if (job.id && await isUserSentInJob(job.id, userId)) return;
+      const scheduleWatcher = require('../services/scheduleWatcherService');
+      await scheduleWatcher.sendDailyBriefingCard(bot, userId, groupName, dayOfWeek, reasonHeader, { throwOnTransient: true });
+      if (job.id) await markUserSentInJob(job.id, userId);
+      return;
+    }
+
+    if (job.name === 'pre-end-bell') {
+      const { userId, currentLesson, nextLesson, buildingChangeAlertEnabled } = job.data || {};
+      if (!userId || !nextLesson) return;
+      if (job.id && await isUserSentInJob(job.id, userId)) return;
+      const scheduleWatcher = require('../services/scheduleWatcherService');
+      await scheduleWatcher.sendPreEndBellAlert(bot, userId, currentLesson, nextLesson, buildingChangeAlertEnabled !== false, { throwOnTransient: true });
+      if (job.id) await markUserSentInJob(job.id, userId);
+      return;
+    }
+
+    if (job.name === 'note-reminder') {
+      const { note, recipients, titleHeader } = job.data || {};
+      if (!note) return;
+      const scheduleWatcher = require('../services/scheduleWatcherService');
+      await scheduleWatcher.deliverNoteReminder(bot, note, [], titleHeader, recipients, {
+        jobId: job.id,
+        isUserSentInJob,
+        markUserSentInJob,
+        throwOnTransient: true,
+      });
+      return;
+    }
+
     if (job.name === 'batch-broadcast' || Array.isArray(job.data.users) || Array.isArray(job.data.recipients)) {
-      const { message, users, recipients } = job.data;
-      const targetUsers = Array.isArray(users) ? users : Array.isArray(recipients) ? recipients : [];
-      for (const target of targetUsers) {
+      const targetUsers = Array.isArray(job.data.users)
+        ? job.data.users
+        : Array.isArray(job.data.recipients)
+          ? job.data.recipients
+          : [];
+
+      for (let i = 0; i < targetUsers.length; i++) {
+        const target = targetUsers[i];
         const uid = typeof target === 'object' ? (target.id || target.telegram_id || target.userId) : target;
         if (!uid) continue;
-
-        if (job.id && await isUserSentInJob(job.id, uid)) {
-          logger.info('User already received batch broadcast in previous attempt, skipping duplicate', { jobId: job.id, userId: uid });
-          continue;
-        }
-
-        try {
-          await bot.telegram.sendMessage(uid, message, { parse_mode: 'HTML' });
-          if (job.id) await markUserSentInJob(job.id, uid);
-        } catch (err) {
-          const isBlocked = err?.message?.includes('blocked') ||
-            err?.message?.includes('deactivated') ||
-            err?.message?.includes('chat not found') ||
-            err?.response?.error_code === 403;
-
-          if (isBlocked) {
-            logger.info('User blocked bot during batch broadcast, marking blocked', { userId: uid });
-            dbService.markUserBlocked(uid, true).catch(() => {});
-            if (job.id) await markUserSentInJob(job.id, uid);
-            continue;
-          }
-          const retrySec = err?.response?.parameters?.retry_after || err?.parameters?.retry_after;
-          if (retrySec && retrySec <= 30) {
-            logger.warn(`Batch broadcast rate limit hit. Waiting ${retrySec}s`, { userId: uid });
-            await new Promise(r => setTimeout(r, (retrySec + 1) * 1000));
-            try {
-              await bot.telegram.sendMessage(uid, message, { parse_mode: 'HTML' });
-              if (job.id) await markUserSentInJob(job.id, uid);
-            } catch (retryErr) {
-              const retryBlocked = retryErr?.message?.includes('blocked') ||
-                retryErr?.message?.includes('deactivated') ||
-                retryErr?.message?.includes('chat not found') ||
-                retryErr?.response?.error_code === 403;
-              if (retryBlocked) {
-                logger.info('User blocked bot during batch broadcast retry, marking blocked', { userId: uid });
-                dbService.markUserBlocked(uid, true).catch(() => {});
-                if (job.id) await markUserSentInJob(job.id, uid);
-              } else {
-                logger.error('Batch broadcast retry failed after backoff, re-throwing for BullMQ', { userId: uid, error: retryErr.message });
-                throw retryErr;
-              }
-            }
-          } else {
-            logger.error('Batch broadcast failed for user, throwing for BullMQ retry', { userId: uid, error: err.message });
-            throw err;
-          }
+        await deliverBroadcastTarget(uid, job.data);
+        if (i < targetUsers.length - 1) {
+          await new Promise(r => setTimeout(r, 45));
         }
       }
       return;
@@ -235,13 +314,14 @@ function initWorkers(bot, scheduleService) {
         }
       }
   }, {
-    connection: redisConnection.createWorkerConnection(),
+    connection: broadcastWorkerConn,
     concurrency: 10,
     limiter: { max: 25, duration: 1000 },
     lockDuration: 60000,
     maxStalledCount: 2,
   });
 
+  const quizTimerWorkerConn = redisConnection.createWorkerConnection();
   const quizGame = require('../handlers/quizGame');
   const sessionService = require('../services/sessionService');
   const quizTimerWorker = new Worker('quizTimerQueue', async (job) => {
@@ -257,7 +337,7 @@ function initWorkers(bot, scheduleService) {
     const { chatId, expectedIdx, pollId } = job.data;
     await quizGame.questionTimeout(chatId, expectedIdx, pollId, bot.telegram);
   }, {
-    connection: redisConnection.createWorkerConnection(),
+    connection: quizTimerWorkerConn,
     concurrency: 25,
     limiter: { max: 25, duration: 1000 },
     lockDuration: 60000,
@@ -279,7 +359,7 @@ function initWorkers(bot, scheduleService) {
   });
 
   logger.info('👷 BullMQ workers initialized successfully');
-  return { broadcastWorker, quizTimerWorker };
+  return { broadcastWorker, quizTimerWorker, broadcastWorkerConn, quizTimerWorkerConn };
 }
 
 initWorkers.isUserSentInJob = isUserSentInJob;

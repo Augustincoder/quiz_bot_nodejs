@@ -11,6 +11,24 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
+use std::sync::OnceLock;
+
+static INDEXER_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
+pub fn get_pool() -> &'static rayon::ThreadPool {
+    INDEXER_POOL.get_or_init(|| {
+        let threads = std::env::var("RUST_RAYON_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("quiz-rust-{i}"))
+            .build()
+            .expect("Failed to create bounded rayon thread pool")
+    })
+}
 
 #[napi(object)]
 #[derive(Debug, Clone)]
@@ -575,59 +593,61 @@ pub fn index_timetable_from_bytes(
         }
     }
 
-    // Parallel serialize schedules + compute buildings via rayon
-    let schedules_and_buildings: Result<Vec<(ScheduleEntry, BuildingEntry)>, String> = schedules_order
-        .par_iter()
-        .map(|cid| {
-            let sched = schedules_map
-                .get(cid)
-                .ok_or_else(|| format!("Missing schedule for classId {cid}"))?;
-            let schedule_json = serde_json::to_string(sched)
-                .map_err(|e| format!("Failed to serialize schedule for {cid}: {e}"))?;
+    // Parallel serialize schedules + compute buildings via bounded rayon pool
+    let schedules_and_buildings: Result<Vec<(ScheduleEntry, BuildingEntry)>, String> = get_pool().install(|| {
+        schedules_order
+            .par_iter()
+            .map(|cid| {
+                let sched = schedules_map
+                    .get(cid)
+                    .ok_or_else(|| format!("Missing schedule for classId {cid}"))?;
+                let schedule_json = serde_json::to_string(sched)
+                    .map_err(|e| format!("Failed to serialize schedule for {cid}: {e}"))?;
 
-            let mut binos_set: HashSet<String> = HashSet::new();
-            for day_map in sched.values() {
-                for lessons in day_map.values() {
-                    for l in lessons {
-                        if !l.room.is_empty()
-                            && l.room != "?"
-                            && !l.room.to_lowercase().contains("online")
-                        {
-                            for part in l.room.split(',') {
-                                if let Some(loc) = parse_room_location(part.trim()) {
-                                    if !loc.bino.is_empty() {
-                                        binos_set.insert(loc.bino);
+                let mut binos_set: HashSet<String> = HashSet::new();
+                for day_map in sched.values() {
+                    for lessons in day_map.values() {
+                        for l in lessons {
+                            if !l.room.is_empty()
+                                && l.room != "?"
+                                && !l.room.to_lowercase().contains("online")
+                            {
+                                for part in l.room.split(',') {
+                                    if let Some(loc) = parse_room_location(part.trim()) {
+                                        if !loc.bino.is_empty() {
+                                            binos_set.insert(loc.bino);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            let mut binos: Vec<String> = binos_set.into_iter().collect();
-            binos.sort_by(|a, b| {
-                if a == "Asosiy bino" && b != "Asosiy bino" {
-                    Ordering::Less
-                } else if b == "Asosiy bino" && a != "Asosiy bino" {
-                    Ordering::Greater
-                } else {
-                    natural_cmp(a, b)
-                }
-            });
+                let mut binos: Vec<String> = binos_set.into_iter().collect();
+                binos.sort_by(|a, b| {
+                    if a == "Asosiy bino" && b != "Asosiy bino" {
+                        Ordering::Less
+                    } else if b == "Asosiy bino" && a != "Asosiy bino" {
+                        Ordering::Greater
+                    } else {
+                        natural_cmp(a, b)
+                    }
+                });
 
-            Ok((
-                ScheduleEntry {
-                    class_id: cid.clone(),
-                    schedule_json,
-                },
-                BuildingEntry {
-                    class_id: cid.clone(),
-                    buildings: binos,
-                },
-            ))
-        })
-        .collect();
+                Ok((
+                    ScheduleEntry {
+                        class_id: cid.clone(),
+                        schedule_json,
+                    },
+                    BuildingEntry {
+                        class_id: cid.clone(),
+                        buildings: binos,
+                    },
+                ))
+            })
+            .collect()
+    });
 
     let pairs = schedules_and_buildings?;
     let mut schedules = Vec::with_capacity(pairs.len());
@@ -716,29 +736,43 @@ pub fn compute_hashes_batch_json(items_json: &str) -> Result<String, String> {
     let items: Vec<BatchHashInputItem> = serde_json::from_str(items_json)
         .map_err(|e| format!("Invalid batch hash input JSON: {e}"))?;
 
-    let results: Result<Vec<BatchHashOutputItem>, String> = items
-        .into_par_iter()
-        .map(|item| {
-            let simplified = simplify_schedule_value(&item.schedule);
-            let hash = if item.schedule.is_object() {
-                sha256_of_simplified(&simplified)?
-            } else {
-                "empty".to_string()
-            };
-            Ok(BatchHashOutputItem {
-                class_id: item.class_id,
-                hash,
-                simplified: if item.include_simplified {
-                    Some(simplified)
+    let results: Result<Vec<BatchHashOutputItem>, String> = get_pool().install(|| {
+        items
+            .into_par_iter()
+            .map(|item| {
+                let simplified = simplify_schedule_value(&item.schedule);
+                let hash = if item.schedule.is_object() {
+                    sha256_of_simplified(&simplified)?
                 } else {
-                    None
-                },
+                    "empty".to_string()
+                };
+                Ok(BatchHashOutputItem {
+                    class_id: item.class_id,
+                    hash,
+                    simplified: if item.include_simplified {
+                        Some(simplified)
+                    } else {
+                        None
+                    },
+                })
             })
-        })
-        .collect();
+            .collect()
+    });
 
     let out = results?;
     serde_json::to_string(&out).map_err(|e| format!("Failed to serialize batch hash output: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bounded_rayon_pool_threads() {
+        let pool = get_pool();
+        let threads = pool.current_num_threads();
+        assert!((1..=4).contains(&threads), "Expected 1..=4 threads, got {threads}");
+    }
 }
 
 // Keep unused imports clean if needed

@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const { URL } = require('url');
 const logger = require('../core/logger');
 const { APP_URL } = require('../config/config');
 
@@ -116,20 +117,26 @@ function createWidgetToken(userId, type, payload = {}, ttlMs = DEFAULT_TTL_MS) {
   }
 
   const now = Date.now();
+  const effectiveTtlMs = (typeof ttlMs === 'number' && Number.isFinite(ttlMs))
+    ? ttlMs
+    : DEFAULT_TTL_MS;
+
   let effectivePayload = payload && typeof payload === 'object' ? payload : {};
   const rawPayloadJson = JSON.stringify(effectivePayload);
-  if (rawPayloadJson.length > 400) {
+  if (rawPayloadJson.length > 400 && effectiveTtlMs > 0) {
     const sid = crypto.randomBytes(12).toString('hex');
-    widgetPayloadStore.set(sid, effectivePayload);
+    widgetPayloadStore.set(sid, effectivePayload, effectiveTtlMs);
     try {
       const redis = require('./redisService');
       if (redis && typeof redis.set === 'function') {
-        const ttlSec = Math.max(60, Math.floor((typeof ttlMs === 'number' ? ttlMs : DEFAULT_TTL_MS) / 1000));
-        redis.set(`widget_payload:${sid}`, rawPayloadJson, 'EX', ttlSec).catch((err) => {
-          logger.debug(`[widgetService] Async Redis widget_payload store error: ${err.message}`);
+        const ttlSec = Math.max(1, Math.ceil(effectiveTtlMs / 1000));
+        Promise.resolve(redis.set(`widget_payload:${sid}`, rawPayloadJson, 'EX', ttlSec)).catch((err) => {
+          logger.debug(`[widgetService] Async Redis widget_payload store error: ${err?.message || err}`);
         });
       }
-    } catch {}
+    } catch (err) {
+      logger.debug(`[widgetService] Sync Redis widget_payload store skipped: ${err?.message || err}`);
+    }
     effectivePayload = { sid };
   }
 
@@ -138,7 +145,7 @@ function createWidgetToken(userId, type, payload = {}, ttlMs = DEFAULT_TTL_MS) {
     type: String(type).trim(),
     payload: effectivePayload,
     iat: now,
-    exp: now + (typeof ttlMs === 'number' ? ttlMs : DEFAULT_TTL_MS),
+    exp: now + effectiveTtlMs,
   };
 
   const dataPart = Buffer.from(JSON.stringify(tokenPayload), 'utf8').toString('base64url');
@@ -151,12 +158,11 @@ function createWidgetToken(userId, type, payload = {}, ttlMs = DEFAULT_TTL_MS) {
 }
 
 /**
- * Verifies a widget token's HMAC-SHA256 signature and expiration.
- *
- * @param {string} token - The signed token string
+ * Verifies HMAC-SHA256 signature and expiration, returning raw parsed token payload.
+ * @param {string} token
  * @returns {{ userId: number, type: string, payload: object, iat: number, exp: number } | null}
  */
-function verifyWidgetToken(token) {
+function _verifyRawTokenPayload(token) {
   if (!token || typeof token !== 'string') return null;
 
   const dotIdx = token.indexOf('.');
@@ -185,26 +191,39 @@ function verifyWidgetToken(token) {
     if (!parsed || typeof parsed !== 'object') return null;
     if (typeof parsed.exp !== 'number' || Date.now() > parsed.exp) return null;
 
-    let payload = parsed.payload || {};
-    if (payload.sid && typeof payload.sid === 'string') {
-      const stored = widgetPayloadStore.get(payload.sid);
-      if (!stored) {
-        logger.warn(`[widgetService] verifyWidgetToken: SID "${payload.sid}" expired or missing from in-memory store for user ${parsed.userId}`);
-        return null;
-      }
-      payload = stored;
-    }
-
-    return {
-      userId: parsed.userId,
-      type: parsed.type,
-      payload,
-      iat: parsed.iat,
-      exp: parsed.exp,
-    };
+    return parsed;
   } catch {
     return null;
   }
+}
+
+/**
+ * Verifies a widget token's HMAC-SHA256 signature and expiration.
+ *
+ * @param {string} token - The signed token string
+ * @returns {{ userId: number, type: string, payload: object, iat: number, exp: number } | null}
+ */
+function verifyWidgetToken(token) {
+  const parsed = _verifyRawTokenPayload(token);
+  if (!parsed) return null;
+
+  let payload = parsed.payload || {};
+  if (payload.sid && typeof payload.sid === 'string') {
+    const stored = widgetPayloadStore.get(payload.sid);
+    if (!stored) {
+      logger.warn(`[widgetService] verifyWidgetToken: SID "${payload.sid}" expired or missing from in-memory store for user ${parsed.userId}`);
+      return null;
+    }
+    payload = stored;
+  }
+
+  return {
+    userId: parsed.userId,
+    type: parsed.type,
+    payload,
+    iat: parsed.iat,
+    exp: parsed.exp,
+  };
 }
 
 /**
@@ -214,70 +233,41 @@ function verifyWidgetToken(token) {
  * @returns {Promise<{ userId: number, type: string, payload: object, iat: number, exp: number } | null>}
  */
 async function verifyWidgetTokenAsync(token) {
-  const syncResult = verifyWidgetToken(token);
-  if (syncResult) return syncResult;
+  const parsed = _verifyRawTokenPayload(token);
+  if (!parsed) return null;
 
-  if (!token || typeof token !== 'string') return null;
-
-  const dotIdx = token.indexOf('.');
-  if (dotIdx === -1 || token.lastIndexOf('.') !== dotIdx) return null;
-
-  const dataPart = token.slice(0, dotIdx);
-  const sigPart = token.slice(dotIdx + 1);
-
-  if (!dataPart || !sigPart) return null;
-
-  try {
-    const expectedSig = crypto
-      .createHmac('sha256', SECRET_KEY)
-      .update(dataPart)
-      .digest('base64url');
-
-    const sigBuf = Buffer.from(sigPart, 'utf8');
-    const expectedBuf = Buffer.from(expectedSig, 'utf8');
-
-    if (sigBuf.length !== expectedBuf.length) return null;
-    if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return null;
-
-    const jsonStr = Buffer.from(dataPart, 'base64url').toString('utf8');
-    const parsed = JSON.parse(jsonStr);
-
-    if (!parsed || typeof parsed !== 'object') return null;
-    if (typeof parsed.exp !== 'number' || Date.now() > parsed.exp) return null;
-
-    let payload = parsed.payload || {};
-    if (payload.sid && typeof payload.sid === 'string') {
-      let stored = widgetPayloadStore.get(payload.sid);
-      if (!stored) {
-        try {
-          const redis = require('./redisService');
-          if (redis && typeof redis.get === 'function') {
-            const rawStored = await redis.get(`widget_payload:${payload.sid}`);
-            if (rawStored) {
-              stored = JSON.parse(rawStored);
-              widgetPayloadStore.set(payload.sid, stored);
-            }
+  let payload = parsed.payload || {};
+  if (payload.sid && typeof payload.sid === 'string') {
+    let stored = widgetPayloadStore.get(payload.sid);
+    if (!stored) {
+      try {
+        const redis = require('./redisService');
+        if (redis && typeof redis.get === 'function') {
+          const rawStored = await redis.get(`widget_payload:${payload.sid}`);
+          if (rawStored) {
+            stored = JSON.parse(rawStored);
+            const remainingMs = Math.max(1000, parsed.exp - Date.now());
+            widgetPayloadStore.set(payload.sid, stored, remainingMs);
           }
-        } catch {}
+        }
+      } catch (err) {
+        logger.debug(`[widgetService] verifyWidgetTokenAsync Redis read error: ${err?.message || err}`);
       }
-      if (!stored) {
-        logger.warn(`[widgetService] verifyWidgetTokenAsync: SID "${payload.sid}" not found in Redis or memory`);
-        return null;
-      }
-      payload = stored;
     }
-
-    return {
-      userId: parsed.userId,
-      type: parsed.type,
-      payload,
-      iat: parsed.iat,
-      exp: parsed.exp,
-    };
-  } catch (err) {
-    logger.warn(`[widgetService] verifyWidgetTokenAsync error: ${err.message}`);
-    return null;
+    if (!stored) {
+      logger.warn(`[widgetService] verifyWidgetTokenAsync: SID "${payload.sid}" not found in Redis or memory`);
+      return null;
+    }
+    payload = stored;
   }
+
+  return {
+    userId: parsed.userId,
+    type: parsed.type,
+    payload,
+    iat: parsed.iat,
+    exp: parsed.exp,
+  };
 }
 
 // Map canonical types to template filenames

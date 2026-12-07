@@ -17,10 +17,12 @@ const {
   parseSuffix,
   parseDocxQuestions,
   downloadFile,
+  isAdmin,
 } = require("../../core/utils");
 const { extractQuestionCandidates } = require("../../validators/testValidators");
 const widgetService = require("../../services/widgetService");
 const aiDocxHealer = require("../../services/aiDocxHealer");
+const aiRateLimiter = require("../../services/aiRateLimiter");
 const featureFlagService = require("../../services/featureFlagService");
 
 async function cbAutoDocxInit(ctx) {
@@ -561,10 +563,25 @@ async function cbFixAutoAll(ctx) {
     return ctx.reply("ℹ️ Tuzatish uchun xato savollar mavjud emas.");
   }
 
+  const userId = ctx.from?.id;
+  if (userId) {
+    const limitCheck = await aiRateLimiter.checkUserLimit(userId, false, isAdmin(userId));
+    if (!limitCheck.allowed) {
+      const waitMsg = limitCheck.reason === 'hourly_limit'
+        ? `⏳ Soatlik AI limitingiz tugadi (${limitCheck.minutesLeft} daqiqadan so'ng qayta urinib ko'ring).`
+        : `📊 Bugungi AI limitingiz tugadi (${limitCheck.hoursLeft} soatdan so'ng qayta urinib ko'ring).`;
+      await ctx.reply(waitMsg).catch(() => {});
+      return cbFixErrors(ctx, 0);
+    }
+  }
+
   const questions = data.questions || [];
   let res;
   try {
     res = await aiDocxHealer.batchAutoHeal(invalidQs, process.env.GEMINI_API_KEY);
+    if (userId && res?.healed?.length > 0) {
+      await aiRateLimiter.recordUserUsage(userId).catch(() => {});
+    }
   } catch (err) {
     logger.error('cbFixAutoAll batchAutoHeal error:', { error: err?.message });
     await ctx.reply("⚠️ AI avto-tuzatishda vaqtinchalik xatolik yuz berdi. Savollarni qo'lda ko'rib chiqishingiz mumkin.").catch(() => {});
@@ -835,24 +852,35 @@ async function handleDocxWidgetQuery(ctx, query) {
     }
   } else if (action === 'docx_heal_all' && invalidQs.length > 0) {
     try {
-      const healRes = await aiDocxHealer.batchAutoHeal(invalidQs, process.env.GEMINI_API_KEY);
-      const healed = healRes.healed || [];
-      const remaining = healRes.remainingInvalid || [];
+      const limitCheck = userId
+        ? await aiRateLimiter.checkUserLimit(userId, false, isAdmin(userId))
+        : { allowed: true };
+      if (!limitCheck.allowed) {
+        logger.info('docx_heal_all quota exhausted for user', { userId, reason: limitCheck.reason });
+      } else {
+        const healRes = await aiDocxHealer.batchAutoHeal(invalidQs, process.env.GEMINI_API_KEY);
+        const healed = healRes.healed || [];
+        const remaining = healRes.remainingInvalid || [];
 
-      if (healed.length > 0) {
-        questions.push(...healed);
-        const chunks = [];
-        if (data.is_auto_docx) {
-          for (let i = 0; i < questions.length; i += 25) {
-            chunks.push(questions.slice(i, i + 25));
-          }
+        if (userId && healed.length > 0) {
+          await aiRateLimiter.recordUserUsage(userId).catch(() => {});
         }
-        await updateData(fakeCtx, {
-          questions,
-          invalidQs: remaining,
-          ...(data.is_auto_docx ? { chunks } : {}),
-        });
-        if (fakeCtx._lastSyncedSessionStr) ctx._lastSyncedSessionStr = fakeCtx._lastSyncedSessionStr;
+
+        if (healed.length > 0) {
+          questions.push(...healed);
+          const chunks = [];
+          if (data.is_auto_docx) {
+            for (let i = 0; i < questions.length; i += 25) {
+              chunks.push(questions.slice(i, i + 25));
+            }
+          }
+          await updateData(fakeCtx, {
+            questions,
+            invalidQs: remaining,
+            ...(data.is_auto_docx ? { chunks } : {}),
+          });
+          if (fakeCtx._lastSyncedSessionStr) ctx._lastSyncedSessionStr = fakeCtx._lastSyncedSessionStr;
+        }
       }
     } catch (err) {
       logger.warn('docx_heal_all widget query error:', { error: err?.message });

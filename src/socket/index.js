@@ -13,6 +13,24 @@ function isValidRoomCode(code) {
   return typeof code === 'string' && /^[a-zA-Z0-9_-]{1,32}$/.test(code.trim());
 }
 
+/**
+ * Creates a sliding-window per-socket event rate limiter (max 15 events / 5s).
+ */
+function createSocketRateLimiter(maxEvents = 15, windowMs = 5000) {
+  const timestamps = [];
+  return function allowSocketEvent(now = Date.now()) {
+    const cutoff = now - windowMs;
+    while (timestamps.length > 0 && timestamps[0] <= cutoff) {
+      timestamps.shift();
+    }
+    if (timestamps.length >= maxEvents) {
+      return false;
+    }
+    timestamps.push(now);
+    return true;
+  };
+}
+
 function initSocket(httpServer) {
   io = new Server(httpServer, {
     cors: {
@@ -26,14 +44,22 @@ function initSocket(httpServer) {
   io.on("connection", (socket) => {
     const userId = String(socket.user?.id);
     const displayName = socket.user?.first_name || socket.user?.id || "Player";
+    const allowEvent = createSocketRateLimiter(15, 5000);
     
     console.log(`🔌 Socket connected: ${socket.id} (User: ${userId})`);
 
     // --- Room Management ---
-    socket.on("room:create", async ({ roomCode }) => {
+    socket.on("room:create", async ({ roomCode } = {}) => {
       try {
+        if (!allowEvent()) {
+          return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
+        }
         if (!isValidRoomCode(roomCode)) {
           return socket.emit("room:error", { code: 400, message: "Noto'g'ri xona kodi (Invalid room code)" });
+        }
+        const activeHostRoom = roomManager.getActiveRoomByHost(userId);
+        if (activeHostRoom) {
+          return socket.emit("room:error", { code: 429, message: "Sizda allaqachon faol xona mavjud" });
         }
         let room = await roomManager.getRoom(roomCode);
         if (room) {
@@ -51,7 +77,10 @@ function initSocket(httpServer) {
       }
     });
 
-    socket.on("room:join", async ({ roomCode, displayName: reqDisplayName }) => {
+    socket.on("room:join", async ({ roomCode, displayName: reqDisplayName } = {}) => {
+      if (!allowEvent()) {
+        return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
+      }
       if (!isValidRoomCode(roomCode)) {
         return socket.emit("room:error", { code: 400, message: "Noto'g'ri xona kodi (Invalid room code)" });
       }
@@ -93,8 +122,11 @@ function initSocket(httpServer) {
       }
     });
 
-    socket.on("room:start", async ({ roomCode }) => {
+    socket.on("room:start", async ({ roomCode } = {}) => {
       try {
+        if (!allowEvent()) {
+          return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
+        }
         if (!isValidRoomCode(roomCode)) {
           return socket.emit("room:error", { code: 400, message: "Noto'g'ri xona kodi (Invalid room code)" });
         }
@@ -165,7 +197,10 @@ function initSocket(httpServer) {
     });
 
     // --- Kahoot Game Logic ---
-    socket.on("kahoot:answer_submit", async ({ roomCode, answerIndex }) => {
+    socket.on("kahoot:answer_submit", async ({ roomCode, answerIndex } = {}) => {
+        if (!allowEvent()) {
+          return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
+        }
         if (!isValidRoomCode(roomCode)) return;
         const parsedIdx = typeof answerIndex === 'number' ? answerIndex : parseInt(String(answerIndex), 10);
         if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx > 10) return;
@@ -190,7 +225,10 @@ function initSocket(httpServer) {
         }
     });
     
-    socket.on("game:leaderboard_ack", async ({ roomCode }) => {
+    socket.on("game:leaderboard_ack", async ({ roomCode } = {}) => {
+      if (!allowEvent()) {
+        return socket.emit("room:error", { code: 429, message: "Juda ko'p so'rov yuborildi. Biroz kuting." });
+      }
       if (!isValidRoomCode(roomCode)) return;
       const room = await roomManager.getRoom(roomCode);
       if (!room || room.status !== 'leaderboard') return;
@@ -260,6 +298,6 @@ function getIo() {
   return io;
 }
 
-module.exports = { initSocket, getIo };
+module.exports = { initSocket, getIo, createSocketRateLimiter };
 
 

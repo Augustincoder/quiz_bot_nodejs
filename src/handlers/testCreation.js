@@ -70,7 +70,6 @@ function register(bot) {
   bot.action("back_to_dashboard", wizardFlow.cbBackToDashboard);
   bot.action("back_to_formats", wizardFlow.cbBackToFormats);
   bot.action(/^parse_(hash|first)_(text|docx)/, wizardFlow.cbParseModeSelect);
-  bot.action("ignore", (ctx) => safeAnswerCb(ctx));
 
   bot.action("show_status_menu", async (ctx) => {
     await safeAnswerCb(ctx);

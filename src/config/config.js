@@ -87,4 +87,5 @@ module.exports = {
   GEMINI_API_KEY,
   TIMETABLE_STORAGE_CHANNEL_ID,
   APP_URL,
+  BOT_USERNAME: env('BOT_USERNAME', ''),
 };

@@ -106,6 +106,9 @@ async function runTests() {
     assertValidPngHeader(buf, `stress#${i}`);
   }
   if (global.gc) global.gc();
+  await new Promise(r => setImmediate(r));
+  if (global.gc) global.gc();
+  rustBridge.trimNativeMemory();
   const rssAfterMB = process.memoryUsage().rss / (1024 * 1024);
   const rssDeltaMB = rssAfterMB - rssBeforeMB;
   const avgMs = times.reduce((a, b) => a + b, 0) / times.length;

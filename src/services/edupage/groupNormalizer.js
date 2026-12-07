@@ -53,15 +53,20 @@ function extractGroupBase(str) {
 // Global Canonical Group Registry: maps normalized & base variants to official canonical names
 const canonicalExact = new Map(); // norm -> canonical (e.g. "BHA51K24" -> "BHA-51k/24")
 const canonicalBase = new Map();  // baseNorm -> canonical (e.g. "BHA51K" -> "BHA-51k/24")
+const canonicalGroupsList = [];   // Single-source ordered list of canonical group names
 
 function registerCanonicalGroup(groupName) {
   if (!groupName || typeof groupName !== 'string') return;
   const clean = groupName.trim();
-  if (!clean || clean === '-' || clean === '--' || clean.includes('FAKULTET') || clean.includes('KURS')) return;
+  const upper = clean.toUpperCase();
+  if (!clean || clean === '-' || clean === '--' || upper === '(RUS)' || upper.includes('FAKULTET') || upper.includes('KURS')) return;
 
   const norm = normalizeGroupName(clean);
   if (norm) {
-    if (!canonicalExact.has(norm)) canonicalExact.set(norm, clean);
+    if (!canonicalExact.has(norm)) {
+      canonicalExact.set(norm, clean);
+      canonicalGroupsList.push(clean);
+    }
 
     const base = extractGroupBase(clean);
     const baseNorm = normalizeGroupName(base);
@@ -69,6 +74,15 @@ function registerCanonicalGroup(groupName) {
       canonicalBase.set(baseNorm, clean);
     }
   }
+}
+
+/**
+ * Returns all canonical group names loaded from groups.json and live EduPage indexing.
+ * Single registry source — prevents duplicate groups.json reads across modules.
+ * @returns {string[]}
+ */
+function getAllCanonicalGroups() {
+  return [...canonicalGroupsList];
 }
 
 // Pre-seed canonical registry from groups.json if available
@@ -251,6 +265,7 @@ module.exports = {
   extractGroupBase,
   registerCanonicalGroup,
   getCanonicalGroupName,
+  getAllCanonicalGroups,
   parseRoomLocation,
   roomLocationCache,
   sweepCaches,

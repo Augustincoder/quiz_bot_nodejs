@@ -13,6 +13,7 @@ function getCredentials() {
 }
 
 const DEDUP_WINDOW_MS = 60 * 1000; // 60 seconds deduplication window
+const MAX_DEDUP_ENTRIES = 200;
 const MAX_TELEGRAM_LEN = 3900; // Safe threshold well under Telegram's 4096-char limit
 
 const BENIGN_PATTERNS = [
@@ -207,6 +208,16 @@ class ErrorReporterService {
         existing.count++;
         existing.lastSeen = Date.now();
         return false; // Suppress duplicate alert within window
+      }
+
+      // Evict oldest entry (and clear its timer) if cache cap reached
+      if (this._dedupCache.size >= MAX_DEDUP_ENTRIES) {
+        const oldestKey = this._dedupCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldestEntry = this._dedupCache.get(oldestKey);
+          if (oldestEntry?.timeout) clearTimeout(oldestEntry.timeout);
+          this._dedupCache.delete(oldestKey);
+        }
       }
 
       // Record first occurrence in deduplication cache

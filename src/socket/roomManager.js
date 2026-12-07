@@ -48,6 +48,17 @@ class RoomManager {
     return this.rooms.get(roomCode) || null;
   }
 
+  getActiveRoomByHost(hostId) {
+    if (hostId === undefined || hostId === null) return null;
+    const target = String(hostId);
+    for (const room of this.rooms.values()) {
+      if (String(room.hostId) === target && room.status !== 'ended') {
+        return room;
+      }
+    }
+    return null;
+  }
+
   async addPlayer(roomCode, userId, displayName, socketId) {
     const room = await this.getRoom(roomCode);
     if (!room) throw new Error("Room not found");

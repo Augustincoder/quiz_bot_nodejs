@@ -17,6 +17,7 @@ const {
   resolveBaseUrl,
   getActiveEduPageAgent,
   httpPost,
+  httpPostBuffer,
   isEduPageCircuitOpen,
   canAttemptEduPageNetwork,
   recordEduPageFailure,
@@ -71,6 +72,16 @@ async function readDiskCacheSafe() {
   return null;
 }
 
+async function computeFileMd5(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('md5');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
 async function saveTimetableCacheAtomically(filePathOrData, maybeData) {
   let filePath = filePathOrData;
   let data = maybeData;
@@ -83,10 +94,11 @@ async function saveTimetableCacheAtomically(filePathOrData, maybeData) {
 
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   const bakPath = `${filePath}.bak`;
-  const serialized = typeof data === 'string' ? data : JSON.stringify(data);
+  const isBuf = Buffer.isBuffer(data);
+  const serialized = isBuf ? data : (typeof data === 'string' ? data : JSON.stringify(data));
 
   try {
-    await fs.promises.writeFile(tmpPath, serialized, 'utf8');
+    await fs.promises.writeFile(tmpPath, serialized, isBuf ? undefined : 'utf8');
     if (fs.existsSync(filePath)) {
       await fs.promises.copyFile(filePath, bakPath).catch(() => {});
     }
@@ -550,6 +562,11 @@ async function fetchRawTimetable(defaultNum) {
   return httpPost('/timetable/server/regulartt.js?__func=regularttGetData', payload, 20000);
 }
 
+async function fetchRawTimetableBuffer(defaultNum) {
+  const payload = { __args: [null, defaultNum.toString()], __gsh: '00000000' };
+  return httpPostBuffer('/timetable/server/regulartt.js?__func=regularttGetData', payload, 20000);
+}
+
 async function getOrFetchIndexedData(forceRefresh = false) {
   const now = Date.now();
 
@@ -564,8 +581,13 @@ async function getOrFetchIndexedData(forceRefresh = false) {
     const diskPath = resolveDiskCachePath();
     if (fs.existsSync(diskPath)) {
       try {
-        l1IndexedDatabase = await buildIndexedDatabaseAsync(diskPath);
+        const [diskDb, diskHash] = await Promise.all([
+          buildIndexedDatabaseAsync(diskPath),
+          computeFileMd5(diskPath).catch(() => null),
+        ]);
+        l1IndexedDatabase = diskDb;
         l1CacheTime = Date.now();
+        if (diskHash) lastRawTimetableHash = diskHash;
         logger.info('EduPage schedule cache instantly restored from L3 Disk Cache on cold boot', {
           classesCount: l1IndexedDatabase.schedulesByClassId.size,
         });
@@ -609,7 +631,7 @@ async function getOrFetchIndexedData(forceRefresh = false) {
         }
       }
 
-      let raw;
+      let rawBuffer;
       const canAttemptNetwork = canAttemptEduPageNetwork();
 
       if (!canAttemptNetwork) {
@@ -628,7 +650,7 @@ async function getOrFetchIndexedData(forceRefresh = false) {
       }
 
       try {
-        raw = await fetchRawTimetable(defaultNum);
+        rawBuffer = await fetchRawTimetableBuffer(defaultNum);
         recordEduPageSuccess();
       } catch (netErr) {
         recordEduPageFailure(netErr);
@@ -649,8 +671,7 @@ async function getOrFetchIndexedData(forceRefresh = false) {
         throw netErr;
       }
 
-      const rawString = JSON.stringify(raw);
-      const newHash = crypto.createHash('md5').update(rawString).digest('hex');
+      const newHash = crypto.createHash('md5').update(rawBuffer).digest('hex');
 
       if (lastRawTimetableHash && newHash === lastRawTimetableHash && l1IndexedDatabase) {
         l1CacheTime = Date.now();
@@ -659,8 +680,23 @@ async function getOrFetchIndexedData(forceRefresh = false) {
         return l1IndexedDatabase;
       }
 
-      if (!validateTimetablePayload(raw, l1IndexedDatabase)) {
-        logger.error('CRITICAL: Fetched EduPage payload failed Sanity Validation. Aborting overwrite to prevent data corruption.');
+      const prevCardCount = l1IndexedDatabase?._cardCount || 0;
+      let built;
+      try {
+        // 1. Parse & validate once off the main V8 thread (Rust NAPI-RS / worker_threads)
+        built = await buildIndexedDatabaseAsync(rawBuffer, defaultNum);
+      } catch (buildErr) {
+        logger.error('CRITICAL: Fetched EduPage payload failed parsing/Sanity Validation. Aborting overwrite.', {
+          error: buildErr.message,
+        });
+        if (l1IndexedDatabase) return l1IndexedDatabase;
+        const diskPath = resolveDiskCachePath();
+        if (fs.existsSync(diskPath)) return buildIndexedDatabaseAsync(diskPath, defaultNum);
+        throw buildErr;
+      }
+
+      if (prevCardCount > 0 && built._cardCount < prevCardCount * 0.5) {
+        logger.error(`CRITICAL: Fetched EduPage payload failed relative Sanity Validation (card drop >50%: prev=${prevCardCount}, new=${built._cardCount}). Aborting overwrite.`);
         if (l1IndexedDatabase) return l1IndexedDatabase;
         const diskPath = resolveDiskCachePath();
         if (fs.existsSync(diskPath)) return buildIndexedDatabaseAsync(diskPath, defaultNum);
@@ -668,24 +704,21 @@ async function getOrFetchIndexedData(forceRefresh = false) {
       }
 
       lastRawTimetableHash = newHash;
-      raw._defaultNum = defaultNum;
-
-      // 1. Build in-memory index off the event loop (Rust NAPI-RS / worker_threads) so users & watchers get instant access
-      l1IndexedDatabase = await buildIndexedDatabaseAsync(Buffer.from(rawString, 'utf8'), defaultNum);
+      l1IndexedDatabase = built;
       l1CacheTime = Date.now();
       l1IndexedDatabase.isUnchanged = false;
       l1IndexedDatabase.isFromCircuitBreakerFallback = false;
 
-      // 2. Persist to L3 SSD disk atomically
-      saveTimetableCacheAtomically(raw).catch(err => {
+      // 2. Persist raw Buffer directly to L3 SSD disk atomically (zero JSON.stringify)
+      const diskPath = resolveDiskCachePath();
+      saveTimetableCacheAtomically(diskPath, rawBuffer).catch(err => {
         logger.error('Failed to atomically persist timetable cache to disk', { error: err.message });
       });
 
-      // 3. Optional L2 Redis cache: GZIP-compressed (93% smaller: 8.2MB -> 570KB) and deferred via setImmediate
-      // This prevents TCP socket congestion and eliminates "write EPIPE" during event loop execution.
+      // 3. Optional L2 Redis cache: GZIP-compressed directly from rawBuffer (zero stringification)
       if (redis && !redis.isDummy) {
         setImmediate(() => {
-          zlib.gzip(rawString, (gzErr, gzBuf) => {
+          zlib.gzip(rawBuffer, (gzErr, gzBuf) => {
             if (!gzErr && gzBuf && redis) {
               redis.set(redisKey, gzBuf, 'EX', REDIS_TTL_SEC).catch(err => {
                 logger.debug('Optional EduPage Redis cache write failed', { error: err.message });
@@ -786,7 +819,13 @@ async function hasClassLessonsOnDay(className, dayIndex) {
 
 async function manuallyIngestTimetable(payload, source = 'admin') {
   let raw = payload;
-  if (typeof payload === 'string') {
+  if (Buffer.isBuffer(payload)) {
+    try {
+      raw = JSON.parse(payload.toString('utf8'));
+    } catch (e) {
+      throw new Error(`JSON parse error: ${e.message}`);
+    }
+  } else if (typeof payload === 'string') {
     try {
       raw = JSON.parse(payload);
     } catch (e) {
@@ -804,15 +843,22 @@ async function manuallyIngestTimetable(payload, source = 'admin') {
   const defaultNum = raw._defaultNum || (await resolveDefaultNum());
   raw._defaultNum = defaultNum;
 
-  await saveTimetableCacheAtomically(raw);
+  const rawBuffer = Buffer.from(JSON.stringify(raw), 'utf8');
+  await saveTimetableCacheAtomically(resolveDiskCachePath(), rawBuffer);
+  lastRawTimetableHash = crypto.createHash('md5').update(rawBuffer).digest('hex');
 
   const redis = getRedisClient();
-  if (redis) {
+  if (redis && !redis.isDummy) {
     const redisKey = `cache:edupage:raw:${defaultNum}`;
-    await redis.set(redisKey, JSON.stringify(raw), 'EX', REDIS_TTL_SEC).catch(() => {});
+    try {
+      const gzBuf = await new Promise((resolve, reject) => {
+        zlib.gzip(rawBuffer, (err, buf) => (err ? reject(err) : resolve(buf)));
+      });
+      await redis.set(redisKey, gzBuf, 'EX', REDIS_TTL_SEC).catch(() => {});
+    } catch {}
   }
 
-  l1IndexedDatabase = await buildIndexedDatabaseAsync(Buffer.from(JSON.stringify(raw), 'utf8'), defaultNum);
+  l1IndexedDatabase = await buildIndexedDatabaseAsync(rawBuffer, defaultNum);
   l1CacheTime = Date.now();
   recordEduPageSuccess();
 
@@ -825,6 +871,7 @@ async function manuallyIngestTimetable(payload, source = 'admin') {
     ok: true,
     success: true,
     classesCount: l1IndexedDatabase.schedulesByClassId.size,
+    lessonsCount: l1IndexedDatabase._lessonCount || 0,
     emptySlotsCount: l1IndexedDatabase.emptyRoomsMatrix.size,
     defaultNum,
   };

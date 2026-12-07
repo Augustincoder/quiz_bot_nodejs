@@ -9,6 +9,16 @@ const CALLBACK_LIMIT = 3;
 const MESSAGE_LIMIT  = 2;
 const WINDOW_MS      = 1000; // 1-second sliding window
 
+// Atomic Lua script: only sets PEXPIRE when key is newly created (current == 1),
+// eliminating the "forever lock" bug when a user keeps tapping within WINDOW_MS.
+const RATE_LIMIT_LUA = `
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return current
+`;
+
 /**
  * Redis-backed per-user rate limiting middleware.
  * Uses a simple counter with TTL — lightweight and effective.
@@ -42,9 +52,8 @@ function rateLimiterMiddleware() {
 
     try {
       let current;
-      if (typeof redisConnection.multi === 'function' && !redisConnection.isDummy) {
-        const results = await redisConnection.multi().incr(key).pexpire(key, WINDOW_MS).exec();
-        current = results?.[0]?.[1] || 1;
+      if (typeof redisConnection.eval === 'function' && !redisConnection.isDummy) {
+        current = Number(await redisConnection.eval(RATE_LIMIT_LUA, 1, key, WINDOW_MS)) || 1;
       } else {
         current = await redisConnection.incr(key);
         if (current === 1) {
@@ -70,4 +79,4 @@ function rateLimiterMiddleware() {
   };
 }
 
-module.exports = { rateLimiterMiddleware };
+module.exports = { rateLimiterMiddleware, RATE_LIMIT_LUA };

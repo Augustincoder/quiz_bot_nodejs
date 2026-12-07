@@ -101,7 +101,8 @@ C) sekund`;
   const batchResult = await aiDocxHealer.batchAutoHeal(invalidPool);
   assert(batchResult && Array.isArray(batchResult.healed), 'batchResult must contain healed array');
   assert(batchResult.healed.length >= 2, 'Should heal at least 2 questions without API key');
-  assert.strictEqual(batchResult.healed[0].options.length, 4);
+  assert.strictEqual(batchResult.healed[0].options.length, 3);
+  assert.strictEqual(batchResult.remainingInvalid.length, 1);
   console.log('✅ Test 6 PASSED');
 
   // Test 7: testCreation handler exports and action registrations
@@ -160,7 +161,7 @@ C) sekund`;
     session: {
       data: {
         invalidQs: [
-          "Axborot xavfsizligi ustunlari: A) Konfidensiallik B) Tezlik C) Parol D) Kod",
+          "Axborot xavfsizligi ustunlari: #A) Konfidensiallik B) Tezlik C) Parol D) Kod",
           "<p>Quyosh tizimining markazi nima?</p><p><b>A) Quyosh</b></p><p>B) Yer</p><p>C) Oy</p>",
         ],
         questions: [],

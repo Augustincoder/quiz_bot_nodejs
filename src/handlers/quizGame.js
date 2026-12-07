@@ -26,6 +26,7 @@ const {
   clearState,
   naturalSortBlocks,
   safeCallbackData,
+  getCachedBotUsername,
 } = require("../core/utils");
 
 const {
@@ -191,7 +192,7 @@ async function initAndStartTest(
 }
 async function renderSubjectMenu(ctx, subjectKey) {
   const subjName = escapeHtml(SUBJECTS[subjectKey] || "Fan");
-  const botInfo = await ctx.telegram.getMe(); // Bot usernamesini olamiz
+  const botUsername = ctx.botInfo?.username || await getCachedBotUsername(ctx.telegram, ctx);
   const userId = ctx.from?.id;
 
   // Eng tepasiga "Guruhda Marafon o'ynash" tugmasini qo'shamiz (keshni mutatsiya qilmasdan)
@@ -199,7 +200,7 @@ async function renderSubjectMenu(ctx, subjectKey) {
   const marathonBtnRow = [
     Markup.button.url(
       "🏃 Butun fanni Guruhda o'ynash (Marafon)",
-      `https://t.me/${botInfo.username}?startgroup=offs_${subjectKey}`,
+      `https://t.me/${botUsername}?startgroup=offs_${subjectKey}`,
     ),
   ];
   const kbWithMarathon = {

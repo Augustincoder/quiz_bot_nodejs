@@ -9,7 +9,20 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_glibc_allocator() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // SAFETY: mallopt tunes glibc arena count and mmap threshold for 512MB container RSS stability.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 131072);
+        }
+    });
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn trim_glibc_heap() -> bool {
+    configure_glibc_allocator();
     // SAFETY: glibc malloc_trim(0) returns freed arena pages above threshold to the OS kernel.
     unsafe { libc::malloc_trim(0) != 0 }
 }
@@ -27,6 +40,8 @@ pub fn trim_native_memory() -> bool {
 
 #[napi]
 pub fn health_check() -> String {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_glibc_allocator();
     "ok".to_string()
 }
 
@@ -41,6 +56,8 @@ impl Task for IndexFileTask {
     type JsValue = IndexedTimetableResult;
 
     fn compute(&mut self) -> Result<Self::Output> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        configure_glibc_allocator();
         let bytes = std::fs::read(&self.file_path)
             .map_err(|e| Error::from_reason(format!("Failed to read timetable file '{}': {e}", self.file_path)))?;
         let res = indexer::index_timetable_from_bytes(&bytes, &self.default_num).map_err(Error::from_reason);
@@ -76,6 +93,8 @@ impl Task for IndexBufferTask {
     type JsValue = IndexedTimetableResult;
 
     fn compute(&mut self) -> Result<Self::Output> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        configure_glibc_allocator();
         let bytes = std::mem::take(&mut self.bytes);
         let res = indexer::index_timetable_from_bytes(&bytes, &self.default_num)
             .map_err(Error::from_reason);
@@ -182,6 +201,8 @@ impl Task for RenderSchedulePngTask {
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        configure_glibc_allocator();
         let schedule_json = std::mem::take(&mut self.schedule_json);
         let res = renderer::render_schedule_to_png(&self.class_name, &schedule_json, &self.theme_name)
             .map_err(Error::from_reason);

@@ -115,18 +115,29 @@ async function runTests() {
   const port = server.address().port;
   const baseUrl = `http://127.0.0.1:${port}/widget`;
 
-  // 4a: Check CORS & OPTIONS preflight
-  const optionsRes = await fetch(`${baseUrl}/query`, { method: 'OPTIONS' });
-  assert.strictEqual(optionsRes.status, 204, 'OPTIONS request should return 204 No Content');
-  assert.strictEqual(optionsRes.headers.get('access-control-allow-origin'), '*', 'CORS Allow-Origin must be *');
+  // 4a: Check CORS & OPTIONS preflight (restricted to Telegram / APP_URL origins)
+  const optionsRes = await fetch(`${baseUrl}/query`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://web.telegram.org' },
+  });
+  assert.strictEqual(optionsRes.status, 204, 'OPTIONS request from Telegram origin should return 204 No Content');
+  assert.strictEqual(optionsRes.headers.get('access-control-allow-origin'), 'https://web.telegram.org', 'CORS Allow-Origin must echo allowed Telegram origin');
 
-  // 4b: Check CSP headers on GET /widget/:token
+  const blockedOptionsRes = await fetch(`${baseUrl}/query`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://evil-attacker.example.com' },
+  });
+  assert.strictEqual(blockedOptionsRes.status, 403, 'Disallowed CORS origin preflight must return 403');
+
+  // 4b: Check hardened CSP headers on GET /widget/:token
   const sampleToken = widgetService.createWidgetToken(99999, 'flashcard', { title: 'CSP Test' });
   const getRes = await fetch(`${baseUrl}/${sampleToken}`);
   assert.strictEqual(getRes.status, 200, 'GET /widget/:token should return 200');
   const cspHeader = getRes.headers.get('content-security-policy') || '';
-  assert(cspHeader.includes("connect-src 'self' https: http:"), 'CSP must allow connect-src');
-  assert(cspHeader.includes('frame-ancestors *'), 'CSP must allow frame-ancestors for Telegram WebView');
+  assert(!cspHeader.includes('unsafe-eval'), 'CSP must NOT allow unsafe-eval');
+  assert(!cspHeader.includes('http:'), 'CSP must NOT allow insecure http: in connect-src');
+  assert(cspHeader.includes("connect-src 'self' https:"), 'CSP must allow secure connect-src');
+  assert(cspHeader.includes("frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"), 'CSP must restrict frame-ancestors to Telegram WebView');
 
   // 4c: Check 400 Bad Request on missing token in POST /query
   const missingTokenRes = await fetch(`${baseUrl}/query`, {
@@ -153,7 +164,7 @@ async function runTests() {
   // 4e: Check 500 error reporting transparency when action handler throws
   widgetServer.registerQueryHandler('fail_action', async () => {
     throw new Error('Database connection simulation error');
-  });
+  }, ['flashcard']);
 
   let capturedCriticalLog = false;
   logger.error = (msg, meta) => {

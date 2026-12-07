@@ -1,7 +1,8 @@
 'use strict';
 
 process.env.BOT_TOKEN = process.env.BOT_TOKEN || '123456:dummy_test_token';
-process.env.ADMIN_ID = process.env.ADMIN_ID || '777123456';
+process.env.ADMIN_ID = '777123456';
+process.env.ADMIN_IDS = '777123456';
 
 const assert = require('assert');
 

@@ -16,6 +16,8 @@ const {
   progressBar,
   parseSuffix,
   naturalSortBlocks,
+  isAdmin,
+  getCachedBotUsername,
 } = require("../../core/utils");
 const {
   SubjectSchema,
@@ -151,14 +153,24 @@ async function onSubjectInput(ctx) {
 async function cbCtExist(ctx) {
   const refId = parseSuffix(ctx.callbackQuery.data, "ct_exist_");
   let subject = await dbService.getSubjectById(refId);
+  if (subject && subject.creator_id && String(subject.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+    return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
+  }
+
   let subjectName = subject?.name;
   let subjectId = subject?.id;
 
   if (!subject) {
     const testData = await dbService.getUserTest(refId);
     if (testData) {
+      if (testData.creator_id && String(testData.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+        return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
+      }
       if (testData.subject_id) {
         subject = await dbService.getSubjectById(testData.subject_id);
+        if (subject && subject.creator_id && String(subject.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+          return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
+        }
         subjectId = subject ? subject.id : testData.subject_id;
         subjectName = subject ? subject.name : testData.subject;
       } else {
@@ -559,13 +571,13 @@ async function cbFinishCreation(ctx) {
     });
   }
 
-  const botInfo = await ctx.telegram.getMe();
+  const botUsername = ctx.botInfo?.username || await getCachedBotUsername(ctx.telegram, ctx);
   const firstTestId = testIds[0];
   const shareSubjectId = data.subject_id || firstTestId;
 
-  const testShareUrl = buildShareLink(botInfo.username, 't', firstTestId);
-  const subjShareUrl = buildShareLink(botInfo.username, 's', shareSubjectId);
-  const groupSubjShareUrl = buildShareLink(botInfo.username, 's', shareSubjectId, true);
+  const testShareUrl = buildShareLink(botUsername, 't', firstTestId);
+  const subjShareUrl = buildShareLink(botUsername, 's', shareSubjectId);
+  const groupSubjShareUrl = buildShareLink(botUsername, 's', shareSubjectId, true);
 
   const chunkMsg =
     testIds.length > 1
@@ -694,7 +706,6 @@ async function cbMyTests(ctx) {
 }
 
 async function cbManageSubj(ctx) {
-  await ctx.answerCbQuery().catch(() => {});
   const rawSuffix = parseSuffix(ctx.callbackQuery.data, "manage_subj_");
   const parts = rawSuffix.split("_");
   const refId = parts[0];
@@ -706,15 +717,21 @@ async function cbManageSubj(ctx) {
   let subjTests = [];
 
   if (subject) {
+    if (String(subject.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+      return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
+    }
     subjTests = await dbService.getSubjectBlocks(subject.id);
   } else {
     const testData = await dbService.getUserTest(cleanTestRef);
     if (!testData) return;
-    if (String(testData.creator_id) !== String(ctx.from?.id)) {
-      return ctx.answerCbQuery("⛔ Sizda bu fanni boshqarish huquqi yo'q!", { show_alert: true }).catch(() => {});
+    if (String(testData.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+      return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
     }
     if (testData.subject_id) {
       subject = await dbService.getSubjectById(testData.subject_id);
+      if (subject && String(subject.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+        return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
+      }
       subjTests = await dbService.getSubjectBlocks(testData.subject_id);
     } else {
       const tests = await dbService.getUserCreatedTests(ctx.from.id);
@@ -722,10 +739,11 @@ async function cbManageSubj(ctx) {
       subject = { id: refId, name: testData.subject };
     }
   }
+  await ctx.answerCbQuery().catch(() => {});
 
   const subjectId = subject?.id || refId;
   const subjectName = subject?.name || 'Fan';
-  const botInfo = await ctx.telegram.getMe();
+  const botUsername = ctx.botInfo?.username || await getCachedBotUsername(ctx.telegram, ctx);
 
   const PAGE_SIZE = 10;
   const totalPages = Math.ceil((subjTests || []).length / PAGE_SIZE) || 1;
@@ -751,8 +769,8 @@ async function cbManageSubj(ctx) {
     buttons.push(navRow);
   }
 
-  const subjShareUrl = buildShareLink(botInfo.username, 's', subjectId);
-  const groupSubjShareUrl = buildShareLink(botInfo.username, 's', subjectId, true);
+  const subjShareUrl = buildShareLink(botUsername, 's', subjectId);
+  const groupSubjShareUrl = buildShareLink(botUsername, 's', subjectId, true);
 
   buttons.push([
     Markup.button.url(
@@ -774,14 +792,17 @@ async function cbManageSubj(ctx) {
 
 async function cbManageTest(ctx) {
   clearState(ctx);
-  await ctx.answerCbQuery().catch(() => {});
   const testId = parseSuffix(ctx.callbackQuery.data, "manage_test_");
   const testData = await dbService.getUserTest(testId);
   if (!testData) return;
-  const botInfo = await ctx.telegram.getMe();
+  if (String(testData.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+    return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
+  }
+  await ctx.answerCbQuery().catch(() => {});
+  const botUsername = ctx.botInfo?.username || await getCachedBotUsername(ctx.telegram, ctx);
 
-  const testShareUrl = buildShareLink(botInfo.username, 't', testId);
-  const groupTestShareUrl = buildShareLink(botInfo.username, 't', testId, true);
+  const testShareUrl = buildShareLink(botUsername, 't', testId);
+  const groupTestShareUrl = buildShareLink(botUsername, 't', testId, true);
 
   await safeEdit(
     ctx,
@@ -808,8 +829,15 @@ async function cbManageTest(ctx) {
 }
 
 async function cbDeleteTest(ctx) {
-  await ctx.answerCbQuery().catch(() => {});
   const testId = parseSuffix(ctx.callbackQuery.data, "delete_test_");
+  const testData = await dbService.getUserTest(testId);
+  if (!testData) {
+    return ctx.answerCbQuery("❌ Test topilmadi", { show_alert: true }).catch(() => {});
+  }
+  if (String(testData.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+    return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
+  }
+  await ctx.answerCbQuery().catch(() => {});
   await safeEdit(
     ctx,
     `⚠️ <b>Ishonchingiz komilmi?</b>\n⛔ Bu amalni qaytarib bo'lmaydi!`,
@@ -821,12 +849,20 @@ async function cbDeleteTest(ctx) {
 }
 
 async function cbConfirmDelete(ctx) {
-  await ctx.answerCbQuery().catch(() => {});
   const testId = parseSuffix(ctx.callbackQuery.data, "confirm_delete_");
-  await dbService.deleteUserTest(testId, ctx.from.id);
+  const testData = await dbService.getUserTest(testId);
+  if (!testData) {
+    return ctx.answerCbQuery("❌ Test topilmadi", { show_alert: true }).catch(() => {});
+  }
+  if (String(testData.creator_id) !== String(ctx.from?.id) && !isAdmin(ctx.from?.id)) {
+    return ctx.answerCbQuery("⛔ Ruxsat yo'q!", { show_alert: true }).catch(() => {});
+  }
+  await ctx.answerCbQuery().catch(() => {});
+  const deleted = await dbService.deleteUserTest(testId, testData.creator_id);
+  const statusText = deleted ? "✅ O'chirildi." : "❌ Testni o'chirishda xatolik yuz berdi.";
   await safeEdit(
     ctx,
-    "✅ O'chirildi.",
+    statusText,
     Markup.inlineKeyboard([
       [Markup.button.callback("📂 Mening Testlarim", "my_tests")],
     ]),

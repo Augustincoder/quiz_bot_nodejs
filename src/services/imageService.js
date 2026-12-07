@@ -3,17 +3,23 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const sharp = require('sharp');
 const rustBridge = require('./rustBridge');
 
-// Disable internal libvips cache and concurrency to prevent memory leaks/buildup
-sharp.cache(false);
-sharp.concurrency(1);
+let _sharp = null;
+function getSharp() {
+  if (!_sharp) {
+    _sharp = require('sharp');
+    // Disable internal libvips cache and concurrency to prevent memory leaks/buildup
+    _sharp.cache(false);
+    _sharp.concurrency(1);
+  }
+  return _sharp;
+}
 
-// Concurrency Semaphore (Bug 28 fix): limits parallel Sharp rendering to 2 concurrent jobs
+// Concurrency Semaphore (Bug 28 fix): limits parallel rendering to 1 concurrent job in 512MB RAM
 // Prevents C++ native off-heap memory spikes and container OOM kills (SIGKILL 137)
 class RenderSemaphore {
-  constructor(maxConcurrency = 2, maxQueueSize = 50, timeoutMs = 15000) {
+  constructor(maxConcurrency = 1, maxQueueSize = 50, timeoutMs = 15000) {
     this.maxConcurrency = maxConcurrency;
     this.maxQueueSize = maxQueueSize;
     this.timeoutMs = timeoutMs;
@@ -68,7 +74,7 @@ class RenderSemaphore {
   }
 }
 
-const renderSemaphore = new RenderSemaphore(2);
+const renderSemaphore = new RenderSemaphore(1);
 
 // Sync bundled fonts to ~/.fonts for fontconfig/librsvg detection
 try {
@@ -96,11 +102,8 @@ const HDR_H   = 124;
 const CELL_H  = 220;
 const MARGIN  = 9;
 
-const TIMES = [
-  '08:00–09:20', '09:30–10:50', '11:00–12:20', '13:00–14:20',
-  '14:30–15:50', '16:00–17:20', '17:30–18:50', '19:00–20:20',
-];
-const DAY_NAMES = ['Dush', 'Sesh', 'Chor', 'Pay', 'Juma', 'Shan'];
+const TIMES = Object.values(require('../config/constants').PERIOD_TIMES).map(t => `${t.start}–${t.end}`);
+const DAY_NAMES = require('../config/constants').DAY_SHORT_NAMES;
 
 // ─── Text Processing Helpers ─────────────────────────────────────────────────
 function escapeXml(unsafe) {
@@ -187,45 +190,12 @@ function wrapSubjectText(text, cardW) {
   return { lines, fSize };
 }
 
-// Load raw groups from groups.json lazily for exact naming
-let rawGroupsMap = null;
-
-function getRawGroupsMap() {
-  if (rawGroupsMap !== null) {
-    return rawGroupsMap;
-  }
-  rawGroupsMap = new Map();
-  try {
-    const groupsPath = path.join(__dirname, '../data/groups.json');
-    if (fs.existsSync(groupsPath)) {
-      const arr = JSON.parse(fs.readFileSync(groupsPath, 'utf8'));
-      for (const g of arr) {
-        if (typeof g === 'string' && g.trim()) {
-          const norm = g.toUpperCase().replace(/[^A-Z0-9]/g, '');
-          if (norm && !rawGroupsMap.has(norm)) {
-            rawGroupsMap.set(norm, g.trim());
-          }
-        }
-      }
-    }
-  } catch {
-    // Silent fallback
-  }
-  return rawGroupsMap;
-}
+const { getCanonicalGroupName } = require('./edupage/groupNormalizer');
 
 function resolveRawGroupName(name) {
   if (!name) return '';
-  try {
-    const edupageService = require('./edupageService');
-    const canonical = edupageService.getCanonicalGroupName(name);
-    if (canonical) return canonical;
-  } catch {}
-  const norm = name.toString().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  const groupsMap = getRawGroupsMap();
-  if (groupsMap.has(norm)) {
-    return groupsMap.get(norm);
-  }
+  const canonical = getCanonicalGroupName(name);
+  if (canonical) return canonical;
   return name.toString().trim();
 }
 
@@ -1521,7 +1491,8 @@ async function generateScheduleImage(className, schedule, themeName = 'dark', op
   return renderSemaphore.run(async () => {
     let inputBuf = Buffer.from(svgString);
     try {
-      const outputBuffer = await sharp(inputBuf)
+      const sharpLib = getSharp();
+      const outputBuffer = await sharpLib(inputBuf)
         .png({
           compressionLevel: 4,
           effort: 1,

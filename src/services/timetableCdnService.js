@@ -1,7 +1,5 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
 const logger = require('../core/logger');
 const { TIMETABLE_STORAGE_CHANNEL_ID } = require('../config/config');
 const { escapeHtml } = require('../core/utils');
@@ -346,14 +344,8 @@ async function prewarmAllTimetables(telegram, options = {}) {
         broadcastUsers.map((u) => (u.class_name || '').trim()).filter(Boolean)
       );
 
-      // 2. Gather all groups from groups.json (non-blocking async read)
-      let allGroups = [];
-      try {
-        const rawJson = await fs.promises.readFile(path.join(__dirname, '../data/groups.json'), 'utf8');
-        allGroups = JSON.parse(rawJson);
-      } catch (e) {
-        logger.error('Failed to read groups.json for pre-warm', { error: e.message });
-      }
+      // 2. Gather all canonical groups from shared groupNormalizer registry
+      const allGroups = edupageService.getAllCanonicalGroups();
 
       // 3. Build prioritized queue: Active groups first, then remaining groups
       const prioritizedQueue = [];

@@ -17,6 +17,7 @@ const sections = [
     title: '2. Konfiguratsiya va Tizim Magzi (Core Infrastructure & Engine)',
     files: [
       'src/config/config.js',
+      'src/config/constants.js',
       'src/lib/postgres.js',
       'src/core/bot.js',
       'src/core/circuitBreaker.js',
@@ -26,6 +27,7 @@ const sections = [
       'src/core/pendingStore.js',
       'src/core/questionUtils.js',
       'src/core/rateLimiter.js',
+      'src/core/smartQuestionParser.js',
       'src/core/storage.js',
       'src/core/utils.js',
     ],
@@ -57,7 +59,10 @@ const sections = [
       'src/services/featureFlagService.js',
       'src/services/imageService.js',
       'src/services/redisService.js',
+      'src/services/rustBridge.js',
       'src/services/scheduleService.js',
+      'src/services/scheduleDiffService.js',
+      'src/services/smartScheduleDispatcher.js',
       'src/services/scheduleWatcherService.js',
       'src/services/sessionService.js',
       'src/services/shareService.js',
@@ -91,6 +96,10 @@ const sections = [
       'src/handlers/shelfHandlers.js',
       'src/handlers/statsHandlers.js',
       'src/handlers/adminHandlers.js',
+      'src/handlers/admin/adminShared.js',
+      'src/handlers/admin/adminDashboardUsers.js',
+      'src/handlers/admin/adminBroadcast.js',
+      'src/handlers/admin/adminContentTimetable.js',
       'src/handlers/contactAdmin.js',
     ],
   },
@@ -99,6 +108,7 @@ const sections = [
     files: [
       'src/jobs/queues.js',
       'src/jobs/workers.js',
+      'src/workers/timetableIndexWorker.js',
     ],
   },
   {
@@ -120,6 +130,22 @@ const sections = [
       'src/widgets/views/podiumWidget.html',
       'src/widgets/views/inlineDocxHealer.html',
       'src/widgets/views/inlineFlashcard.html',
+    ],
+  },
+  {
+    title: '9. Rust NAPI-RS Native Core (Hybrid Indexer, Differ & Renderer)',
+    files: [
+      'rust-core/package.json',
+      'rust-core/Cargo.toml',
+      'rust-core/build.rs',
+      'rust-core/src/lib.rs',
+      'rust-core/src/models.rs',
+      'rust-core/src/normalizer.rs',
+      'rust-core/src/indexer.rs',
+      'rust-core/src/differ.rs',
+      'rust-core/src/renderer/mod.rs',
+      'rust-core/src/renderer/layout.rs',
+      'rust-core/src/renderer/palettes.rs',
     ],
   },
 ];
@@ -166,7 +192,7 @@ Jami Kod Qatorlari: ${totalLines.toLocaleString('uz-UZ')} qator
 Hajmi: ${totalMb} MB (${totalBytes.toLocaleString('uz-UZ')} bayt)
 Yaratilgan vaqt: ${isoTimestamp}
 Qamrov: FAQAT dasturning real ishlashida qatnashadigan asosiy runtime kodlar
-        (Asosiy kirish, Engine, Validatsiya, Servislar, Handlerlar, Navbatlar, Soketlar, WebApp Vidjetlar)
+        (Asosiy kirish, Engine, Validatsiya, Servislar, Handlerlar, Navbatlar, Soketlar, WebApp Vidjetlar, Rust Native Core)
 Chetlashtirilgan: Testlar (test_*.js), statik json (groups.json), sql migratsiyalar, docker/git configlar, loglar
 ================================================================================
 

@@ -95,7 +95,7 @@ async function runAuditFixesTests() {
   // ========================================================
   console.log('\n--- Test 3: adminHandlers Cache Size Bounding ---');
   const adminHandlers = require('../src/handlers/adminHandlers');
-  const adminSource = require('fs').readFileSync('src/handlers/adminHandlers.js', 'utf8');
+  const adminSource = require('fs').readFileSync('src/handlers/admin/adminShared.js', 'utf8');
   assert(adminSource.includes('MAX_ADMIN_CACHE_SIZE = 500'), 'Must define MAX_ADMIN_CACHE_SIZE');
   assert(adminSource.includes('oldestKey !== undefined) _cache.delete(oldestKey)'), 'Must evict oldest key');
   console.log('  ✅ [PASS] 3.1: adminHandlers _cache limits maximum items and evicts oldest');

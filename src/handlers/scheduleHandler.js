@@ -6,6 +6,7 @@ const scheduleService = require('../services/scheduleService');
 const edupageService = require('../services/edupageService');
 const { getTimetableInlineKeyboard } = require('../keyboards/keyboards');
 const { TTLMap, escapeHtml, safeAnswerCb, safeEdit, clearState, getTashkentDate, getTashkentDayOfWeek, safeCallbackData } = require('../core/utils');
+const { DAY_SHORT_NAMES } = require('../config/constants');
 const logger = require('../core/logger');
 
 const roomsPaginationCache = new TTLMap(5 * 60 * 1000, 200); // 5-minute TTL, max 200 slots
@@ -13,8 +14,6 @@ const roomsPaginationCache = new TTLMap(5 * 60 * 1000, 200); // 5-minute TTL, ma
 // User-level concurrency control & debounce guards (TTL-bounded to auto-expire stale locks without wiping active ones)
 const activeThemeSwitches = new TTLMap(2 * 60 * 1000, 500);
 const activeHaftaRequests = new TTLMap(2 * 60 * 1000, 500);
-
-const DAY_SHORT_NAMES = ['Dush', 'Sesh', 'Chor', 'Pay', 'Juma', 'Shan'];
 
 const PARA_KB = Markup.inlineKeyboard([
   [

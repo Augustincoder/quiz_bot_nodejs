@@ -5,7 +5,7 @@ const { resolveShareParam } = require('../services/shareService');
 const { getMainKeyboard } = require('../keyboards/keyboards');
 const sessionService = require('../services/sessionService');
 const {
-  userNameCache, resetUserFlows, safeEdit, safeAnswerCb, backToMainKb, escapeHtml,
+  userNameCache, resetUserFlows, safeEdit, safeAnswerCb, backToMainKb, escapeHtml, getCachedBotUsername,
 } = require('../core/utils');
 
 async function cmdStart(ctx) {
@@ -14,7 +14,7 @@ async function cmdStart(ctx) {
 
   // ─── GURUHLAR UCHUN TOZA INTERFEYS VA KUTISH ZALI ────────────
   if (ctx.chat.type !== 'private') {
-    const botInfo = await ctx.telegram.getMe();
+    const botUsername = ctx.botInfo?.username || await getCachedBotUsername(ctx.telegram, ctx);
     const args = (ctx.message.text || '').trim().split(/\s+/);
 
     // Agar deeplink orqali guruhga qo'shilsa (startgroup=t_...)
@@ -31,7 +31,7 @@ async function cmdStart(ctx) {
       {
         parse_mode: 'HTML',
         reply_markup: {
-          inline_keyboard: [[{ text: "🤖 Shaxsiy chatga o'tish", url: `https://t.me/${botInfo.username}` }]]
+          inline_keyboard: [[{ text: "🤖 Shaxsiy chatga o'tish", url: `https://t.me/${botUsername}` }]]
         }
       }
     );
@@ -247,7 +247,6 @@ function register(bot) {
   bot.command('menu', cmdMenu);
   bot.hears('🔙 Asosiy menyu', cmdBackToMainReply);
   bot.action('back_to_main', cbBackToMain);
-  bot.action('ignore', ctx => safeAnswerCb(ctx));
 }
 
 module.exports = { register, cmdStart, cbStart: cmdStart };

@@ -9,21 +9,17 @@ if (typeof dns.setDefaultResultOrder === "function") {
 }
 
 
-// Enforce libvips/sharp limits to stay safely within Render 512MB RAM
-const sharp = require("sharp");
-sharp.cache(false);
-sharp.concurrency(1);
-
 const { Telegraf } = require("telegraf");
 const express = require("express");
 const http = require("http");
+const crypto = require("crypto");
 const cors = require("cors");
 const Sentry = require("@sentry/node");
 
 const logger = require("./src/core/logger");
 const cron = require("node-cron");
 const redisConnection = require("./src/services/redisService");
-const { broadcastQueue, quizTimerQueue } = require("./src/jobs/queues");
+const { broadcastQueue, quizTimerQueue, sharedQueueConn } = require("./src/jobs/queues");
 const initWorkers = require("./src/jobs/workers");
 const { loadAllTests, syncUserNames } = require("./src/core/loader");
 const scheduleService = require("./src/services/scheduleService");
@@ -31,9 +27,9 @@ const edupageService = require("./src/services/edupageService");
 const scheduleWatcher = require("./src/services/scheduleWatcherService");
 const watchdogService = require("./src/services/watchdogService");
 const rustBridge = require("./src/services/rustBridge");
-const { BOT_TOKEN } = require("./src/config/config");
+const { BOT_TOKEN, APP_URL } = require("./src/config/config");
 const dbService = require("./src/services/dbService");
-const { getState, States, isAdmin, clearState, resetUserFlows, getTashkentDayOfWeek, isMainMenuButton } = require("./src/core/utils");
+const { getState, States, isAdmin, clearState, resetUserFlows, getTashkentDayOfWeek, isMainMenuButton, setCachedBotUsername } = require("./src/core/utils");
 const { rateLimiterMiddleware } = require("./src/core/rateLimiter");
 const { initSocket } = require("./src/socket");
 
@@ -61,12 +57,14 @@ process.on("unhandledRejection", async (reason) => {
 });
 
 process.on("uncaughtException", async (err) => {
+  const hardExitTimer = setTimeout(() => process.exit(1), 3000);
+  hardExitTimer.unref();
   logger.error("Uncaught Exception:", err);
   try {
     await errorReporter.report(err, { source: "uncaughtException" });
   } catch {}
   Sentry.captureException(err);
-  await Sentry.flush(2000);
+  await Sentry.flush(2000).catch(() => {});
   process.exit(1);
 });
 
@@ -79,7 +77,7 @@ const telegramAgent = new https.Agent({
   timeout: 30000,
 });
 const bot = new Telegraf(BOT_TOKEN, {
-  telegram: { agent: telegramAgent },
+  telegram: { agent: telegramAgent, webhookReply: false },
 });
 scheduleWatcher.setBotInstance(bot);
 let _workers = null;
@@ -341,18 +339,7 @@ bot.catch((err, ctx) => {
 // ═══ REGISTER HANDLERS ═══════════════════════════════════════
 Object.values(handlers).forEach(h => h.register && h.register(bot));
 bot.action("noop", (ctx) => ctx.answerCbQuery().catch(() => {}));
-
-bot.command("start", (ctx) => (handlers.start.cbStart || handlers.start.cmdStart)(ctx));
-bot.command("profile", (ctx) => handlers.profile.cbProfile(ctx));
-bot.command("schedule", (ctx) => (handlers.schedule.cbSchedule || handlers.schedule.cmdTimetable)(ctx));
-bot.command(["settings", "sozlamalar"], (ctx) => (handlers.schedule.cbNotifySettings || handlers.schedule.cbSettings)(ctx));
-bot.command(["donate", "donat"], (ctx) => handlers.donate.cbDonateMenu(ctx));
-
-// ─── Feature Flags & Rollout Governance ─────────────────────
-bot.command("flags", (ctx) => handlers.featureFlags.cbFlagsDashboard(ctx));
-bot.command("beta_add", (ctx) => handlers.featureFlags.cmdBetaAdd(ctx));
-bot.command("beta_remove", (ctx) => handlers.featureFlags.cmdBetaRemove(ctx));
-bot.command("beta_list", (ctx) => handlers.featureFlags.cmdBetaList(ctx));
+bot.action("ignore", (ctx) => ctx.answerCbQuery().catch(() => {}));
 
 bot.command("testcron_bugun", async (ctx) => {
   if (!isAdmin(ctx.from?.id)) return ctx.reply("⛔ Faqat bot adminlari uchun!");
@@ -717,7 +704,7 @@ async function gracefulShutdown(signal) {
       timetableCdnService.stopPrewarmWorker();
     } catch {}
     _cronJobs.forEach((job) => job?.stop());
-    bot.stop(signal);
+    try { bot.stop(signal); } catch {}
 
     if (_httpServer) {
       await new Promise(r => _httpServer.close(r)).catch(() => {});
@@ -736,6 +723,9 @@ async function gracefulShutdown(signal) {
     await Promise.allSettled([
       broadcastQueue.close(),
       quizTimerQueue.close(),
+      sharedQueueConn?.quit?.(),
+      _workers?.broadcastWorkerConn?.quit?.(),
+      _workers?.quizTimerWorkerConn?.quit?.(),
     ]);
 
     await Sentry.flush(3000);
@@ -899,11 +889,24 @@ async function main() {
 
   const corsOrigin = process.env.FRONTEND_URL || (process.env.NODE_ENV === "production" ? false : "*");
   app.use(cors({ origin: corsOrigin }));
-  app.use(express.json({ limit: "2mb" }));
+
+  const useWebhook = process.env.USE_WEBHOOK === "true" && typeof APP_URL === "string" && /^https:\/\/.+/i.test(APP_URL.trim());
+  const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET ||
+    crypto.createHmac("sha256", "wh_v1").update(BOT_TOKEN).digest("hex").slice(0, 32);
+
+  if (useWebhook) {
+    app.use(bot.webhookCallback("/tg-webhook", { secretToken: WEBHOOK_SECRET }));
+  }
+
+  const defaultJsonParser = express.json({ limit: "2mb" });
+  app.use((req, res, next) => {
+    if (req.path === "/api/admin/timetable/upload") return next();
+    return defaultJsonParser(req, res, next);
+  });
   app.use("/api/admin", adminRouter);
   app.use("/widget", widgetRouter);
   app.get("/", (_, res) => res.send("Bot 100% aktiv va ishlab turibdi! 🚀"));
-  app.get("/health", (_, res) => res.status(200).json({ status: "ok", uptime: Math.floor(process.uptime()), memory: process.memoryUsage().rss, rustCore: rustBridge.isAvailable() }));
+  app.get("/health", (_, res) => res.status(200).json({ status: "ok" }));
 
   // Express Global Error Handler
   app.use((err, req, res, next) => {
@@ -920,9 +923,39 @@ async function main() {
     logger.info("🦀 Rust NAPI-RS native core status", rustBridge.getStatus());
   });
 
-  await bot.telegram.deleteWebhook({ drop_pending_updates: true });
-  await bot.launch();
-  logger.info("🤖 Bot successfully launched");
+  // Cache bot identity once at startup to eliminate redundant network getMe() calls
+  try {
+    const me = await bot.telegram.getMe();
+    if (me) {
+      bot.botInfo = me;
+      setCachedBotUsername(me.username);
+    }
+  } catch (err) {
+    logger.warn("Startup getMe() deferred:", { error: err.message });
+  }
+
+  if (useWebhook) {
+    const webhookUrl = `${APP_URL.trim().replace(/\/+$/, "")}/tg-webhook`;
+    await bot.telegram.setWebhook(webhookUrl, {
+      secret_token: WEBHOOK_SECRET,
+      drop_pending_updates: false,
+      allowed_updates: [
+        "message",
+        "callback_query",
+        "poll",
+        "poll_answer",
+        "widget_query",
+        "shared_widget_query",
+        "my_chat_member",
+        "chat_member",
+      ],
+    });
+    logger.info("🤖 Bot successfully launched in WEBHOOK mode", { webhookUrl });
+  } else {
+    await bot.telegram.deleteWebhook({ drop_pending_updates: false });
+    await bot.launch({ dropPendingUpdates: false });
+    logger.info("🤖 Bot successfully launched in POLLING mode");
+  }
 }
 
 main().catch((err) => {

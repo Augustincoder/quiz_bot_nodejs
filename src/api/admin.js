@@ -5,6 +5,7 @@ const { URLSearchParams } = require('url');
 const { z } = require('zod');
 const { isPostgresAvailable, query: pgQuery, withTransaction } = require('../lib/postgres');
 const { isAdmin, TTLMap } = require('../core/utils');
+const { RATE_LIMIT_LUA } = require('../core/rateLimiter');
 const { validateTelegramInitData } = require('../socket/auth');
 const crypto = require('crypto');
 const logger = require('../core/logger');
@@ -20,9 +21,13 @@ async function adminRateLimiter(req, res, next) {
     const redis = require('../services/redisService');
     if (redis && typeof redis.incr === 'function') {
       const key = `rl:admin:ip:${ip}`;
-      current = await redis.incr(key);
-      if (current === 1) {
-        await redis.pexpire(key, 60000);
+      if (!redis.isDummy && typeof redis.eval === 'function') {
+        current = Number(await redis.eval(RATE_LIMIT_LUA, 1, key, 60000)) || 1;
+      } else {
+        current = await redis.incr(key);
+        if (current === 1) {
+          await redis.pexpire(key, 60000);
+        }
       }
     } else {
       throw new Error('Redis offline');
@@ -66,8 +71,8 @@ function adminAuthMiddleware(req, res, next) {
     }
   }
 
-  // 2. Telegram WebApp initData authentication
-  const initData = req.headers['x-telegram-init-data'] || req.query.initData;
+  // 2. Telegram WebApp initData authentication (header-only; never accept query param tokens)
+  const initData = req.headers['x-telegram-init-data'];
   if (initData && validateTelegramInitData(initData)) {
     try {
       const urlParams = new URLSearchParams(initData);
@@ -258,8 +263,9 @@ router.get('/users', async (req, res) => {
     const limit = Math.min(1000, Math.max(1, parseInt(req.query.limit, 10) || 100));
 
     if (req.query.all === 'true') {
-      const allUsers = await dbService.getAllUsers();
-      return res.json({ success: true, count: allUsers.length, users: allUsers });
+      const MAX_ALL_USERS = 5000;
+      const allUsers = await dbService.getAllUsers({ limit: MAX_ALL_USERS, offset: page * MAX_ALL_USERS });
+      return res.json({ success: true, count: allUsers.length, limit: MAX_ALL_USERS, users: allUsers });
     }
 
     const { users, total } = await dbService.getUsersPaginated(page, limit);
@@ -293,7 +299,7 @@ router.get('/official-tests', async (req, res) => {
 /**
  * Ingest fresh timetable JSON directly via Admin API
  */
-router.post('/timetable/upload', express.json({ limit: '30mb' }), async (req, res) => {
+router.post('/timetable/upload', express.json({ limit: '12mb', inflate: true }), async (req, res) => {
   try {
     const payload = req.body;
     if (!payload) {
@@ -336,6 +342,65 @@ router.post('/timetable/test', async (req, res) => {
   const edupageService = require('../services/edupageService');
   const results = await edupageService.testTransports();
   return res.status(200).json(results);
+});
+
+/**
+ * Full runtime diagnostics (memory, PostgreSQL pool, Redis, BullMQ, Rust Core)
+ */
+router.get('/diagnostics', async (req, res) => {
+  try {
+    const mem = process.memoryUsage();
+    const { pool, postgresBreaker } = require('../lib/postgres');
+    const redisConnection = require('../services/redisService');
+    const rustBridge = require('../services/rustBridge');
+    const { broadcastQueue, quizTimerQueue } = require('../jobs/queues');
+
+    let broadcastCounts = null;
+    let quizTimerCounts = null;
+    try {
+      if (broadcastQueue && !broadcastQueue.isDummy && typeof broadcastQueue.getJobCounts === 'function') {
+        broadcastCounts = await broadcastQueue.getJobCounts();
+      }
+      if (quizTimerQueue && !quizTimerQueue.isDummy && typeof quizTimerQueue.getJobCounts === 'function') {
+        quizTimerCounts = await quizTimerQueue.getJobCounts();
+      }
+    } catch {}
+
+    return res.status(200).json({
+      status: 'ok',
+      uptimeSec: Math.floor(process.uptime()),
+      memory: {
+        rss: mem.rss,
+        heapTotal: mem.heapTotal,
+        heapUsed: mem.heapUsed,
+        external: mem.external,
+        rssMB: Number((mem.rss / (1024 * 1024)).toFixed(2)),
+        heapUsedMB: Number((mem.heapUsed / (1024 * 1024)).toFixed(2)),
+        externalMB: Number((mem.external / (1024 * 1024)).toFixed(2)),
+      },
+      postgres: {
+        available: isPostgresAvailable(),
+        breaker: postgresBreaker?.getState ? postgresBreaker.getState() : null,
+        pool: pool ? {
+          totalCount: pool.totalCount,
+          idleCount: pool.idleCount,
+          waitingCount: pool.waitingCount,
+        } : null,
+      },
+      redis: {
+        isDummy: Boolean(redisConnection?.isDummy),
+        status: redisConnection?.isDummy ? 'dummy' : (redisConnection?.status || 'unknown'),
+      },
+      bullmq: {
+        broadcastQueue: broadcastCounts,
+        quizTimerQueue: quizTimerCounts,
+      },
+      rustCore: rustBridge.getStatus(),
+    });
+  } catch (err) {
+    logger.error('Admin diagnostics error:', { error: err.message });
+    return res.status(500).json({ error: 'Diagnostics error' });
+  }
 });
 
 module.exports = router;

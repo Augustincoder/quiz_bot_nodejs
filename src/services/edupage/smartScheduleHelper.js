@@ -1,28 +1,25 @@
 'use strict';
 
 const { parseRoomLocation } = require('./groupNormalizer');
+const { PERIOD_TIMINGS } = require('../../config/constants');
+
+const TASHKENT_OFFSET_MS = 5 * 60 * 60 * 1000;
 
 /**
- * Standard university period timings with start, end, and 5-min pre-end bell minutes
- */
-const PERIOD_TIMINGS = {
-  1: { num: 1, start: '08:00', end: '09:20', startMins: 480, endMins: 560, bell5MinBeforeEnd: 555 },
-  2: { num: 2, start: '09:30', end: '10:50', startMins: 570, endMins: 650, bell5MinBeforeEnd: 645 },
-  3: { num: 3, start: '11:00', end: '12:20', startMins: 660, endMins: 740, bell5MinBeforeEnd: 735 },
-  4: { num: 4, start: '13:00', end: '14:20', startMins: 780, endMins: 860, bell5MinBeforeEnd: 855 },
-  5: { num: 5, start: '14:30', end: '15:50', startMins: 870, endMins: 950, bell5MinBeforeEnd: 945 },
-  6: { num: 6, start: '16:00', end: '17:20', startMins: 960, endMins: 1040, bell5MinBeforeEnd: 1035 },
-  7: { num: 7, start: '17:30', end: '18:50', startMins: 1050, endMins: 1130, bell5MinBeforeEnd: 1125 },
-  8: { num: 8, start: '19:00', end: '20:20', startMins: 1140, endMins: 1220, bell5MinBeforeEnd: 1215 },
-};
-
-/**
- * Returns current Date in Asia/Tashkent (+05:00) timezone safely
+ * Returns current Date in Asia/Tashkent (+05:00) timezone using pure UTC+5 arithmetic (no DST in Uzbekistan).
  */
 function getTashkentNow(customDate = null) {
   const base = customDate instanceof Date ? customDate : (customDate ? new Date(customDate) : new Date());
-  const tzStr = base.toLocaleString('en-US', { timeZone: 'Asia/Tashkent' });
-  return new Date(tzStr);
+  const shifted = new Date(base.getTime() + TASHKENT_OFFSET_MS);
+  return new Date(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate(),
+    shifted.getUTCHours(),
+    shifted.getUTCMinutes(),
+    shifted.getUTCSeconds(),
+    shifted.getUTCMilliseconds()
+  );
 }
 
 /**

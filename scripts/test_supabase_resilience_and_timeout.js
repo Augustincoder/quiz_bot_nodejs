@@ -82,7 +82,7 @@ async function runTests() {
   console.log('6. Testing Telegraf https.Agent keepAlive configuration in index.js');
   const indexSrc = fs.readFileSync(path.join(__dirname, '../index.js'), 'utf8');
   assert(indexSrc.includes('keepAlive: true'), 'Telegraf agent must have keepAlive: true');
-  assert(indexSrc.includes('telegram: { agent: telegramAgent }'), 'Telegraf must be initialized with custom agent');
+  assert(/telegram\s*:\s*\{[^}]*agent\s*:\s*telegramAgent/s.test(indexSrc), 'Telegraf must be initialized with custom agent');
   console.log('  ✅ Passed: Telegraf agent keep-alive configured to prevent socket drop ECONNRESET.\n');
 
   // ─── 7. Test User-Facing Maintenance Messages during DB Outages ───

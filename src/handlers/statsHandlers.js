@@ -209,7 +209,6 @@ function register(bot) {
   bot.action("stats_menu", cbStatsMenu);
   bot.action("stats_leaderboard", cbLeaderboard);
   bot.action(/^stats_history/, cbHistoryPage);
-  bot.action("ignore", (ctx) => safeAnswerCb(ctx));
 }
 
 module.exports = { register, cbStatsMenu, cbLeaderboard, cbHistoryPage };

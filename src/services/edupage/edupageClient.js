@@ -330,9 +330,10 @@ function canAttemptEduPageNetwork() {
 }
 
 /**
- * Executes an HTTP POST request to EduPage with gzip/deflate decoding and cookie injection
+ * Executes an HTTP POST request to EduPage and returns the decompressed UTF-8 Buffer
+ * without parsing JSON on the main V8 heap (zero-copy pipeline for large 8.2MB payloads).
  */
-async function httpPost(endpoint, body, timeoutMs = 20000, options = {}) {
+async function httpPostBuffer(endpoint, body, timeoutMs = 20000, options = {}) {
   const fullUrlStr = resolveBaseUrl(endpoint);
   let parsedUrl;
   try {
@@ -395,22 +396,14 @@ async function httpPost(endpoint, body, timeoutMs = 20000, options = {}) {
             decodedBuf = await inflateAsync(buffer);
           }
 
-          const rawText = decodedBuf.toString('utf8');
           if (res.statusCode < 200 || res.statusCode >= 300) {
             const err = new Error(`EduPage HTTP error: status ${res.statusCode}`);
             err.statusCode = res.statusCode;
-            err.bodySnippet = rawText.slice(0, 300);
+            err.bodySnippet = decodedBuf.subarray(0, 300).toString('utf8');
             return reject(err);
           }
 
-          try {
-            const parsed = JSON.parse(rawText);
-            resolve(parsed);
-          } catch (jsonErr) {
-            const parseErr = new Error(`EduPage response JSON parse failed: ${jsonErr.message}`);
-            parseErr.rawSnippet = rawText.slice(0, 300);
-            reject(parseErr);
-          }
+          resolve(decodedBuf);
         } catch (decompErr) {
           reject(new Error(`Failed decompressing EduPage stream: ${decompErr.message}`));
         }
@@ -434,6 +427,21 @@ async function httpPost(endpoint, body, timeoutMs = 20000, options = {}) {
     req.write(postData);
     req.end();
   });
+}
+
+/**
+ * Executes an HTTP POST request to EduPage with gzip/deflate decoding and JSON parsing
+ */
+async function httpPost(endpoint, body, timeoutMs = 20000, options = {}) {
+  const decodedBuf = await httpPostBuffer(endpoint, body, timeoutMs, options);
+  const rawText = decodedBuf.toString('utf8');
+  try {
+    return JSON.parse(rawText);
+  } catch (jsonErr) {
+    const parseErr = new Error(`EduPage response JSON parse failed: ${jsonErr.message}`);
+    parseErr.rawSnippet = rawText.slice(0, 300);
+    throw parseErr;
+  }
 }
 
 /**
@@ -482,6 +490,7 @@ module.exports = {
   canAttemptEduPageNetwork,
   probeEduPageHealth,
   httpPost,
+  httpPostBuffer,
   testTransports,
   getActiveTransportName: () => activeTransportName,
   getConfiguredProxies,

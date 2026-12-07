@@ -11,21 +11,8 @@ const {
 } = require('./edupageService');
 const { generateScheduleImage } = require('./imageService');
 const { TTLMap, getTashkentDayOfWeek, getTashkentDate, timeToMinutes } = require('../core/utils');
+const { PERIOD_INTERVALS } = require('../config/constants');
 const logger = require('../core/logger');
-
-/**
- * Period boundaries in minutes from midnight (Bug 21 fix)
- */
-const PERIOD_INTERVALS = [
-  { period: 1, startMins: 8 * 60, endMins: 9 * 60 + 20 },
-  { period: 2, startMins: 9 * 60 + 30, endMins: 10 * 60 + 50 },
-  { period: 3, startMins: 11 * 60, endMins: 12 * 60 + 20 },
-  { period: 4, startMins: 13 * 60, endMins: 14 * 60 + 20 },
-  { period: 5, startMins: 14 * 60 + 30, endMins: 15 * 60 + 50 },
-  { period: 6, startMins: 16 * 60, endMins: 17 * 60 + 20 },
-  { period: 7, startMins: 17 * 60 + 30, endMins: 18 * 60 + 50 },
-  { period: 8, startMins: 19 * 60, endMins: 20 * 60 + 20 },
-];
 
 /**
  * Compares two times safely using minutes from midnight (resolves ASCII '09:10' vs '8:30' bug).
@@ -48,8 +35,8 @@ function isTimeBetween(targetTime, startTime, endTime) {
   return target >= start && target <= end;
 }
 
-// L1 in-memory cache for rendered weekly PNG images (15 minutes TTL, max 15 items ~25-30MB)
-const imageMemoryCache = new TTLMap(15 * 60 * 1000, 15);
+// L1 in-memory cache for rendered weekly PNG images (3 minutes TTL, max 3 items — Telegram CDN handles bulk caching)
+const imageMemoryCache = new TTLMap(3 * 60 * 1000, 3);
 
 // Singleflight promise map to coalesce concurrent image generations per group & theme
 const imageGenerationInflight = new Map();

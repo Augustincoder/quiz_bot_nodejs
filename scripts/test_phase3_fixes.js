@@ -29,11 +29,15 @@ async function runPhase3Tests() {
   assert.strictEqual(utils.waitingRooms, undefined, 'waitingRooms must not be exported from utils.js');
   assert.strictEqual(utils.pollChatMap, undefined, 'pollChatMap must not be exported from utils.js');
 
+  const aiRateLimiterSource = require('fs').readFileSync('src/services/aiRateLimiter.js', 'utf8');
+  assert(aiRateLimiterSource.includes('localUserLimits = new TTLMap'), 'aiRateLimiter.js must use TTLMap for localUserLimits');
+  assert(aiRateLimiterSource.includes('localAdminLimits = new TTLMap'), 'aiRateLimiter.js must use TTLMap for localAdminLimits');
+
   const aiHandlersSource = require('fs').readFileSync('src/handlers/aiHandlers.js', 'utf8');
-  assert(aiHandlersSource.includes('userRateLimit = new TTLMap'), 'aiHandlers.js must use TTLMap for userRateLimit');
+  assert(aiHandlersSource.includes('aiRateLimiter'), 'aiHandlers.js must delegate rate limiting to unified aiRateLimiter');
 
   const aiTestsSource = require('fs').readFileSync('src/handlers/aiTestsHandlers.js', 'utf8');
-  assert(aiTestsSource.includes('adminAIUsage = new TTLMap'), 'aiTestsHandlers.js must use TTLMap for adminAIUsage');
+  assert(aiTestsSource.includes('aiRateLimiter'), 'aiTestsHandlers.js must delegate admin rate limiting to unified aiRateLimiter');
   console.log('  ✅ Passed: Dead maps purged and unbounded memory leaks replaced with TTLMap');
 
   // --- Test 4: PERF-04 Optimized Question Shuffling ---
@@ -61,7 +65,7 @@ async function runPhase3Tests() {
 
   // --- Test 5: PERF-05 Admin timetable refresh safety timeout ---
   console.log('\n5. Testing PERF-05: Admin timetable refresh monitor timer unref and safety ceiling');
-  const adminSource = require('fs').readFileSync('src/handlers/adminHandlers.js', 'utf8');
+  const adminSource = require('fs').readFileSync('src/handlers/admin/adminContentTimetable.js', 'utf8');
   assert(adminSource.includes('MAX_MONITOR_DURATION_MS'), 'adminHandlers.js must define MAX_MONITOR_DURATION_MS');
   assert(adminSource.includes('interval.unref()'), 'adminHandlers.js must unref timetable monitor interval');
   console.log('  ✅ Passed: cmdRefreshAllTimetable monitor timer has unref and 15m safety timeout');

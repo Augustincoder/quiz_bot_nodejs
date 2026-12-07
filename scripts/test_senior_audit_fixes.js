@@ -467,7 +467,7 @@ assert(dbServiceSrc.includes('getUsersStatsSummaryByIds'), 'dbService must expor
 assert(dbServiceSrc.includes('isNoOp'), 'upsertTimetableCache must check isNoOp to eliminate redundant writes');
 assert(dbServiceSrc.includes("tests_completed = EXCLUDED.tests_completed"), 'updateUserStats must update only stats fields excluding shelf');
 
-const adminHandlersSrc = fs.readFileSync(require.resolve('../src/handlers/adminHandlers'), 'utf8');
+const adminHandlersSrc = fs.readFileSync(require.resolve('../src/handlers/admin/adminDashboardUsers'), 'utf8');
 assert(adminHandlersSrc.includes('getUsersStatsSummaryByIds'), 'adminHandlers must use getUsersStatsSummaryByIds in cbAdminUsersList');
 
 const postgresSrc = fs.readFileSync(require.resolve('../src/lib/postgres'), 'utf8');

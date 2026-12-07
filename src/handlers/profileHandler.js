@@ -5,21 +5,8 @@ const dbService = require('../services/dbService');
 const edupageService = require('../services/edupageService');
 const { escapeHtml, States, setState, clearState, safeAnswerCb, safeEdit, getLevenshteinDistance } = require('../core/utils');
 
-let VALID_GROUPS = [];
-try {
-  const rawGroups = require('../data/groups.json');
-
-  VALID_GROUPS = rawGroups.filter(g => {
-    if (!g) return false;
-    const cleanG = g.trim().toUpperCase();
-    return cleanG !== '-' &&
-           cleanG !== '--' &&
-           cleanG !== '(RUS)' &&
-           !cleanG.includes('FAKULTET') &&
-           !cleanG.includes('KURS');
-  });
-} catch {
-  console.error('⚠️ groups.json topilmadi. Qidiruv ishlamasligi mumkin.');
+function getValidGroups() {
+  return edupageService.getAllCanonicalGroups();
 }
 
 function normalize(str) {
@@ -33,10 +20,10 @@ async function getAvailableGroups() {
   } catch {
     // fallback
   }
-  return VALID_GROUPS;
+  return getValidGroups();
 }
 
-function findBestMatch(input, groups = VALID_GROUPS) {
+function findBestMatch(input, groups = getValidGroups()) {
   const canonical = edupageService.getCanonicalGroupName(input);
   if (canonical) return canonical;
 

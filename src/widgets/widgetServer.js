@@ -1,12 +1,67 @@
 'use strict';
 
 const express = require('express');
+const { URL } = require('url');
+const { z } = require('zod');
 const widgetService = require('../services/widgetService');
+const aiRateLimiter = require('../services/aiRateLimiter');
+const { APP_URL } = require('../config/config');
 const logger = require('../core/logger');
 const mutex = require('../core/mutex');
-const { TTLMap } = require('../core/utils');
+const { TTLMap, isAdmin } = require('../core/utils');
+const { RATE_LIMIT_LUA } = require('../core/rateLimiter');
 
 const router = express.Router();
+
+const ALLOWED_ACTIONS_BY_TYPE = Object.freeze({
+  podium: new Set(['my_analysis']),
+  flashcard: new Set(['card_action']),
+  docxHealer: new Set(['fix_option', 'auto_heal_all', 'save_docx', 'delete_question']),
+  docxhealer: new Set(['fix_option', 'auto_heal_all', 'save_docx', 'delete_question']),
+  docx_healer: new Set(['fix_option', 'auto_heal_all', 'save_docx', 'delete_question']),
+});
+
+const WidgetOptionSchema = z.union([
+  z.string().max(300),
+  z.object({
+    text: z.string().max(300).optional(),
+    cleanText: z.string().max(300).optional(),
+    isCorrect: z.boolean().optional(),
+  }).passthrough(),
+]);
+
+const WidgetQuestionSchema = z.union([
+  z.string().max(1500),
+  z.object({
+    questionText: z.string().max(1500).optional(),
+    question: z.string().max(1500).optional(),
+    raw: z.string().max(1500).optional(),
+    options: z.array(WidgetOptionSchema).max(10).optional(),
+  }).passthrough(),
+]);
+
+const WidgetQuestionsArraySchema = z.array(WidgetQuestionSchema).max(50);
+
+const WidgetHealerDataSchema = z.object({
+  questions: WidgetQuestionsArraySchema.optional(),
+}).passthrough();
+
+function getAllowedCorsOrigins() {
+  const allowed = new Set(['https://web.telegram.org']);
+  for (const candidate of [APP_URL, process.env.APP_URL, process.env.FRONTEND_URL]) {
+    if (!candidate) continue;
+    try {
+      allowed.add(new URL(candidate).origin);
+    } catch {}
+  }
+  return allowed;
+}
+
+function isAllowedWidgetOrigin(origin) {
+  if (!origin || typeof origin !== 'string') return false;
+  if (getAllowedCorsOrigins().has(origin)) return true;
+  return /^https:\/\/[a-z0-9-]+\.telegram\.org$/i.test(origin);
+}
 
 const widgetIpLimiter = new TTLMap(60 * 1000, 5000);
 const widgetAiHealLimiter = new TTLMap(60 * 1000, 2000);
@@ -20,9 +75,14 @@ async function checkWidgetUserRateLimit(userId) {
     const redis = require('../services/redisService');
     if (redis && typeof redis.incr === 'function') {
       const key = `rl:widget:user:${userId}`;
-      const count = await redis.incr(key);
-      if (count === 1) {
-        await redis.pexpire(key, windowMs);
+      let count;
+      if (!redis.isDummy && typeof redis.eval === 'function') {
+        count = Number(await redis.eval(RATE_LIMIT_LUA, 1, key, windowMs)) || 1;
+      } else {
+        count = await redis.incr(key);
+        if (count === 1) {
+          await redis.pexpire(key, windowMs);
+        }
       }
       return count <= maxRequests;
     }
@@ -52,9 +112,17 @@ function widgetRateLimiter(req, res, next) {
   next();
 }
 
-// CORS & Preflight handling for Telegram WebApp WebView compatibility
+// CORS & Preflight handling restricted to APP_URL and Telegram WebView origins
 router.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  if (origin) {
+    if (isAllowedWidgetOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    } else if (req.method === 'OPTIONS') {
+      return res.status(403).json({ ok: false, error: 'CORS origin not allowed' });
+    }
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   if (req.method === 'OPTIONS') {
@@ -67,15 +135,34 @@ router.use(widgetRateLimiter);
 
 // Registry for custom widget action handlers
 const queryHandlers = new Map();
+const customAllowedActionsByType = new Map();
+
+function isActionAllowedForType(widgetType, action) {
+  if (!widgetType || !action || typeof action !== 'string') return false;
+  const typeKey = String(widgetType).trim();
+  const baseAllowed = ALLOWED_ACTIONS_BY_TYPE[typeKey] || ALLOWED_ACTIONS_BY_TYPE[typeKey.toLowerCase()];
+  if (baseAllowed && baseAllowed.has(action)) return true;
+  const customSet = customAllowedActionsByType.get(typeKey) || customAllowedActionsByType.get(typeKey.toLowerCase());
+  return Boolean(customSet && customSet.has(action));
+}
 
 /**
  * Registers a handler for a widget action or type.
  * @param {string} actionName
  * @param {Function} handlerFn - async (verifiedToken, action, data) => result
+ * @param {string[]} [allowedTypes] - Optional widget types permitted to invoke this action
  */
-function registerQueryHandler(actionName, handlerFn) {
+function registerQueryHandler(actionName, handlerFn, allowedTypes = null) {
   if (typeof handlerFn === 'function') {
     queryHandlers.set(actionName, handlerFn);
+    if (Array.isArray(allowedTypes)) {
+      for (const t of allowedTypes) {
+        const key = String(t || '').trim();
+        if (!key) continue;
+        if (!customAllowedActionsByType.has(key)) customAllowedActionsByType.set(key, new Set());
+        customAllowedActionsByType.get(key).add(actionName);
+      }
+    }
   }
 }
 
@@ -105,6 +192,12 @@ async function updateRedisSessionAtomically(userId, mutator) {
  * @returns {Promise<any>}
  */
 async function executeQueryAction(verifiedToken, action, data) {
+  if (!isActionAllowedForType(verifiedToken?.type, action)) {
+    const aclErr = new Error(`Forbidden: action "${action}" is not allowed for widget type "${verifiedToken?.type}"`);
+    aclErr.status = 403;
+    throw aclErr;
+  }
+
   if (action && queryHandlers.has(action)) {
     return await queryHandlers.get(action)(verifiedToken, action, data);
   }
@@ -178,24 +271,54 @@ async function executeQueryAction(verifiedToken, action, data) {
       const aiCount = (widgetAiHealLimiter.get(uidKey) || 0) + 1;
       widgetAiHealLimiter.set(uidKey, aiCount);
       if (aiCount > 5) {
-        throw new Error('AI avto-tuzatish limiti: daqiqasiga ko\'pi bilan 5 marta urinish mumkin.');
+        const rateErr = new Error('AI avto-tuzatish limiti: daqiqasiga ko\'pi bilan 5 marta urinish mumkin.');
+        rateErr.status = 429;
+        throw rateErr;
+      }
+
+      if (data !== undefined && data !== null) {
+        const parsedData = WidgetHealerDataSchema.safeParse(data);
+        if (!parsedData.success) {
+          const valErr = new Error('Validatsiya xatosi: savollar formati yoki soni chegaradan oshdi');
+          valErr.status = 400;
+          throw valErr;
+        }
       }
 
       const rawQuestions = (data?.questions && Array.isArray(data.questions) && data.questions.length > 0)
         ? data.questions
         : (verifiedToken.payload?.questions || []);
 
+      const validatedQuestions = WidgetQuestionsArraySchema.safeParse(rawQuestions);
+      if (!validatedQuestions.success) {
+        const valErr = new Error('Validatsiya xatosi: ko\'pi bilan 50 ta savol yuborish mumkin');
+        valErr.status = 400;
+        throw valErr;
+      }
+
+      const quotaCheck = await aiRateLimiter.checkUserLimit(
+        verifiedToken.userId,
+        false,
+        isAdmin(verifiedToken.userId)
+      );
+      if (!quotaCheck.allowed) {
+        const quotaErr = new Error('AI foydalanish limiti tugadi. Keyinroq urinib ko\'ring.');
+        quotaErr.status = 429;
+        throw quotaErr;
+      }
+
       try {
         const aiDocxHealer = require('../services/aiDocxHealer');
         const { extractQuestionCandidates } = require('../validators/testValidators');
         const apiKey = process.env.GEMINI_API_KEY || null;
 
-        const rawTexts = rawQuestions.map(q => {
+        const rawTexts = validatedQuestions.data.map(q => {
           if (typeof q === 'string') return q;
           return q.raw || q.questionText || q.question || '';
         }).filter(Boolean);
 
         const healResult = await aiDocxHealer.batchAutoHeal(rawTexts, apiKey);
+        await aiRateLimiter.recordUserUsage(verifiedToken.userId);
 
         const healedList = (healResult.healed || []).map((h, i) => ({
           id: i + 1,
@@ -262,12 +385,27 @@ async function executeQueryAction(verifiedToken, action, data) {
 
     case 'save_docx': {
       const userId = verifiedToken.userId;
+      if (data !== undefined && data !== null) {
+        const parsedData = WidgetHealerDataSchema.safeParse(data);
+        if (!parsedData.success) {
+          const valErr = new Error('Validatsiya xatosi: savollar formati yoki soni chegaradan oshdi');
+          valErr.status = 400;
+          throw valErr;
+        }
+      }
+      const questionsInput = data?.questions || verifiedToken.payload?.questions || [];
+      const validatedQuestions = WidgetQuestionsArraySchema.safeParse(questionsInput);
+      if (!validatedQuestions.success) {
+        const valErr = new Error('Validatsiya xatosi: ko\'pi bilan 50 ta savol saqlash mumkin');
+        valErr.status = 400;
+        throw valErr;
+      }
+
       return await mutex.runExclusive(`widget_save_docx:${userId}`, async () => {
-        const questionsInput = data?.questions || verifiedToken.payload?.questions || [];
         const validQuestionsToAdd = [];
         const remainingInvalid = [];
 
-        for (const q of questionsInput) {
+        for (const q of validatedQuestions.data) {
           const opts = (q.options || []).map(o => typeof o === 'string' ? o : (o.cleanText || o.text || ''));
           const correctIdx = (q.options || []).findIndex(o => Boolean(o.isCorrect));
 
@@ -465,7 +603,7 @@ router.get(['/:token', '/widget/:token'], async (req, res) => {
     res.removeHeader('X-Frame-Options');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self' 'unsafe-inline' 'unsafe-eval' https://telegram.org; connect-src 'self' https: http:; img-src 'self' data: https:; frame-ancestors *;"
+      "default-src 'self' 'unsafe-inline' https://telegram.org; connect-src 'self' https:; img-src 'self' data: https:; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;"
     );
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
 
@@ -503,6 +641,26 @@ router.post(['/query', '/widget/query'], async (req, res) => {
     return res.status(401).json({ ok: false, error: 'Invalid or expired widget token. Please restart bot.' });
   }
 
+  if (!isActionAllowedForType(verified.type, action)) {
+    logger.warn('[widgetServer] Cross-widget action blocked by ACL', {
+      widgetType: verified.type,
+      action,
+      userId: verified.userId,
+    });
+    return res.status(403).json({ ok: false, error: 'Action not allowed for this widget type' });
+  }
+
+  if ((action === 'save_docx' || action === 'auto_heal_all') && data !== undefined && data !== null) {
+    const parsedData = WidgetHealerDataSchema.safeParse(data);
+    if (!parsedData.success) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Validation failed',
+        details: (parsedData.error.issues || []).map(i => `${i.path.join('.')}: ${i.message}`),
+      });
+    }
+  }
+
   const isAllowed = await checkWidgetUserRateLimit(verified.userId);
   if (!isAllowed) {
     logger.warn('[widgetServer] User rate limit exceeded for widget query', { userId: verified.userId });
@@ -513,13 +671,14 @@ router.post(['/query', '/widget/query'], async (req, res) => {
     const result = await executeQueryAction(verified, action, data);
     return res.json({ ok: true, data: result });
   } catch (err) {
+    const status = err?.status || err?.statusCode || 500;
     logger.error('[widgetServer] Widget query execution CRITICAL error:', {
       action,
       userId: verified.userId,
       error: err.message,
       stack: err.stack,
     });
-    return res.status(500).json({ ok: false, error: err.message || 'Internal query error' });
+    return res.status(status).json({ ok: false, error: err.message || 'Internal query error' });
   }
 });
 
@@ -527,3 +686,4 @@ module.exports = router;
 module.exports.registerQueryHandler = registerQueryHandler;
 module.exports.executeQueryAction = executeQueryAction;
 module.exports.sweepCaches = sweepCaches;
+module.exports.ALLOWED_ACTIONS_BY_TYPE = ALLOWED_ACTIONS_BY_TYPE;

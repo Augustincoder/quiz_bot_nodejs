@@ -15,9 +15,41 @@ const postgresBreaker = new CircuitBreaker({
   resetTimeoutMs: 30000,
 });
 
+const TRANSIENT_NET_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+]);
+
+const TRANSIENT_PG_CODES = new Set(['57P01', '57P02', '57P03', '53300', '53400']);
+
+/**
+ * Determines whether a PostgreSQL error represents a transient connection/infrastructure
+ * failure rather than an application-level SQL/constraint error (e.g. 23505, 22P02, 42P01).
+ */
+function isTransientPgError(err) {
+  if (!err) return false;
+  const code = String(err.code || err.cause?.code || '').trim();
+  if (TRANSIENT_NET_CODES.has(code)) return true;
+  if (code.startsWith('08') || TRANSIENT_PG_CODES.has(code)) return true;
+
+  const msg = String(err.message || '');
+  if (
+    /timeout/i.test(msg) ||
+    msg.includes('Connection terminated') ||
+    msg.includes('Client has encountered a connection error')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isPostgresAvailable() {
   if (!pool || !databaseUrl) return false;
-  return postgresBreaker.canAttempt();
+  return postgresBreaker.isAvailable();
 }
 
 if (!databaseUrl) {
@@ -34,10 +66,14 @@ if (!databaseUrl) {
                      normalizedUrl.includes('addon.code.run') || 
                      normalizedUrl.includes('northflank.app');
 
+    if (needsSsl && !rejectUnauthorized) {
+      logger.warn('PostgreSQL SSL enabled with rejectUnauthorized=false (set DB_SSL_REJECT_UNAUTHORIZED=true and DB_SSL_CA to enforce strict certificate verification).');
+    }
+
     pool = new Pool({
       connectionString: normalizedUrl,
       ssl: needsSsl ? { rejectUnauthorized, ca: process.env.DB_SSL_CA || undefined } : false,
-      max: parseInt(process.env.DB_POOL_MAX, 10) || 20,
+      max: parseInt(process.env.DB_POOL_MAX, 10) || 8,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000, // 5s connection timeout
       query_timeout: 10000,
@@ -76,8 +112,13 @@ async function query(text, params = []) {
     return res;
   } catch (err) {
     const duration = Date.now() - start;
-    postgresBreaker.recordFailure(err);
-    logger.error('PostgreSQL query error:', { error: err.message, query: text.slice(0, 100), duration });
+    if (isTransientPgError(err)) {
+      postgresBreaker.recordFailure(err);
+    } else {
+      // Non-transient SQL error proves PostgreSQL is reachable and responding
+      postgresBreaker.recordSuccess();
+    }
+    logger.error('PostgreSQL query error:', { error: err.message, code: err.code, query: text.slice(0, 100), duration });
     throw err;
   }
 }
@@ -92,19 +133,29 @@ async function withTransaction(callback) {
   if (!postgresBreaker.canAttempt()) {
     throw new Error('CircuitBreaker:postgres is OPEN (PostgreSQL temporarily unavailable)');
   }
-  const client = await pool.connect();
+  let client = null;
   try {
+    client = await pool.connect();
     await client.query('BEGIN');
     const result = await callback(client);
     await client.query('COMMIT');
     postgresBreaker.recordSuccess();
     return result;
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    postgresBreaker.recordFailure(err);
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    if (isTransientPgError(err)) {
+      postgresBreaker.recordFailure(err);
+    } else {
+      // Non-transient SQL error proves PostgreSQL is reachable and responding
+      postgresBreaker.recordSuccess();
+    }
     throw err;
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 }
 
@@ -113,5 +164,6 @@ module.exports = {
   query,
   withTransaction,
   isPostgresAvailable,
+  isTransientPgError,
   postgresBreaker,
 };

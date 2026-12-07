@@ -2,125 +2,22 @@
 
 const { Markup } = require('telegraf');
 const aiService = require('../services/aiService');
+const aiRateLimiter = require('../services/aiRateLimiter');
 const dbService = require('../services/dbService');
 const { SUBJECTS } = require('../config/config');
-const { States, setState, clearState, updateData, getData, safeEdit, escapeHtml, adminGuard, parseSuffix, safeAnswerCb, downloadFile, TTLMap } = require('../core/utils');
+const { States, setState, clearState, updateData, getData, safeEdit, escapeHtml, adminGuard, parseSuffix, safeAnswerCb, downloadFile } = require('../core/utils');
 const logger = require('../core/logger');
 
-// ============================================
-// 📊 AI ADMIN RATE LIMITING
-// ============================================
-
-// Admin-specific rate limiting (avtomatik tozalanuvchi TTLMap)
-const adminAIUsage = new TTLMap(24 * 60 * 60 * 1000, 200); // 24 soatlik TTL, max 200 slots
 // In-flight active request lock to prevent duplicate concurrent AI test generations (Bug 45)
 const activeAdminAiUsers = new Set();
+const ADMIN_AI_LIMITS = aiRateLimiter.ADMIN_AI_LIMITS;
 
-const ADMIN_AI_LIMITS = {
-  HOURLY_LIMIT: 250,        // Admin soatiga 20 ta AI test yarata oladi
-  DAILY_LIMIT: 1000,        // Kuniga 100 ta
-  COOLDOWN_SECONDS: 5     // Har bir so'rov orasida 10 soniya
-};
-
-/**
- * Admin uchun AI rate limit tekshiruvi
- */
-function checkAdminAILimit(adminId) {
-  const now = Date.now();
-  const userLimit = adminAIUsage.get(adminId);
-
-  if (!userLimit) {
-    adminAIUsage.set(adminId, {
-      hourlyCount: 1,
-      dailyCount: 1,
-      hourlyResetTime: now + 60 * 60 * 1000,
-      dailyResetTime: now + 24 * 60 * 60 * 1000,
-      lastRequestTime: now
-    });
-    return { allowed: true, remaining: ADMIN_AI_LIMITS.DAILY_LIMIT - 1 };
-  }
-
-  // Hourly reset
-  if (now > userLimit.hourlyResetTime) {
-    userLimit.hourlyCount = 0;
-    userLimit.hourlyResetTime = now + 60 * 60 * 1000;
-  }
-
-  // Daily reset
-  if (now > userLimit.dailyResetTime) {
-    userLimit.dailyCount = 0;
-    userLimit.dailyResetTime = now + 24 * 60 * 60 * 1000;
-  }
-
-  // Cooldown check (har bir so'rov orasida)
-  const timeSinceLastRequest = (now - userLimit.lastRequestTime) / 1000;
-  if (timeSinceLastRequest < ADMIN_AI_LIMITS.COOLDOWN_SECONDS) {
-    const waitTime = Math.ceil(ADMIN_AI_LIMITS.COOLDOWN_SECONDS - timeSinceLastRequest);
-    return {
-      allowed: false,
-      reason: 'cooldown',
-      waitTime,
-      message: `⏳ Iltimos, ${waitTime} soniya kuting.`
-    };
-  }
-
-  // Hourly limit check
-  if (userLimit.hourlyCount >= ADMIN_AI_LIMITS.HOURLY_LIMIT) {
-    const minutesLeft = Math.ceil((userLimit.hourlyResetTime - now) / 60000);
-    return {
-      allowed: false,
-      reason: 'hourly_limit',
-      minutesLeft,
-      message: `⚠️ Soatlik limit tugadi (${ADMIN_AI_LIMITS.HOURLY_LIMIT} ta). ${minutesLeft} daqiqadan keyin qayta urinib ko'ring.`
-    };
-  }
-
-  // Daily limit check
-  if (userLimit.dailyCount >= ADMIN_AI_LIMITS.DAILY_LIMIT) {
-    const hoursLeft = Math.ceil((userLimit.dailyResetTime - now) / 3600000);
-    return {
-      allowed: false,
-      reason: 'daily_limit',
-      hoursLeft,
-      message: `⚠️ Kunlik limit tugadi (${ADMIN_AI_LIMITS.DAILY_LIMIT} ta). ${hoursLeft} soatdan keyin qayta urinib ko'ring.`
-    };
-  }
-
-  // Increment counters
-  userLimit.hourlyCount++;
-  userLimit.dailyCount++;
-  userLimit.lastRequestTime = now;
-
-  return {
-    allowed: true,
-    remaining: ADMIN_AI_LIMITS.DAILY_LIMIT - userLimit.dailyCount
-  };
+async function checkAdminAILimit(adminId) {
+  return aiRateLimiter.checkAdminAILimit(adminId);
 }
 
-/**
- * Admin AI usage statistikasini olish
- */
-function getAdminAIStats(adminId) {
-  const usage = adminAIUsage.get(adminId);
-  if (!usage) {
-    return {
-      hourly: { used: 0, limit: ADMIN_AI_LIMITS.HOURLY_LIMIT },
-      daily: { used: 0, limit: ADMIN_AI_LIMITS.DAILY_LIMIT }
-    };
-  }
-
-  return {
-    hourly: {
-      used: usage.hourlyCount,
-      limit: ADMIN_AI_LIMITS.HOURLY_LIMIT,
-      remaining: ADMIN_AI_LIMITS.HOURLY_LIMIT - usage.hourlyCount
-    },
-    daily: {
-      used: usage.dailyCount,
-      limit: ADMIN_AI_LIMITS.DAILY_LIMIT,
-      remaining: ADMIN_AI_LIMITS.DAILY_LIMIT - usage.dailyCount
-    }
-  };
+async function getAdminAIStats(adminId) {
+  return aiRateLimiter.getAdminAIStats(adminId);
 }
 
 // ============================================
@@ -131,7 +28,7 @@ async function cbAdminAiTests(ctx) {
   await ctx.answerCbQuery().catch(() => {});
   
   // Admin statistikasini ko'rsatish
-  const stats = getAdminAIStats(ctx.from.id);
+  const stats = await getAdminAIStats(ctx.from.id);
   const statsText = `\n\n📊 <b>Sizning limitingiz:</b>\n` +
     `├ Soatlik: ${stats.hourly.used}/${stats.hourly.limit}\n` +
     `└ Kunlik: ${stats.daily.used}/${stats.daily.limit}`;
@@ -219,15 +116,16 @@ async function onAiTestsText(ctx) {
     return ctx.reply("⚠️ Matn juda qisqa. Iltimos, test tuzish uchun yetarli o'quv matnini (kamida 10 ta belgi) yuboring.");
   }
 
-  // 🔒 Rate limit tekshiruvi (faqat matn to'g'ri bo'lgandagina hisoblanadi)
-  const limitCheck = checkAdminAILimit(adminId);
-  if (!limitCheck.allowed) {
-    return ctx.reply(limitCheck.message, { parse_mode: 'HTML' });
-  }
-  
   if (activeAdminAiUsers.has(adminId)) {
     return ctx.reply("⏳ Sizning AI test generatsiyangiz allaqachon bajarilmoqda, iltimos biroz kuting...");
   }
+
+  // 🔒 Rate limit tekshiruvi (faqat matn to'g'ri va navbat bo'sh bo'lgandagina hisoblanadi)
+  const limitCheck = await checkAdminAILimit(adminId);
+  if (!limitCheck.allowed) {
+    return ctx.reply(limitCheck.message, { parse_mode: 'HTML' });
+  }
+  await aiRateLimiter.recordAdminAIUsage(adminId);
   activeAdminAiUsers.add(adminId);
   
   await updateData(ctx, { ai_test_text: studyText, ai_test_count: count });
@@ -295,10 +193,11 @@ async function onAiTestsImage(ctx) {
   }
 
   // 🔒 Rate limit tekshiruvi
-  const limitCheck = checkAdminAILimit(adminId);
+  const limitCheck = await checkAdminAILimit(adminId);
   if (!limitCheck.allowed) {
     return ctx.reply(limitCheck.message, { parse_mode: 'HTML' });
   }
+  await aiRateLimiter.recordAdminAIUsage(adminId);
   
   const data = await getData(ctx);
   let count = data.ai_test_count || 'auto';
@@ -403,10 +302,11 @@ async function onAiTestsAdaptiveCount(ctx) {
   }
 
   // 🔒 Rate limit tekshiruvi
-  const limitCheck = checkAdminAILimit(adminId);
+  const limitCheck = await checkAdminAILimit(adminId);
   if (!limitCheck.allowed) {
     return ctx.reply(limitCheck.message, { parse_mode: 'HTML' });
   }
+  await aiRateLimiter.recordAdminAIUsage(adminId);
   
   await updateData(ctx, { ai_test_count: count });
   setState(ctx, States.ADMIN_AI_TESTS_GENERATE);
@@ -510,7 +410,7 @@ async function cbAiTestsSave(ctx) {
       return ctx.answerCbQuery("❌ Bazaga saqlashda xatolik.", { show_alert: true }).catch(() => {});
     }
     
-    const stats = getAdminAIStats(ctx.from.id);
+    const stats = await getAdminAIStats(ctx.from.id);
     
     await safeEdit(ctx,
       `✅ <b>AI test saqlandi!</b>\n\n` +
@@ -545,10 +445,11 @@ async function cbAiTestsRegenerate(ctx) {
   }
 
   // 🔒 Rate limit tekshiruvi (bandlik va ma'lumot tekshiruvidan keyin)
-  const limitCheck = checkAdminAILimit(adminId);
+  const limitCheck = await checkAdminAILimit(adminId);
   if (!limitCheck.allowed) {
     return ctx.answerCbQuery(limitCheck.message, { show_alert: true }).catch(() => {});
   }
+  await aiRateLimiter.recordAdminAIUsage(adminId);
   activeAdminAiUsers.add(adminId);
 
   const status = await ctx.reply(
@@ -608,7 +509,7 @@ async function cbAiTestsRegenerate(ctx) {
 async function cbAdminAiStats(ctx) {
   await ctx.answerCbQuery().catch(() => {});
   
-  const stats = getAdminAIStats(ctx.from.id);
+  const stats = await getAdminAIStats(ctx.from.id);
   
   const text = `📊 <b>AI Test Limitlari</b>\n\n` +
     `<b>Soatlik limit:</b>\n` +
