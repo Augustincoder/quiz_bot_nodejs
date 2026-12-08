@@ -8,6 +8,9 @@ const { getTimetableInlineKeyboard } = require('../keyboards/keyboards');
 const { TTLMap, escapeHtml, safeAnswerCb, safeEdit, clearState, getTashkentDate, getTashkentDayOfWeek, safeCallbackData } = require('../core/utils');
 const { DAY_SHORT_NAMES } = require('../config/constants');
 const logger = require('../core/logger');
+const holidayService = require('../services/holidayService');
+const featureFlagService = require('../services/featureFlagService');
+const errorReporter = require('../services/errorReporterService');
 
 const roomsPaginationCache = new TTLMap(5 * 60 * 1000, 200); // 5-minute TTL, max 200 slots
 
@@ -200,7 +203,7 @@ function buildRoomPageKb(periodNum, currentBino, currentPage, totalPages, studen
   return Markup.inlineKeyboard(rows);
 }
 
-async function cmdJadval(ctx) {
+async function cmdJadval(ctx, options = {}) {
   await safeAnswerCb(ctx);
   const rawClass = await dbService.getUserClass(ctx.from.id);
   if (!rawClass) {
@@ -209,7 +212,54 @@ async function cmdJadval(ctx) {
   }
   const className = edupageService.getCanonicalGroupName(rawClass) || rawClass;
 
-  const currentDay = getTashkentDayOfWeek();
+  const currentDay = options.nowOverride
+    ? getTashkentDayOfWeek(options.nowOverride)
+    : getTashkentDayOfWeek();
+
+  let observanceBanner = '';
+  try {
+    const holidaysEnabled = await featureFlagService.isFeatureEnabled(
+      'FEATURE_SMART_HOLIDAYS',
+      ctx.from?.id,
+      { chatId: ctx.chat?.id, isGroup: ctx.chat?.type !== 'private' }
+    );
+    if (holidaysEnabled) {
+      const todayIso = holidayService.toTashkentIsoDate(options.nowOverride || new Date());
+      const todayStatus = await holidayService.getDateStatus(todayIso);
+      if (todayStatus.isDayOff && !todayStatus.isSunday) {
+        const holidayText = holidayService.formatHolidayGreetingMessage(todayStatus, { groupName: className });
+        const fallbackDay = currentDay < 6 ? currentDay : 0;
+        const holidayKb = Markup.inlineKeyboard([
+          [Markup.button.callback("📋 Oddiy hafta jadvalini ko'rish", `sched_day_${fallbackDay}`)],
+          [
+            Markup.button.callback('🎉 Bayramlar taqvimi', 'holidays_student_menu'),
+            Markup.button.callback('🖼 Haftalik rasm', 'schedule_week'),
+          ],
+          [
+            Markup.button.callback('🎓 Jadval Markazi', 'schedule_menu'),
+            Markup.button.callback('🏠 Asosiy Menyu', 'back_to_main'),
+          ],
+        ]);
+        if (ctx.callbackQuery) {
+          await ctx.editMessageText(holidayText, { parse_mode: 'HTML', ...holidayKb }).catch(async (e) => {
+            if (!e?.message?.includes('message is not modified')) {
+              await ctx.reply(holidayText, { parse_mode: 'HTML', ...holidayKb }).catch(() => {});
+            }
+          });
+        } else {
+          await ctx.reply(holidayText, { parse_mode: 'HTML', ...holidayKb });
+        }
+        return;
+      }
+      if (todayStatus.isObservance && !todayStatus.isDayOff) {
+        observanceBanner = `${holidayService.formatObservanceBanner(todayStatus)}\n\n`;
+      }
+    }
+  } catch (holErr) {
+    logger.warn('cmdJadval holiday check error', { error: holErr.message });
+    errorReporter.report(holErr, { source: 'scheduleHandler.cmdJadval', featureKey: 'FEATURE_SMART_HOLIDAYS' }).catch(() => {});
+  }
+
   let dayOfWeek = currentDay;
   let isSunday = false;
   if (dayOfWeek === 6) {
@@ -220,7 +270,7 @@ async function cmdJadval(ctx) {
   try {
     const scheduleText = await scheduleService.fetchTodaySchedule(className, dayOfWeek);
     const sundayNote = isSunday ? '<i>(Bugun yakshanba — Dushanba jadvali ko\'rsatilmoqda)</i>\n\n' : '';
-    const text = `🎓 <b>Guruh: ${escapeHtml(className)}</b>\n${sundayNote}${scheduleText}`;
+    const text = `${observanceBanner}🎓 <b>Guruh: ${escapeHtml(className)}</b>\n${sundayNote}${scheduleText}`;
     const kb = buildSchedulePagerKeyboard(dayOfWeek);
 
     if (ctx.callbackQuery) {
@@ -250,6 +300,19 @@ async function cbScheduleDay(ctx) {
   const data = ctx.callbackQuery.data;
   let targetDay;
   if (data === 'sched_day_today') {
+    try {
+      const holidaysEnabled = await featureFlagService.isFeatureEnabled(
+        'FEATURE_SMART_HOLIDAYS',
+        ctx.from?.id,
+        { chatId: ctx.chat?.id, isGroup: ctx.chat?.type !== 'private' }
+      );
+      if (holidaysEnabled) {
+        const todayStatus = await holidayService.getDateStatus(holidayService.toTashkentIsoDate());
+        if (todayStatus.isDayOff && !todayStatus.isSunday) {
+          return cmdJadval(ctx);
+        }
+      }
+    } catch {}
     targetDay = getTashkentDayOfWeek();
     if (targetDay === 6) targetDay = 0;
   } else {
@@ -510,14 +573,35 @@ async function cmdTimetable(ctx) {
   } else {
     header += `⚠️ Guruhingiz belgilanmagan!\n💡 <i>Jadvalingizni avtomatik olish uchun guruhingizni bir marta kiriting.</i>\n`;
   }
-  header += `🕐 Toshkent vaqti: <b>${timeStr}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n` +
+  header += `🕐 Toshkent vaqti: <b>${timeStr}</b>\n`;
+  try {
+    const holidaysEnabled = await featureFlagService.isFeatureEnabled(
+      'FEATURE_SMART_HOLIDAYS',
+      ctx.from?.id,
+      { chatId: ctx.chat?.id, isGroup: ctx.chat?.type !== 'private' }
+    );
+    if (holidaysEnabled) {
+      const todayIso = holidayService.toTashkentIsoDate();
+      const todayStatus = await holidayService.getDateStatus(todayIso);
+      if (todayStatus.isDayOff && !todayStatus.isSunday && todayStatus.entry) {
+        header += `${escapeHtml(todayStatus.entry.emoji || '🎉')} <b>Bugun dam olish kuni:</b> ${escapeHtml(todayStatus.entry.title)}\n`;
+      } else {
+        const upcoming = await holidayService.getUpcomingHolidays(todayIso, 1);
+        if (upcoming.length > 0 && upcoming[0].daysAway > 0 && upcoming[0].daysAway <= 7 && upcoming[0].status?.entry) {
+          const u = upcoming[0];
+          header += `🗓 <b>Yaqin bayram (${u.daysAway} kun):</b> ${escapeHtml(u.status.entry.emoji || '🎉')} ${escapeHtml(u.status.entry.title)}\n`;
+        }
+      }
+    }
+  } catch {}
+  header += `━━━━━━━━━━━━━━━━━━━━\n\n` +
     `⚡️ <b>Tezkor imkoniyatlar:</b>\n` +
     `• <b>Bugungi jadval:</b> Bugungi barcha darslar, xonalar va o'qituvchilar\n` +
     `• <b>Haftalik jadval:</b> HD sifatli to'liq haftalik rasm (3 xil mavzuda)\n` +
     `• <b>Bo'sh xonalar:</b> Hozirgi yoki keyingi parada bo'sh turgan xonalar ro'yxati\n\n` +
     `👇 <i>Kerakli bo'limni tanlang:</i>`;
 
-  const inlineKb = getTimetableInlineKeyboard(className);
+  const inlineKb = getTimetableInlineKeyboard(className, ctx.from?.id);
 
   if (ctx.callbackQuery) {
     await safeEdit(ctx, header, {

@@ -23,6 +23,7 @@ module.exports = {
   runSmartScheduleIntervalTick: dispatcher.runSmartScheduleIntervalTick,
   runSmartScheduleMinuteTick: dispatcher.runSmartScheduleIntervalTick,
   sendDailyBriefingCard: dispatcher.sendDailyBriefingCard,
+  sendHolidayGreetingCard: dispatcher.sendHolidayGreetingCard,
   sendPreEndBellAlert: dispatcher.sendPreEndBellAlert,
   deliverNoteReminder: dispatcher.deliverNoteReminder,
 };

@@ -198,6 +198,8 @@ const States = {
   ADMIN_AI_TESTS_ADAPTIVE_COUNT: 'admin:ai_tests_adaptive_count',
   ADMIN_AI_TESTS_GENERATE:  'admin:ai_tests_generate',
   ADMIN_WARNING:            'admin:warning',
+  ADMIN_HOLIDAY_ADD:        'admin:holiday_add',
+  ADMIN_HOLIDAY_GREETING:   'admin:holiday_greeting',
   SET_CLASS:                'user:set_class',
 };
 
@@ -213,8 +215,10 @@ const STATE_LABELS = {
   [States.USER_CONTACT]:       'Adminga murojaat',
   [States.DONATE_SCREENSHOT]:  'Donat: Chek yuborish',
   [States.ADMIN_BROADCAST]:    'Admin: Broadcast',
-  [States.ADMIN_REPLY]:        'Admin: Javob yozish',
-  [States.SET_CLASS]:          'Guruhni sozlash',
+  [States.ADMIN_REPLY]:           'Admin: Javob yozish',
+  [States.ADMIN_HOLIDAY_ADD]:     "Admin: Bayram/Ta'til qo'shish",
+  [States.ADMIN_HOLIDAY_GREETING]:'Admin: Bayram tabrigi matni',
+  [States.SET_CLASS]:             'Guruhni sozlash',
 };
 
 // ─── Helpers ─────────────────────────────────────────────────

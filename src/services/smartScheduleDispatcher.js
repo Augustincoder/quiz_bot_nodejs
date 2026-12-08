@@ -6,6 +6,9 @@ const scheduleService = require('./scheduleService');
 const { normalizeGroupName } = require('./edupageService');
 const { escapeHtml, truncateText, TTLMap } = require('../core/utils');
 const { acquireDistributedLock, releaseDistributedLock } = require('../core/mutex');
+const holidayService = require('./holidayService');
+const featureFlagService = require('./featureFlagService');
+const errorReporter = require('./errorReporterService');
 
 let _dbService = null;
 function getDbService() {
@@ -73,6 +76,19 @@ async function handleDispatcherSendError(err, chatId, options = {}, contextLabel
 
   logger.warn(`${contextLabel} failed for user`, { chatId, error: err?.message });
   return 'failed';
+}
+
+async function sendHolidayGreetingCard(bot, chatId, htmlMessage, options = {}) {
+  if (!bot || !chatId || !htmlMessage) return false;
+  try {
+    await bot.telegram.sendMessage(chatId, truncateText(htmlMessage, 4000), {
+      parse_mode: 'HTML',
+    });
+    return true;
+  } catch (err) {
+    await handleDispatcherSendError(err, chatId, options, 'sendHolidayGreetingCard');
+    return false;
+  }
 }
 
 async function sendDailyBriefingCard(bot, chatId, groupName, dayIdx, reasonHeader, options = {}) {
@@ -205,7 +221,7 @@ async function deliverNoteReminder(bot, note, subscribers, titleHeader, precompu
 
 let isIntervalTickRunning = false;
 
-async function runSmartScheduleIntervalTick(bot) {
+async function runSmartScheduleIntervalTick(bot, options = {}) {
   if (isIntervalTickRunning) return;
   isIntervalTickRunning = true;
 
@@ -231,7 +247,9 @@ async function runSmartScheduleIntervalTick(bot) {
     );
     const queuedJobs = [];
 
-    const nowTashkent = edupageService.getTashkentNow();
+    const nowTashkent = options?.nowOverride
+      ? edupageService.getTashkentNow(options.nowOverride)
+      : edupageService.getTashkentNow();
     const dayOfWeek = (nowTashkent.getDay() + 6) % 7;
     const nowHours = nowTashkent.getHours();
     const nowMins = nowTashkent.getMinutes();
@@ -252,6 +270,24 @@ async function runSmartScheduleIntervalTick(bot) {
     const tomorrowDate = new Date(nowTashkent.getTime() + 86400000);
     const tomorrowDayOfWeek = (tomorrowDate.getDay() + 6) % 7;
     const tomorrowIso = `${tomorrowDate.getFullYear()}-${String(tomorrowDate.getMonth() + 1).padStart(2, '0')}-${String(tomorrowDate.getDate()).padStart(2, '0')}`;
+
+    let todayStatus = null;
+    let tomorrowStatus = null;
+    let nextStudyDayAfterToday = null;
+    let nextStudyDayAfterTomorrow = null;
+    try {
+      todayStatus = await holidayService.getDateStatus(todayIso);
+      tomorrowStatus = await holidayService.getDateStatus(tomorrowIso);
+      if (todayStatus && todayStatus.isDayOff && !todayStatus.isSunday) {
+        nextStudyDayAfterToday = holidayService.getNextStudyDay(todayIso);
+      }
+      if (tomorrowStatus && tomorrowStatus.isDayOff && !tomorrowStatus.isSunday) {
+        nextStudyDayAfterTomorrow = holidayService.getNextStudyDay(tomorrowIso);
+      }
+    } catch (holErr) {
+      logger.warn('Holiday status lookup failed in dispatcher', { error: holErr.message });
+      errorReporter.report(holErr, { source: 'smartScheduleDispatcher.holidays', featureKey: 'FEATURE_SMART_HOLIDAYS' }).catch(() => {});
+    }
 
     const subscribers = (await db.getAllActiveScheduleSubscribers()) || [];
 
@@ -284,7 +320,33 @@ async function runSmartScheduleIntervalTick(bot) {
         const todayLessons = getCachedTodayLessons(groupName);
         const { firstLesson } = edupageService.getFirstAndLastLessonOfDay(todayLessons);
 
-        if (dayOfWeek < 6 && firstLesson) {
+        const holidayFeatureOn = await featureFlagService.isFeatureEnabled('FEATURE_SMART_HOLIDAYS', uid);
+        const isTodayHolidayOff = Boolean(holidayFeatureOn && todayStatus && todayStatus.isDayOff && !todayStatus.isSunday);
+        const isTomorrowHolidayOff = Boolean(holidayFeatureOn && tomorrowStatus && tomorrowStatus.isDayOff && !tomorrowStatus.isSunday);
+
+        if (isTodayHolidayOff) {
+          if (todayStatus.shouldSendMorningGreeting && isTimeInWindow('08:00', 15)) {
+            const greetLockKey = `holiday_greet_sent:${uid}:${todayIso}`;
+            if (await acquireNotificationLock(greetLockKey, 72000)) {
+              const greetingHtml = holidayService.formatHolidayGreetingMessage(todayStatus, {
+                groupName,
+                nextStudyDay: nextStudyDayAfterToday,
+              });
+              if (useQueue) {
+                queuedJobs.push({
+                  name: 'holiday-greeting',
+                  data: { userId: uid, message: greetingHtml },
+                  opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+                });
+              } else {
+                const sent = await sendHolidayGreetingCard(bot, uid, greetingHtml);
+                if (sent) {
+                  await new Promise(r => setTimeout(r, 40));
+                }
+              }
+            }
+          }
+        } else if (dayOfWeek < 6 && firstLesson) {
           const pTiming = edupageService.PERIOD_TIMINGS[firstLesson.period];
           const startStr = firstLesson.startTime || (pTiming ? pTiming.start : '08:00');
           const [sh, sm] = startStr.split(':').map(Number);
@@ -321,6 +383,9 @@ async function runSmartScheduleIntervalTick(bot) {
           }
 
           if (shouldSendBriefing) {
+            if (holidayFeatureOn && todayStatus && todayStatus.isObservance) {
+              briefingReason = `${holidayService.formatObservanceBanner(todayStatus)}\n\n${briefingReason}`;
+            }
             const lockKey = `sched_sent:${uid}:${todayIso}:morning`;
             if (await acquireNotificationLock(lockKey, 64800)) {
               if (useQueue) {
@@ -339,7 +404,33 @@ async function runSmartScheduleIntervalTick(bot) {
           }
         }
 
-        if (tomorrowDayOfWeek < 6) {
+        if (isTomorrowHolidayOff) {
+          const inEveningWindow = user.notify_mode === 'custom_time'
+            ? (user.custom_evening_time && isTimeInWindow(user.custom_evening_time) && currentMinFromMidnight >= 18 * 60)
+            : ((user.notify_mode === 'standard_both' || user.notify_mode === 'shift_aware') && isTimeInWindow('20:00'));
+
+          if (inEveningWindow && tomorrowStatus.shouldSendEveningNotice) {
+            const eveLockKey = `holiday_eve_sent:${uid}:${tomorrowIso}`;
+            if (await acquireNotificationLock(eveLockKey, 64800)) {
+              const eveHtml = holidayService.formatEveningHolidayNotice(tomorrowStatus, {
+                groupName,
+                nextStudyDay: nextStudyDayAfterTomorrow,
+              });
+              if (useQueue) {
+                queuedJobs.push({
+                  name: 'holiday-greeting',
+                  data: { userId: uid, message: eveHtml },
+                  opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+                });
+              } else {
+                const sent = await sendHolidayGreetingCard(bot, uid, eveHtml);
+                if (sent) {
+                  await new Promise(r => setTimeout(r, 40));
+                }
+              }
+            }
+          }
+        } else if (tomorrowDayOfWeek < 6) {
           let shouldSendEvening = false;
           let eveningReason = '';
 
@@ -377,7 +468,7 @@ async function runSmartScheduleIntervalTick(bot) {
           }
         }
 
-        if (dayOfWeek < 6 && user.pre_class_5min_bell !== false && todayLessons && todayLessons.length >= 2) {
+        if (!isTodayHolidayOff && dayOfWeek < 6 && user.pre_class_5min_bell !== false && todayLessons && todayLessons.length >= 2) {
           const lessonsByPeriod = new Map();
           for (const l of todayLessons) {
             if (!l || !l.period) continue;
@@ -437,6 +528,11 @@ async function runSmartScheduleIntervalTick(bot) {
       for (const note of todayNotes) {
         if (note.status !== 'pending' && note.status !== 'notified_evening' && note.status !== 'snoozed') continue;
         if (note.notified_before_class_at) continue;
+        if (todayStatus && todayStatus.isDayOff && !todayStatus.isSunday) {
+          if (await featureFlagService.isFeatureEnabled('FEATURE_SMART_HOLIDAYS', note.creator_id)) {
+            continue;
+          }
+        }
 
         const pTiming = edupageService.PERIOD_TIMINGS[note.target_period];
         const startStr = note.target_start_time || (pTiming ? pTiming.start : '08:00');
@@ -467,6 +563,11 @@ async function runSmartScheduleIntervalTick(bot) {
       const tomorrowNotes = await db.getDueNotesForLesson(null, null, tomorrowIso);
       for (const note of tomorrowNotes) {
         if (note.status === 'completed' || note.status === 'cancelled') continue;
+        if (tomorrowStatus && tomorrowStatus.isDayOff && !tomorrowStatus.isSunday) {
+          if (await featureFlagService.isFeatureEnabled('FEATURE_SMART_HOLIDAYS', note.creator_id)) {
+            continue;
+          }
+        }
         const lockKey = `note_rem:${note.id}:${note.target_date || tomorrowIso}:${note.target_period || 0}:evening`;
         if (await acquireNotificationLock(lockKey, 43200)) {
           await db.updateNoteStatus(note.id, null, 'notified_evening');
@@ -504,6 +605,7 @@ module.exports = {
   runSmartScheduleIntervalTick,
   runSmartScheduleMinuteTick: runSmartScheduleIntervalTick,
   sendDailyBriefingCard,
+  sendHolidayGreetingCard,
   sendPreEndBellAlert,
   deliverNoteReminder,
   resolveNoteRecipients,

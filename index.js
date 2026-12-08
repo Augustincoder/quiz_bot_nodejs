@@ -101,6 +101,7 @@ const handlers = {
   cram: require("./src/handlers/cramReviewHandler"),
   featureFlags: require("./src/handlers/featureFlagAdminHandler"),
   universalHub: require("./src/handlers/universalTestHub"),
+  holidays: require("./src/handlers/holidayAdminHandler"),
 };
 
 
@@ -558,6 +559,8 @@ bot.on("message", async (ctx, next) => {
     [States.ADMIN_BROADCAST_CONFIRM]: () => handlers.admin.onBroadcastConfirmInput(ctx),
     [States.ADMIN_REPLY]: () => handlers.admin.onReplyMessage(ctx),
     [States.ADMIN_WARNING]: () => handlers.contact.onAdminWarningInput && handlers.contact.onAdminWarningInput(ctx),
+    [States.ADMIN_HOLIDAY_ADD]: () => handlers.holidays.onHolidayAddInput && handlers.holidays.onHolidayAddInput(ctx),
+    [States.ADMIN_HOLIDAY_GREETING]: () => handlers.holidays.onHolidayGreetingInput && handlers.holidays.onHolidayGreetingInput(ctx),
 
     // Admin AI tests generator
     [States.ADMIN_AI_TESTS_TEXT]: () => handlers.aiTests.onAiTestsText(ctx),
@@ -606,6 +609,12 @@ async function queueSchedules(isTomorrow = false) {
       logger.info("Yakshanba kuni dars bo'lmaydi, jadval tarqatish o'tkazib yuborildi.");
       return;
     }
+
+    const holidayService = require("./src/services/holidayService");
+    const featureFlagService = require("./src/services/featureFlagService");
+    const todayIso = holidayService.toTashkentIsoDate();
+    const targetDateIso = isTomorrow ? holidayService.addDaysToIso(todayIso, 1) : todayIso;
+    const targetStatus = await holidayService.getDateStatus(targetDateIso).catch(() => null);
 
     // Pre-filter: only include users whose groups actually have lessons on target day!
     const db = await edupageService.getIndexedDatabase().catch(() => null);
@@ -659,16 +668,56 @@ async function queueSchedules(isTomorrow = false) {
       return;
     }
 
-    // 4. Batch jobs into BullMQ to avoid memory & Redis connection spikes
+    // 4. Holiday gating & BullMQ batching
+    let scheduleRecipients = finalRecipients;
+    if (targetStatus && targetStatus.isDayOff && !targetStatus.isSunday) {
+      const holidayEnabled = [];
+      const holidayDisabled = [];
+      for (const u of finalRecipients) {
+        if (await featureFlagService.isFeatureEnabled("FEATURE_SMART_HOLIDAYS", u.telegram_id)) {
+          holidayEnabled.push(u);
+        } else {
+          holidayDisabled.push(u);
+        }
+      }
+      scheduleRecipients = holidayDisabled;
+
+      const shouldGreet = isTomorrow ? targetStatus.shouldSendEveningNotice : targetStatus.shouldSendMorningGreeting;
+      if (shouldGreet && holidayEnabled.length > 0) {
+        const nextStudyDay = holidayService.getNextStudyDay(targetDateIso);
+        const { acquireNotificationLock } = require("./src/services/smartScheduleDispatcher");
+        const greetJobs = [];
+        for (const u of holidayEnabled) {
+          const lockKey = isTomorrow
+            ? `holiday_eve_sent:${u.telegram_id}:${targetDateIso}`
+            : `holiday_greet_sent:${u.telegram_id}:${targetDateIso}`;
+          if (!(await acquireNotificationLock(lockKey, 64800))) continue;
+          const message = isTomorrow
+            ? holidayService.formatEveningHolidayNotice(targetStatus, { groupName: u.class_name, nextStudyDay })
+            : holidayService.formatHolidayGreetingMessage(targetStatus, { groupName: u.class_name, nextStudyDay });
+          greetJobs.push({
+            name: "holiday-greeting",
+            data: { userId: u.telegram_id, message },
+            opts: { priority: 5, attempts: 3, backoff: { type: "exponential", delay: 5000 }, removeOnComplete: 100, removeOnFail: 500 },
+          });
+        }
+        for (let i = 0; i < greetJobs.length; i += 250) {
+          await broadcastQueue.addBulk(greetJobs.slice(i, i + 250));
+        }
+        logger.info(`🎉 ${greetJobs.length} ta foydalanuvchi uchun bayram tabrigi navbatga qo'shildi (${targetDateIso}).`);
+      }
+    }
+
     const BATCH_SIZE = 250;
-    for (let i = 0; i < finalRecipients.length; i += BATCH_SIZE) {
-      const chunk = finalRecipients.slice(i, i + BATCH_SIZE).map((user) => ({
+    for (let i = 0; i < scheduleRecipients.length; i += BATCH_SIZE) {
+      const chunk = scheduleRecipients.slice(i, i + BATCH_SIZE).map((user) => ({
         name: "send-schedule",
         data: {
           userId: user.telegram_id,
           className: user.class_name,
           dayOfWeek,
           isTomorrow,
+          targetDateIso,
         },
         opts: {
           priority: 5, // Priority 5 for routine scheduled broadcast (Priority 1 is for urgent change alerts)
@@ -682,7 +731,7 @@ async function queueSchedules(isTomorrow = false) {
       await broadcastQueue.addBulk(chunk);
     }
 
-    logger.info(`✅ Jami ${finalRecipients.length} ta foydalanuvchi uchun dars jadvali BullMQ navbatiga tizildi (Filtrlandi: ${eligibleUsers.length - finalRecipients.length} ta shaxsiy sozlama bo'yicha)`);
+    logger.info(`✅ Jami ${scheduleRecipients.length} ta foydalanuvchi uchun dars jadvali BullMQ navbatiga tizildi (Filtrlandi: ${eligibleUsers.length - finalRecipients.length} ta shaxsiy sozlama bo'yicha)`);
   } catch (error) {
     logger.error("Schedule broadcast error:", { error: error.message });
   }
@@ -771,6 +820,15 @@ async function main() {
     logger.info("🎛 Feature Flag Governance xizmati ishga tushirildi");
   } catch (err) {
     logger.warn("Feature Flag xizmatini yuklashda xatolik:", { error: err.message });
+  }
+
+  // Initialize Smart Holiday & Admin Vacation Calendar Service
+  try {
+    const holidayService = require("./src/services/holidayService");
+    await holidayService.init();
+    logger.info("🎉 Bayram va Ta'til Aqlli Taqvim xizmati ishga tushirildi");
+  } catch (err) {
+    logger.warn("Bayram taqvimi xizmatini yuklashda xatolik:", { error: err.message });
   }
 
   // Pre-load EduPage Timetable from L3 Disk Cache into RAM (Zero cold-start delay)

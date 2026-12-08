@@ -102,6 +102,16 @@ const KNOWN_CORE_FEATURES = Object.freeze({
     trippedReason: null,
     errorCount: 0,
   },
+  FEATURE_SMART_HOLIDAYS: {
+    key: 'FEATURE_SMART_HOLIDAYS',
+    name: "Bayram va Ta'til Aqlli Taqvim Tizimi",
+    state: STATES.ADMIN_ONLY,
+    updatedAt: 0,
+    autoKillTriggered: false,
+    trippedAt: null,
+    trippedReason: null,
+    errorCount: 0,
+  },
 });
 
 function createInitialFeatures() {

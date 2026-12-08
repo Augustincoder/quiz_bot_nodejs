@@ -149,6 +149,7 @@ function buildDashboardKb() {
     ],
     [
       Markup.button.callback('🎛 Feature Flags & Rollout', 'flags_dash'),
+      Markup.button.callback('🎉 Bayram va Ta\'til', 'admin_holidays_dash'),
     ],
     [
       Markup.button.callback('🔄 Yangilash', 'admin_refresh_dashboard'),

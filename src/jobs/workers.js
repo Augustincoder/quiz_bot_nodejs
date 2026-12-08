@@ -240,6 +240,16 @@ function initWorkers(bot, scheduleService) {
       return;
     }
 
+    if (job.name === 'holiday-greeting') {
+      const { userId, message } = job.data || {};
+      if (!userId || !message) return;
+      if (job.id && await isUserSentInJob(job.id, userId)) return;
+      const scheduleWatcher = require('../services/scheduleWatcherService');
+      await scheduleWatcher.sendHolidayGreetingCard(bot, userId, message, { throwOnTransient: true });
+      if (job.id) await markUserSentInJob(job.id, userId);
+      return;
+    }
+
     if (job.name === 'smart-briefing') {
       const { userId, groupName, dayOfWeek, reasonHeader } = job.data || {};
       if (!userId || !groupName) return;
@@ -308,6 +318,22 @@ function initWorkers(bot, scheduleService) {
       logger.debug('Broadcast schedule skipped: Sunday is a day off', { className, userId });
       return;
     }
+
+    // 1b. Holiday / Admin Vacation check (if FEATURE_SMART_HOLIDAYS is enabled for user)
+    try {
+      const featureFlagService = require('../services/featureFlagService');
+      if (await featureFlagService.isFeatureEnabled('FEATURE_SMART_HOLIDAYS', userId)) {
+        const holidayService = require('../services/holidayService');
+        const targetDateIso = job.data.targetDateIso || (isTomorrow
+          ? holidayService.addDaysToIso(holidayService.toTashkentIsoDate(), 1)
+          : holidayService.toTashkentIsoDate());
+        const hStatus = await holidayService.getDateStatus(targetDateIso);
+        if (hStatus.isDayOff && !hStatus.isSunday) {
+          logger.debug('Broadcast schedule skipped: holiday/vacation day off', { className, userId, targetDateIso });
+          return;
+        }
+      }
+    } catch {}
 
     const scheduleText = await scheduleService.fetchTodaySchedule(className, dayOfWeek);
 

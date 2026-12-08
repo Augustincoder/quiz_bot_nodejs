@@ -174,7 +174,11 @@ function getTimetableKeyboard() {
   };
 }
 
-function getTimetableInlineKeyboard(className = null) {
+function getTimetableInlineKeyboard(className = null, userId = null) {
+  const showHolidays = featureFlagService
+    ? featureFlagService.isFeatureEnabledSync("FEATURE_SMART_HOLIDAYS", userId)
+    : false;
+
   const rows = [
     [
       Markup.button.callback("📅 Bugungi jadval", "schedule_today"),
@@ -184,6 +188,7 @@ function getTimetableInlineKeyboard(className = null) {
       Markup.button.callback("🏢 Bo'sh xonalar", "schedule_rooms"),
       Markup.button.callback("🔔 Xabarnomalar", "schedule_notify_settings"),
     ],
+    ...(showHolidays ? [[Markup.button.callback("🎉 Bayramlar va Ta'til taqvimi", "holidays_student_menu")]] : []),
     [
       Markup.button.callback(className ? "✏️ Guruhni o'zgartirish" : "⚙️ Guruhni kiritish", "schedule_settings"),
       Markup.button.callback("🏠 Asosiy Menyu", "back_to_main"),
