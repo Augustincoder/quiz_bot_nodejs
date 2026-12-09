@@ -29,7 +29,23 @@ async function runTests() {
   const adminHandlers = require('../src/handlers/adminHandlers');
   assert(typeof adminHandlers.onBroadcastMessage === 'function', 'onBroadcastMessage must be a function');
   assert(typeof adminHandlers.onBroadcastConfirmInput === 'function', 'onBroadcastConfirmInput must be a function');
-  console.log('  ✅ onBroadcastMessage and onBroadcastConfirmInput are properly exported');
+  assert(typeof adminHandlers.onAdminSearchInput === 'function', 'onAdminSearchInput must be a function');
+  console.log('  ✅ onBroadcastMessage, onBroadcastConfirmInput, and onAdminSearchInput are properly exported');
+
+  // Verify onAdminSearchInput handles short/empty input safely and clears state
+  const searchReplies = [];
+  const searchCtx = {
+    from: { id: 2014973670 },
+    chat: { id: 2014973670 },
+    session: { state: 'admin:search_user', data: {} },
+    message: { text: 'a' },
+    reply: async (text, opts) => { searchReplies.push({ text, opts }); },
+  };
+  await adminHandlers.onAdminSearchInput(searchCtx);
+  assert.strictEqual(searchCtx.session.state, null, 'onAdminSearchInput should clear state');
+  assert.strictEqual(searchReplies.length, 1, 'onAdminSearchInput should reply on short query');
+  assert(searchReplies[0].text.includes('juda qisqa'), 'onAdminSearchInput should warn on short query');
+  console.log('  ✅ onAdminSearchInput executes cleanly and validates short queries');
 
   // Simulate Telegram media group messages (2 photos sent simultaneously with same media_group_id)
   let replies = [];

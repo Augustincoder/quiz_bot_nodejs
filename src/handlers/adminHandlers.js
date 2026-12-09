@@ -53,6 +53,7 @@ function register(bot) {
   bot.action('admin_search_user',      adminGuard(dashboardUsers.cbAdminSearchUser));
   bot.action(/^admin_show_user_\d+$/,  adminGuard(dashboardUsers.cbAdminShowUser));
   bot.action(/^admin_user_stats_\d+$/, adminGuard(dashboardUsers.cbAdminUserStats));
+  bot.action(/^admin_beta_toggle_\d+$/, adminGuard(dashboardUsers.cbAdminToggleBetaUser));
 
   // Stats
   bot.action('admin_stats', adminGuard(dashboardUsers.cbAdminStats));
@@ -81,6 +82,7 @@ module.exports = {
   register,
   onBroadcastMessage: broadcast.onBroadcastMessage,
   onBroadcastConfirmInput: broadcast.onBroadcastConfirmInput,
+  onAdminSearchInput: dashboardUsers.onAdminSearchInput,
   onReplyMessage: dashboardUsers.onReplyMessage,
   onAdmTestId: contentTimetable.onAdmTestId,
   onAdmTextContent: contentTimetable.onAdmTextContent,

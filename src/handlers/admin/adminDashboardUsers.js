@@ -3,6 +3,7 @@
 const { Markup } = require('telegraf');
 const { ADMIN_ID, ADMIN_IDS, SUBJECTS } = require('../../config/config');
 const dbService = require('../../services/dbService');
+const featureFlagService = require('../../services/featureFlagService');
 const logger = require('../../core/logger');
 const {
   States,
@@ -11,6 +12,7 @@ const {
   updateData,
   getData,
   safeEdit,
+  safeCallbackData,
   backToMainKb,
   progressBar,
   parseSuffix,
@@ -104,6 +106,7 @@ async function cbAdminUsersList(ctx) {
     const statsMap = await dbService.getUsersStatsSummaryByIds(
       chunk.map(u => u.telegram_id)
     );
+    const betaSet = new Set((featureFlagService.getBetaUsers?.() || []).map(String));
 
     const lines = chunk.map((u, i) => {
       const st = statsMap.get(String(u.telegram_id)) || null;
@@ -124,10 +127,11 @@ async function cbAdminUsersList(ctx) {
 
       const uid = Number.isSafeInteger(Number(u.telegram_id)) ? u.telegram_id : 0;
       const statusBadge = isUnavailable ? '⚠️' : (isActive ? '🟢' : '⚫');
+      const betaBadge = betaSet.has(String(u.telegram_id)) ? ' 🧪' : '';
       const statsLine = isUnavailable ? '⚠️ Statistika vaqtincha mavjud emas' : `📝 ${history.length} ta test`;
 
       return (
-        `${statusBadge} <b>${p * PER_PAGE + i + 1}.</b> ` +
+        `${statusBadge}${betaBadge} <b>${p * PER_PAGE + i + 1}.</b> ` +
         `<a href="tg://user?id=${uid}">${safeName}</a>${unameDisplay}\n` +
         `   ${statsLine}`
       );
@@ -157,6 +161,7 @@ async function cbAdminUsersList(ctx) {
         nav,
         [
           Markup.button.callback('🔍 Qidirish', 'admin_search_user'),
+          Markup.button.callback('🧪 Beta Tanlash', 'beta_pick_users_0'),
           Markup.button.callback('🔄 Yangilash', `admin_users_page_${p}`),
         ],
         [Markup.button.callback('🔙 Dashboard', 'admin_panel_main')],
@@ -192,7 +197,7 @@ async function cbAdminSearchUser(ctx) {
 
 async function onAdminSearchInput(ctx) {
   clearState(ctx);
-  const rawQuery = (ctx.message.text || '').trim();
+  const rawQuery = (ctx.message?.text || '').trim();
   const query = rawQuery.toLowerCase().replace(/^@/, '');
 
   if (query.length < 2) {
@@ -261,68 +266,111 @@ async function onAdminSearchInput(ctx) {
   }
 }
 
+async function buildUserDetailsPayload(user) {
+  const stats = await dbService.getUserStats(user.telegram_id);
+  const isStatsUnavailable = Boolean(stats?._unavailable || stats?._fetchFailed || stats?._status === 'Unavailable');
+  const history = Array.isArray(stats?.history) ? stats.history : [];
+  const mistakes = history.flatMap(h => h.mistakes || []);
+
+  const avgScore = history.length
+    ? Math.round(
+        history.reduce((s, h) => {
+          if (typeof h.percent === 'number') return s + h.percent;
+          const total = (h.correct || 0) + (h.wrong || 0);
+          const pct = total > 0 ? Math.round(((h.correct || 0) / total) * 100) : 0;
+          return s + pct;
+        }, 0) / history.length
+      )
+    : 0;
+
+  const safeName = escapeHtml(sanitizeForTelegram(user.full_name || 'Ismsiz'));
+  const uname = user.username && user.username !== "yo'q"
+    ? `@${sanitizeForTelegram(user.username)}`
+    : '—';
+
+  const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const isActive = !isStatsUnavailable && history.some(h => (h.timestamp || 0) > sevenDaysAgo);
+  const lastTs = history.length
+    ? history.reduce((max, h) => Math.max(max, h.timestamp || 0), 0)
+    : 0;
+  const lastActivity = lastTs ? new Date(lastTs).toLocaleDateString('uz-UZ') : '—';
+
+  const betaUsers = featureFlagService.getBetaUsers?.() || [];
+  const isBeta = betaUsers.includes(String(user.telegram_id));
+
+  const statsSection = isStatsUnavailable
+    ? `⚠️ <b>STATISTIKA VAQTINCHA MAVJUD EMAS</b>\n<i>Ma'lumotlar bazasi bilan aloqa tiklanganda ko'rinadi.</i>`
+    : `📊 <b>STATISTIKA:</b>\n` +
+      `├─ Testlar: <b>${history.length} ta</b>\n` +
+      `├─ O'rtacha ball: <b>${avgScore}%</b>\n` +
+      `└─ Xatolar: <b>${mistakes.length} ta</b>\n\n` +
+      `${progressBar(avgScore, 100)}`;
+
+  const text =
+    `👤 <b>FOYDALANUVCHI PROFILI</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n\n` +
+    `📛 Ism: <a href="tg://user?id=${user.telegram_id}">${safeName}</a>\n` +
+    `🆔 ID: <code>${user.telegram_id}</code>\n` +
+    `📧 Username: ${uname}\n` +
+    `🎓 Guruh: ${escapeHtml(user.class_name || '—')}\n` +
+    `🧪 Beta tester: <b>${isBeta ? '✅ Ha' : '❌ Yo\'q'}</b>\n` +
+    `📅 Oxirgi faollik: ${lastActivity}\n` +
+    `${isStatsUnavailable ? '⚠️ DB uzilgan' : (isActive ? '🟢 Faol' : '⚫ Nofaol')}\n\n` +
+    statsSection;
+
+  const kb = Markup.inlineKeyboard([
+    [
+      Markup.button.callback('↩️ Javob berish', safeCallbackData(`reply_${user.telegram_id}`)),
+      Markup.button.callback('📊 Batafsil', safeCallbackData(`admin_user_stats_${user.telegram_id}`)),
+    ],
+    [
+      Markup.button.callback(
+        isBeta ? '🗑 Beta\'dan chiqarish' : '🧪 Beta\'ga qo\'shish',
+        safeCallbackData(`admin_beta_toggle_${user.telegram_id}`)
+      ),
+    ],
+    [Markup.button.callback('🔙 Dashboard', 'admin_panel_main')],
+  ]);
+
+  return { text, opts: { parse_mode: 'HTML', ...kb } };
+}
+
 async function showUserDetails(ctx, user) {
   try {
-    const stats = await dbService.getUserStats(user.telegram_id);
-    const isStatsUnavailable = Boolean(stats?._unavailable || stats?._fetchFailed || stats?._status === 'Unavailable');
-    const history = Array.isArray(stats?.history) ? stats.history : [];
-    const mistakes = history.flatMap(h => h.mistakes || []);
-
-    const avgScore = history.length
-      ? Math.round(
-          history.reduce((s, h) => {
-            if (typeof h.percent === 'number') return s + h.percent;
-            const total = (h.correct || 0) + (h.wrong || 0);
-            const pct = total > 0 ? Math.round(((h.correct || 0) / total) * 100) : 0;
-            return s + pct;
-          }, 0) / history.length
-        )
-      : 0;
-
-    const safeName = escapeHtml(sanitizeForTelegram(user.full_name || 'Ismsiz'));
-    const uname = user.username && user.username !== "yo'q"
-      ? `@${sanitizeForTelegram(user.username)}`
-      : '—';
-
-    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
-    const isActive = !isStatsUnavailable && history.some(h => (h.timestamp || 0) > sevenDaysAgo);
-    const lastTs = history.length
-      ? history.reduce((max, h) => Math.max(max, h.timestamp || 0), 0)
-      : 0;
-    const lastActivity = lastTs ? new Date(lastTs).toLocaleDateString('uz-UZ') : '—';
-
-    const statsSection = isStatsUnavailable
-      ? `⚠️ <b>STATISTIKA VAQTINCHA MAVJUD EMAS</b>\n<i>Ma'lumotlar bazasi bilan aloqa tiklanganda ko'rinadi.</i>`
-      : `📊 <b>STATISTIKA:</b>\n` +
-        `├─ Testlar: <b>${history.length} ta</b>\n` +
-        `├─ O'rtacha ball: <b>${avgScore}%</b>\n` +
-        `└─ Xatolar: <b>${mistakes.length} ta</b>\n\n` +
-        `${progressBar(avgScore, 100)}`;
-
-    await ctx.reply(
-      `👤 <b>FOYDALANUVCHI PROFILI</b>\n` +
-      `━━━━━━━━━━━━━━━━━━━━\n\n` +
-      `📛 Ism: <a href="tg://user?id=${user.telegram_id}">${safeName}</a>\n` +
-      `🆔 ID: <code>${user.telegram_id}</code>\n` +
-      `📧 Username: ${uname}\n` +
-      `🎓 Guruh: ${escapeHtml(user.class_name || '—')}\n` +
-      `📅 Oxirgi faollik: ${lastActivity}\n` +
-      `${isStatsUnavailable ? '⚠️ DB uzilgan' : (isActive ? '🟢 Faol' : '⚫ Nofaol')}\n\n` +
-      statsSection,
-      {
-        parse_mode: 'HTML',
-        ...Markup.inlineKeyboard([
-          [
-            Markup.button.callback('↩️ Javob berish', `reply_${user.telegram_id}`),
-            Markup.button.callback('📊 Batafsil', `admin_user_stats_${user.telegram_id}`),
-          ],
-          [Markup.button.callback('🔙 Dashboard', 'admin_panel_main')],
-        ]),
-      }
-    );
+    const { text, opts } = await buildUserDetailsPayload(user);
+    await ctx.reply(text, opts);
   } catch (err) {
     logger.error('showUserDetails', err);
     await ctx.reply('❌ Ma\'lumotlarni yuklab bo\'lmadi.');
+  }
+}
+
+async function cbAdminToggleBetaUser(ctx) {
+  const userId = parseInt(parseSuffix(ctx.callbackQuery?.data || '', 'admin_beta_toggle_'), 10);
+  if (!userId || Number.isNaN(userId)) {
+    return ctx.answerCbQuery('❌ Noto\'g\'ri ID', { show_alert: true }).catch(() => {});
+  }
+
+  try {
+    const strId = String(userId);
+    const betaUsers = featureFlagService.getBetaUsers?.() || [];
+    const wasBeta = betaUsers.includes(strId);
+
+    if (wasBeta) {
+      await featureFlagService.removeBetaUser(strId);
+      await ctx.answerCbQuery('🗑 Beta tester ro\'yxatidan chiqarildi').catch(() => {});
+    } else {
+      await featureFlagService.addBetaUser(strId);
+      await ctx.answerCbQuery('✅ Beta tester qilib qo\'shildi!').catch(() => {});
+    }
+
+    const user = await dbService.getUserByTelegramId(userId);
+    const targetUser = user || { telegram_id: userId, full_name: `ID: ${userId}`, username: null };
+    const { text, opts } = await buildUserDetailsPayload(targetUser);
+    await safeEdit(ctx, text, opts);
+  } catch (err) {
+    logger.error('cbAdminToggleBetaUser', err);
+    await ctx.answerCbQuery('❌ Xatolik yuz berdi', { show_alert: true }).catch(() => {});
   }
 }
 
@@ -710,6 +758,7 @@ module.exports = {
   showUserDetails,
   cbAdminShowUser,
   cbAdminUserStats,
+  cbAdminToggleBetaUser,
   cbAdminStats,
   cbReplyStart,
   onReplyMessage,

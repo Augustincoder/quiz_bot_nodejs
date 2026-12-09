@@ -520,7 +520,7 @@ async function runTests() {
   assert(docxFlowSrc.includes('aiRateLimiter.checkUserLimit') && docxFlowSrc.includes('aiRateLimiter.recordUserUsage'), 'docxImportFlow must enforce user AI quota');
   const adminFacade = require('../src/handlers/adminHandlers');
   for (const fnName of [
-    'register', 'onBroadcastMessage', 'onBroadcastConfirmInput', 'onReplyMessage',
+    'register', 'onBroadcastMessage', 'onBroadcastConfirmInput', 'onAdminSearchInput', 'onReplyMessage',
     'onAdmTestId', 'onAdmTextContent', 'onAdmDocxContent', 'onTimetableUploadMessage',
     'cmdEduPageStatus', 'cmdEduPageTest', 'cmdUploadTimetable', 'onContactMessage',
   ]) {

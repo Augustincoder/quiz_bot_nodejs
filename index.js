@@ -562,6 +562,7 @@ bot.on("message", async (ctx, next) => {
     [States.ADMIN_WARNING]: () => handlers.contact.onAdminWarningInput && handlers.contact.onAdminWarningInput(ctx),
     [States.ADMIN_HOLIDAY_ADD]: () => handlers.holidays.onHolidayAddInput && handlers.holidays.onHolidayAddInput(ctx),
     [States.ADMIN_HOLIDAY_GREETING]: () => handlers.holidays.onHolidayGreetingInput && handlers.holidays.onHolidayGreetingInput(ctx),
+    [States.ADMIN_BETA_ADD]: () => handlers.featureFlags.onBetaAddInput && handlers.featureFlags.onBetaAddInput(ctx),
     [States.WEATHER_CUSTOM_MORNING]: () => handlers.weather.onCustomWeatherTimeInput && handlers.weather.onCustomWeatherTimeInput(ctx, 'morning'),
     [States.WEATHER_CUSTOM_AFTERNOON]: () => handlers.weather.onCustomWeatherTimeInput && handlers.weather.onCustomWeatherTimeInput(ctx, 'afternoon'),
 

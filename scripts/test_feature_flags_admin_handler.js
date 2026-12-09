@@ -316,8 +316,181 @@ async function runTests() {
     const hasResetAction = registeredActions.some(a => a instanceof RegExp && a.test('flag_reset_TEST'));
     assert(hasToggleAction, 'Must register regex action for flag_toggle_');
     assert(hasResetAction, 'Must register regex action for flag_reset_');
+    assert(registeredActions.includes('beta_manage'), 'Must register beta_manage action');
+    assert(registeredActions.includes('beta_add_prompt'), 'Must register beta_add_prompt action');
+    assert(registeredActions.includes('beta_add_cancel'), 'Must register beta_add_cancel action');
+    assert(registeredActions.some(a => a instanceof RegExp && a.test('beta_pick_users_0')), 'Must register beta_pick_users_ regex');
+    assert(registeredActions.some(a => a instanceof RegExp && a.test('beta_pick_tg_123_0')), 'Must register beta_pick_tg_ regex');
+    assert(registeredActions.some(a => a instanceof RegExp && a.test('beta_pick_add_123')), 'Must register beta_pick_add_ regex');
+    assert(registeredActions.some(a => a instanceof RegExp && a.test('beta_rm_123')), 'Must register beta_rm_ regex');
 
     console.log('  ✅ register(bot) binds all commands and interactive actions');
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // 7. INTERACTIVE BETA USER PICKER, SEARCH & PROFILE TOGGLE
+  // ─────────────────────────────────────────────────────────────
+  console.log('\n7. Testing Interactive Beta Management & User Picker:');
+  {
+    const {
+      parseMultipleBetaTargets,
+      normalizeBetaTarget,
+      cbBetaManage,
+      cbBetaAddPrompt,
+      cbBetaAddCancel,
+      onBetaAddInput,
+      cbBetaPickUsers,
+      cbBetaPickToggle,
+      cbBetaPickAdd,
+      cbBetaRemoveOne,
+    } = handler;
+    const { States } = require('../src/core/utils');
+    const dbService = require('../src/services/dbService');
+
+    assert.strictEqual(normalizeBetaTarget('https://t.me/test_student'), 'test_student');
+    assert.strictEqual(normalizeBetaTarget('t.me/test_student?start=1'), 'test_student');
+    assert.deepStrictEqual(parseMultipleBetaTargets('@ali, @vali, 123456'), ['ali', 'vali', '123456']);
+    assert.deepStrictEqual(parseMultipleBetaTargets('Alisher Navoiy'), ['Alisher Navoiy']);
+
+    // Stub dbService methods for isolated DB-free testing
+    const origSearchUsers = dbService.searchUsers;
+    const origGetUser = dbService.getUserByTelegramId;
+    const origGetPaginated = dbService.getUsersPaginated;
+    const origGetStats = dbService.getUserStats;
+
+    const fakeUsers = [
+      { telegram_id: 901001, username: 'ali_uz', full_name: 'Ali Karimov', class_name: '10-A' },
+      { telegram_id: 901002, username: 'alisher_dev', full_name: 'Alisher Valiyev', class_name: '11-B' },
+      { telegram_id: 901003, username: 'madina_s', full_name: 'Madina Sobirova', class_name: '9-A' },
+    ];
+
+    dbService.searchUsers = async (q) => {
+      const lq = String(q).toLowerCase();
+      return fakeUsers.filter(
+        u => String(u.telegram_id) === lq ||
+          (u.username || '').toLowerCase().includes(lq) ||
+          (u.full_name || '').toLowerCase().includes(lq)
+      );
+    };
+    dbService.getUserByTelegramId = async (id) => fakeUsers.find(u => String(u.telegram_id) === String(id)) || null;
+    dbService.getUsersPaginated = async (page = 0, limit = 8) => ({
+      users: fakeUsers.slice(page * limit, (page + 1) * limit),
+      total: fakeUsers.length,
+    });
+    dbService.getUserStats = async () => ({ history: [], total_correct: 0, total_wrong: 0 });
+
+    try {
+      resetLocalState();
+      setAdminList([ADMIN_ID]);
+
+      function createInteractiveCtx(textOrData, isCb = false, match = null, extraMsg = {}) {
+        const messages = [];
+        const edits = [];
+        const answers = [];
+        const ctx = {
+          from: { id: ADMIN_ID, username: 'tester_admin' },
+          chat: { id: ADMIN_ID, type: 'private' },
+          session: { state: null, data: {} },
+          message: !isCb ? { text: textOrData, ...extraMsg } : undefined,
+          callbackQuery: isCb ? { data: textOrData } : undefined,
+          match,
+          reply: async (txt, opts) => { messages.push({ txt, opts }); return { message_id: 201 }; },
+          editMessageText: async (txt, opts) => { edits.push({ txt, opts }); return true; },
+          answerCbQuery: async (txt, opts) => { answers.push({ txt, opts }); return true; },
+          _messages: messages,
+          _edits: edits,
+          _answers: answers,
+        };
+        return ctx;
+      }
+
+      // 7a. Prompt sets States.ADMIN_BETA_ADD and cancel clears it
+      const promptCtx = createInteractiveCtx('beta_add_prompt', true);
+      await cbBetaAddPrompt(promptCtx);
+      assert.strictEqual(promptCtx.session.state, States.ADMIN_BETA_ADD, 'Prompt must set ADMIN_BETA_ADD state');
+      assert(promptCtx._edits[0].txt.includes('BETA TESTER'), 'Prompt should display instructions');
+
+      const cancelCtx = createInteractiveCtx('beta_add_cancel', true);
+      cancelCtx.session.state = States.ADMIN_BETA_ADD;
+      await cbBetaAddCancel(cancelCtx);
+      assert.strictEqual(cancelCtx.session.state, null, 'Cancel must clear ADMIN_BETA_ADD state');
+
+      // 7b. Exact username input adds user & clears state
+      const usernameCtx = createInteractiveCtx('@ali_uz');
+      usernameCtx.session.state = States.ADMIN_BETA_ADD;
+      await onBetaAddInput(usernameCtx);
+      assert.strictEqual(usernameCtx.session.state, null, 'Exact match should clear state');
+      assert(getBetaUsers().includes('901001'), 'Exact username @ali_uz should resolve to 901001 and add to beta');
+      assert(usernameCtx._messages[0].txt.includes('Ali Karimov'), 'Confirmation should show full name');
+
+      // 7c. Multi-target batch input adds multiple users
+      const batchCtx = createInteractiveCtx('@madina_s, 777888999');
+      batchCtx.session.state = States.ADMIN_BETA_ADD;
+      await onBetaAddInput(batchCtx);
+      assert(getBetaUsers().includes('901003'), 'Batch input should add @madina_s (901003)');
+      assert(getBetaUsers().includes('777888999'), 'Batch input should add numeric ID 777888999');
+
+      // 7d. Ambiguous query ("ali") returns clickable candidate buttons
+      const ambigCtx = createInteractiveCtx('ali');
+      ambigCtx.session.state = States.ADMIN_BETA_ADD;
+      await onBetaAddInput(ambigCtx);
+      const candBtns = ambigCtx._messages[0].opts.reply_markup.inline_keyboard.flat();
+      assert(candBtns.some(b => b.callback_data === 'beta_pick_add_901002'), 'Ambiguous query should offer candidate button for Alisher');
+
+      // Clicking candidate adds user
+      const pickAddCtx = createInteractiveCtx('beta_pick_add_901002', true, ['beta_pick_add_901002', '901002']);
+      await cbBetaPickAdd(pickAddCtx);
+      assert(getBetaUsers().includes('901002'), 'Candidate button must add 901002 to beta');
+
+      // 7e. Forwarded message adds user directly
+      const fwdCtx = createInteractiveCtx('', false, null, {
+        text: undefined,
+        forward_from: { id: 555666777, first_name: 'Forwarded', last_name: 'Tester', username: 'fwd_user' },
+      });
+      fwdCtx.session.state = States.ADMIN_BETA_ADD;
+      await onBetaAddInput(fwdCtx);
+      assert(getBetaUsers().includes('555666777'), 'Forwarded message must add sender to beta');
+
+      // 7f. Paginated user picker & 1-tap toggle
+      const pickListCtx = createInteractiveCtx('beta_pick_users_0', true, ['beta_pick_users_0', '0']);
+      await cbBetaPickUsers(pickListCtx);
+      const pickBtns = pickListCtx._edits[0].opts.reply_markup.inline_keyboard.flat();
+      assert(pickBtns.some(b => b.callback_data === 'beta_pick_tg_901001_0'), 'Picker must list user toggle buttons');
+
+      const togglePickCtx = createInteractiveCtx('beta_pick_tg_901001_0', true, ['beta_pick_tg_901001_0', '901001', '0']);
+      await cbBetaPickToggle(togglePickCtx);
+      assert(!getBetaUsers().includes('901001'), '1-tap toggle should remove already-beta user 901001');
+
+      await cbBetaPickToggle(togglePickCtx);
+      assert(getBetaUsers().includes('901001'), '2nd tap should re-add user 901001');
+
+      // 7g. cbBetaManage & 1-tap remove button
+      const manageCtx = createInteractiveCtx('beta_manage', true);
+      await cbBetaManage(manageCtx);
+      assert(manageCtx._edits[0].txt.includes('Ali Karimov'), 'Beta manage panel should enrich user names');
+
+      const rmCtx = createInteractiveCtx('beta_rm_901001', true, ['beta_rm_901001', '901001']);
+      await cbBetaRemoveOne(rmCtx);
+      assert(!getBetaUsers().includes('901001'), '1-tap remove must remove 901001');
+
+      // 7h. Admin User Profile 1-tap Beta toggle
+      const dashboardUsers = require('../src/handlers/admin/adminDashboardUsers');
+      const profileToggleCtx = createInteractiveCtx('admin_beta_toggle_901001', true);
+      await dashboardUsers.cbAdminToggleBetaUser(profileToggleCtx);
+      assert(getBetaUsers().includes('901001'), 'User profile toggle should add 901001 to beta');
+      assert(profileToggleCtx._edits[0].txt.includes('Beta tester: <b>✅ Ha</b>'), 'Updated profile should show beta active');
+
+      await dashboardUsers.cbAdminToggleBetaUser(profileToggleCtx);
+      assert(!getBetaUsers().includes('901001'), '2nd profile toggle should remove 901001 from beta');
+      assert(profileToggleCtx._edits[1].txt.includes('Beta tester: <b>❌ Yo\'q</b>'), 'Updated profile should show beta inactive');
+
+      console.log('  ✅ Interactive beta search, picker, forward, batch add, and profile toggle verified');
+    } finally {
+      dbService.searchUsers = origSearchUsers;
+      dbService.getUserByTelegramId = origGetUser;
+      dbService.getUsersPaginated = origGetPaginated;
+      dbService.getUserStats = origGetStats;
+    }
   }
 
   console.log('\n🎉 ALL TESTS PASSED SUCCESSFULLY! 🚀');
