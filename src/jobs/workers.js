@@ -250,6 +250,16 @@ function initWorkers(bot, scheduleService) {
       return;
     }
 
+    if (job.name === 'weather-alert') {
+      const { userId, message } = job.data || {};
+      if (!userId || !message) return;
+      if (job.id && await isUserSentInJob(job.id, userId)) return;
+      const weatherAlertDispatcher = require('../services/weatherAlertDispatcher');
+      await weatherAlertDispatcher.sendWeatherAlertMessage(bot, userId, message, { throwOnTransient: true });
+      if (job.id) await markUserSentInJob(job.id, userId);
+      return;
+    }
+
     if (job.name === 'smart-briefing') {
       const { userId, groupName, dayOfWeek, reasonHeader } = job.data || {};
       if (!userId || !groupName) return;

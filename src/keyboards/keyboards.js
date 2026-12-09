@@ -178,6 +178,13 @@ function getTimetableInlineKeyboard(className = null, userId = null) {
   const showHolidays = featureFlagService
     ? featureFlagService.isFeatureEnabledSync("FEATURE_SMART_HOLIDAYS", userId)
     : false;
+  const showWeather = featureFlagService
+    ? featureFlagService.isFeatureEnabledSync("FEATURE_SMART_WEATHER", userId)
+    : false;
+
+  const extraRow = [];
+  if (showHolidays) extraRow.push(Markup.button.callback("🎉 Bayramlar va Ta'til", "holidays_student_menu"));
+  if (showWeather) extraRow.push(Markup.button.callback("🌦 Aqlli Ob-havo", "weather_live"));
 
   const rows = [
     [
@@ -188,7 +195,7 @@ function getTimetableInlineKeyboard(className = null, userId = null) {
       Markup.button.callback("🏢 Bo'sh xonalar", "schedule_rooms"),
       Markup.button.callback("🔔 Xabarnomalar", "schedule_notify_settings"),
     ],
-    ...(showHolidays ? [[Markup.button.callback("🎉 Bayramlar va Ta'til taqvimi", "holidays_student_menu")]] : []),
+    ...(extraRow.length > 0 ? [extraRow] : []),
     [
       Markup.button.callback(className ? "✏️ Guruhni o'zgartirish" : "⚙️ Guruhni kiritish", "schedule_settings"),
       Markup.button.callback("🏠 Asosiy Menyu", "back_to_main"),
@@ -201,11 +208,14 @@ function getTimetableInlineKeyboard(className = null, userId = null) {
 /**
  * Builds Smart Schedule v2 notification settings interactive inline keyboard
  */
-function getScheduleV2SettingsKeyboard(prefs) {
+function getScheduleV2SettingsKeyboard(prefs, userId = null) {
   const mode = prefs.notify_mode || 'shift_aware';
   const offset = Number(prefs.offset_minutes) || 60;
   const bell = prefs.pre_class_5min_bell !== false;
   const bld = prefs.building_change_alert !== false;
+  const showWeather = featureFlagService
+    ? featureFlagService.isFeatureEnabledSync("FEATURE_SMART_WEATHER", userId)
+    : false;
 
   return Markup.inlineKeyboard([
     // Row 1: Shift-aware auto mode (recommended)
@@ -232,6 +242,7 @@ function getScheduleV2SettingsKeyboard(prefs) {
     [
       Markup.button.callback(`🏢 Bino almashinuvi: ${bld ? 'YOQILGAN ✅' : 'O\'CHIQ ❌'}`, 'v2_toggle_bld'),
     ],
+    ...(showWeather ? [[Markup.button.callback('🌦 Ob-havo eslatma sozlamalari', 'weather_settings')]] : []),
     // Row 5: Notes & Group settings shortcuts
     [
       Markup.button.callback('📝 Vazifalarim (/mynotes)', 'note_mynotes'),

@@ -10,6 +10,7 @@ const postgres = require('../lib/postgres');
 const userRepository = require('../repositories/userRepository');
 const testRepository = require('../repositories/testRepository');
 const scheduleRepository = require('../repositories/scheduleRepository');
+const weatherRepository = require('../repositories/weatherRepository');
 const dbHelper = require('../repositories/dbHelper');
 
 // Bounded cache constants & architecture references:
@@ -32,6 +33,7 @@ function sweepL1Caches() {
     userRepository.sweepUserCaches();
     testRepository.sweepTestCaches();
     scheduleRepository.sweepScheduleCaches();
+    weatherRepository.sweepWeatherCaches();
   } catch {}
 }
 
@@ -136,6 +138,12 @@ module.exports = {
   cleanupDueNotesCache: scheduleRepository.cleanupDueNotesCache,
   MAX_DUE_NOTES_CACHE,
   sweepL1Caches,
+
+  // Smart Weather Settings
+  getUserWeatherSettings: weatherRepository.getUserWeatherSettings,
+  upsertUserWeatherSettings: weatherRepository.upsertUserWeatherSettings,
+  getAllWeatherSettingsMap: weatherRepository.getAllWeatherSettingsMap,
+  invalidateWeatherPrefsCache: weatherRepository.invalidateWeatherPrefsCache,
 
   // Error handling & recovery helpers
   recordDbError: dbHelper.recordDbError,

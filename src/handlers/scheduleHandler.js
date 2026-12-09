@@ -796,7 +796,7 @@ async function renderNotifySettings(ctx, alertMessage = null) {
     `🏢 <b>Bino almashinuvi ogohlantirishi:</b> ${prefs.building_change_alert ? '✅ Yoqilgan' : '❌ O‘chirilgan'}\n\n` +
     `👇 <i>O‘zingizga eng qulay eslatma rejimini tanlang:</i>`;
 
-  const kb = getScheduleV2SettingsKeyboard(prefs);
+  const kb = getScheduleV2SettingsKeyboard(prefs, userId);
 
   if (ctx.callbackQuery) {
     if (alertMessage) {

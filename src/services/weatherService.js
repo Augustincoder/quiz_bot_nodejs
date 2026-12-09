@@ -1,0 +1,735 @@
+'use strict';
+
+/**
+ * Core Weather Intelligence Service (Open-Meteo + Singleflight + Multi-Tier Cache)
+ *
+ * Features:
+ * - Single global Open-Meteo fetch for Tashkent (15m L1, 20m L2 Redis, 4h stale fallback)
+ * - WMO weather code interpretation (rain, snow, fog, freezing rain, storm, wind)
+ * - Shift commute analysis: arrival vs dismissal temperature, sudden drop detection
+ * - Smart winter/seasonal clothing & umbrella recommendations
+ * - HTML card formatters with strict XSS escaping
+ */
+
+const { URLSearchParams } = require('url');
+const logger = require('../core/logger');
+const config = require('../config/config');
+const { escapeHtml } = require('../core/utils');
+const errorReporter = require('./errorReporterService');
+
+const L1_FRESH_TTL_MS = 15 * 60 * 1000;
+const L1_STALE_TTL_MS = 4 * 60 * 60 * 1000;
+const REDIS_KEY_FRESH = 'weather:forecast:tashkent:v1';
+const REDIS_KEY_STALE = 'weather:forecast:tashkent:stale';
+const REDIS_FRESH_TTL_SEC = 20 * 60;
+const REDIS_STALE_TTL_SEC = 4 * 60 * 60;
+
+let _l1Cache = null; // { data, freshUntil, staleUntil }
+let _inFlightFetch = null;
+let _customFetcherForTests = null;
+
+function getRedisClient() {
+  if (!process.env.REDIS_URL) return null;
+  try {
+    const r = require('./redisService');
+    if (r && !r.isDummy) return r;
+  } catch {}
+  return null;
+}
+
+function setWeatherFetcherForTests(fn) {
+  _customFetcherForTests = typeof fn === 'function' ? fn : null;
+}
+
+function clearWeatherCache() {
+  _l1Cache = null;
+  _inFlightFetch = null;
+}
+
+function buildOpenMeteoUrl() {
+  const lat = Number.isFinite(config.WEATHER_LAT) ? config.WEATHER_LAT : 41.3111;
+  const lon = Number.isFinite(config.WEATHER_LON) ? config.WEATHER_LON : 69.2797;
+  const params = new URLSearchParams({
+    latitude: String(lat),
+    longitude: String(lon),
+    current: 'temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m',
+    hourly: 'temperature_2m,apparent_temperature,relative_humidity_2m,precipitation_probability,precipitation,rain,snowfall,weather_code,wind_speed_10m,wind_gusts_10m,visibility',
+    daily: 'temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_probability_max',
+    timezone: 'Asia/Tashkent',
+    forecast_days: '2',
+  });
+  return `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
+}
+
+async function fetchOpenMeteoRaw() {
+  if (_customFetcherForTests) {
+    return _customFetcherForTests();
+  }
+  const url = buildOpenMeteoUrl();
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    throw new Error(`Open-Meteo HTTP ${res.status}`);
+  }
+  const json = await res.json();
+  if (!json || !json.hourly || !Array.isArray(json.hourly.time)) {
+    throw new Error('Open-Meteo returned invalid forecast payload');
+  }
+  return json;
+}
+
+async function getTashkentForecast(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && _l1Cache && now < _l1Cache.freshUntil) {
+    return _l1Cache.data;
+  }
+
+  if (_inFlightFetch) {
+    return _inFlightFetch;
+  }
+
+  _inFlightFetch = (async () => {
+    const redis = _customFetcherForTests ? null : getRedisClient();
+
+    if (!forceRefresh && redis && typeof redis.get === 'function') {
+      try {
+        const raw = await redis.get(REDIS_KEY_FRESH);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          _l1Cache = {
+            data: parsed,
+            freshUntil: Date.now() + L1_FRESH_TTL_MS,
+            staleUntil: Date.now() + L1_STALE_TTL_MS,
+          };
+          return parsed;
+        }
+      } catch (e) {
+        logger.debug('weatherService Redis fresh read failed', { error: e.message });
+      }
+    }
+
+    try {
+      const freshData = await fetchOpenMeteoRaw();
+      const ts = Date.now();
+      _l1Cache = {
+        data: freshData,
+        freshUntil: ts + L1_FRESH_TTL_MS,
+        staleUntil: ts + L1_STALE_TTL_MS,
+      };
+      if (redis && typeof redis.set === 'function') {
+        const serialized = JSON.stringify(freshData);
+        redis.set(REDIS_KEY_FRESH, serialized, 'EX', REDIS_FRESH_TTL_SEC).catch(() => {});
+        redis.set(REDIS_KEY_STALE, serialized, 'EX', REDIS_STALE_TTL_SEC).catch(() => {});
+      }
+      return freshData;
+    } catch (fetchErr) {
+      logger.warn('weatherService fetch failed, attempting stale fallback', { error: fetchErr.message });
+      errorReporter.report(fetchErr, { source: 'weatherService.fetch', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+
+      if (_l1Cache && Date.now() < _l1Cache.staleUntil) {
+        return _l1Cache.data;
+      }
+
+      if (redis && typeof redis.get === 'function') {
+        try {
+          const staleRaw = await redis.get(REDIS_KEY_STALE);
+          if (staleRaw) {
+            const parsedStale = JSON.parse(staleRaw);
+            _l1Cache = {
+              data: parsedStale,
+              freshUntil: Date.now() + 2 * 60 * 1000,
+              staleUntil: Date.now() + L1_STALE_TTL_MS,
+            };
+            return parsedStale;
+          }
+        } catch {}
+      }
+
+      throw fetchErr;
+    } finally {
+      _inFlightFetch = null;
+    }
+  })();
+
+  return _inFlightFetch;
+}
+
+// ── WMO Weather Code Interpreter ─────────────────────────────────────────────
+
+function interpretWmoCode(code) {
+  const c = Number(code);
+  const base = {
+    label: 'O‘zgaruvchan havo',
+    emoji: '🌤',
+    isRain: false,
+    isSnow: false,
+    isFog: false,
+    isFreezing: false,
+    isStorm: false,
+    isSevere: false,
+  };
+
+  if (c === 0) return { ...base, label: 'Ochiq va quyoshli', emoji: '☀️' };
+  if (c === 1) return { ...base, label: 'Asosan ochiq', emoji: '🌤' };
+  if (c === 2) return { ...base, label: 'Qisman bulutli', emoji: '⛅️' };
+  if (c === 3) return { ...base, label: 'Bulutli', emoji: '☁️' };
+
+  if (c === 45 || c === 48) {
+    return {
+      ...base,
+      label: c === 48 ? 'Muzlovchi tuman (qirov)' : 'Tuman',
+      emoji: '🌫',
+      isFog: true,
+      isFreezing: c === 48,
+      isSevere: true,
+    };
+  }
+
+  if (c >= 51 && c <= 55) {
+    return { ...base, label: 'Mayda yomg‘ir (shivalash)', emoji: '🌦', isRain: true };
+  }
+  if (c === 56 || c === 57) {
+    return {
+      ...base,
+      label: 'Muzlovchi yomg‘ir (yaxmalak xavfi)',
+      emoji: '🧊',
+      isRain: true,
+      isFreezing: true,
+      isSevere: true,
+    };
+  }
+  if (c === 61 || c === 63 || c === 65) {
+    const heavy = c === 65;
+    return {
+      ...base,
+      label: heavy ? 'Kuchli yomg‘ir' : (c === 63 ? 'O‘rtacha yomg‘ir' : 'Yengil yomg‘ir'),
+      emoji: '🌧',
+      isRain: true,
+      isSevere: heavy,
+    };
+  }
+  if (c === 66 || c === 67) {
+    return {
+      ...base,
+      label: 'Muzli yomg‘ir (sirpanchiq)',
+      emoji: '🧊',
+      isRain: true,
+      isFreezing: true,
+      isSevere: true,
+    };
+  }
+  if ((c >= 71 && c <= 77) || c === 85 || c === 86) {
+    const heavy = c === 75 || c === 86;
+    return {
+      ...base,
+      label: heavy ? 'Kuchli qor yog‘ishi' : (c === 77 ? 'Qor donalari' : 'Qor yog‘ishi'),
+      emoji: '❄️',
+      isSnow: true,
+      isSevere: true,
+    };
+  }
+  if (c >= 80 && c <= 82) {
+    return {
+      ...base,
+      label: c === 82 ? 'Kuchli jala yomg‘ir' : 'Jala yomg‘ir',
+      emoji: '🌧',
+      isRain: true,
+      isSevere: c >= 81,
+    };
+  }
+  if (c >= 95 && c <= 99) {
+    return {
+      ...base,
+      label: c >= 96 ? 'Momaqaldiroq va do‘l' : 'Momaqaldiroq',
+      emoji: '⛈',
+      isRain: true,
+      isStorm: true,
+      isSevere: true,
+    };
+  }
+
+  return base;
+}
+
+// ── Hourly Lookup & Interpolation ────────────────────────────────────────────
+
+function numAt(arr, idx, fallback = 0) {
+  if (!Array.isArray(arr) || idx < 0 || idx >= arr.length) return fallback;
+  const v = Number(arr[idx]);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function round1(n) {
+  return Math.round((Number(n) || 0) * 10) / 10;
+}
+
+function getHourSnapshot(forecast, dateIso, minutesFromMidnight) {
+  const hourly = forecast?.hourly;
+  if (!hourly || !Array.isArray(hourly.time) || hourly.time.length === 0) {
+    return null;
+  }
+
+  const clampedMin = Math.max(0, Math.min(23 * 60 + 59, Number(minutesFromMidnight) || 0));
+  const hourFloor = Math.floor(clampedMin / 60);
+  const frac = (clampedMin % 60) / 60;
+  const targetPrefix = `${dateIso}T${String(hourFloor).padStart(2, '0')}:00`;
+
+  let idx0 = hourly.time.indexOf(targetPrefix);
+  if (idx0 === -1) {
+    const dayPrefix = `${dateIso}T`;
+    idx0 = hourly.time.findIndex((t) => typeof t === 'string' && t.startsWith(dayPrefix));
+    if (idx0 === -1) idx0 = 0;
+  }
+  const idx1 = Math.min(idx0 + 1, hourly.time.length - 1);
+
+  const temp0 = numAt(hourly.temperature_2m, idx0, 0);
+  const temp1 = numAt(hourly.temperature_2m, idx1, temp0);
+  const feels0 = numAt(hourly.apparent_temperature, idx0, temp0);
+  const feels1 = numAt(hourly.apparent_temperature, idx1, feels0);
+
+  const temp = round1(temp0 + (temp1 - temp0) * frac);
+  const feelsLike = round1(feels0 + (feels1 - feels0) * frac);
+  const nearestIdx = frac >= 0.5 ? idx1 : idx0;
+
+  const weatherCode = numAt(hourly.weather_code, nearestIdx, 0);
+  const condition = interpretWmoCode(weatherCode);
+
+  return {
+    timeIso: hourly.time[nearestIdx] || targetPrefix,
+    temp,
+    feelsLike,
+    humidity: Math.round(numAt(hourly.relative_humidity_2m, nearestIdx, 0)),
+    precipProb: Math.round(numAt(hourly.precipitation_probability, nearestIdx, 0)),
+    precipitation: round1(numAt(hourly.precipitation, nearestIdx, 0)),
+    rain: round1(numAt(hourly.rain, nearestIdx, 0)),
+    snowfall: round1(numAt(hourly.snowfall, nearestIdx, 0)),
+    windSpeed: round1(numAt(hourly.wind_speed_10m, nearestIdx, 0)),
+    windGusts: round1(numAt(hourly.wind_gusts_10m, nearestIdx, 0)),
+    visibility: Math.round(numAt(hourly.visibility, nearestIdx, 10000)),
+    weatherCode,
+    condition,
+  };
+}
+
+// ── Hazards & Sudden Drop Analyzer ───────────────────────────────────────────
+
+function detectHazards(snapshot, extraSnapshots = [], dropAnalysis = null) {
+  const all = [snapshot, ...(Array.isArray(extraSnapshots) ? extraSnapshots : [])].filter(Boolean);
+  const hazards = [];
+  const added = new Set();
+
+  const pushHazard = (h) => {
+    if (added.has(h.code)) return;
+    added.add(h.code);
+    hazards.push(h);
+  };
+
+  if (dropAnalysis && dropAnalysis.isSuddenDrop) {
+    const dropStr = dropAnalysis.crossedFreezing
+      ? `Harorat +${dropAnalysis.arrivalTemp}°C dan ${dropAnalysis.effectiveNowTemp}°C gacha (0°C dan pastga) tushib ketdi!`
+      : `Havo kelgan vaqtingizga nisbatan ${dropAnalysis.tempDropFromArrival}°C ga keskin sovib ketdi (${dropAnalysis.arrivalTemp}°C ➔ ${dropAnalysis.effectiveNowTemp}°C).`;
+    pushHazard({
+      code: 'SUDDEN_DROP',
+      emoji: '📉🥶',
+      severity: 'high',
+      title: 'Harorat keskin tushib ketdi!',
+      tip: dropStr,
+    });
+  }
+
+  for (const s of all) {
+    const c = s.condition || interpretWmoCode(s.weatherCode);
+
+    if (c.isStorm) {
+      pushHazard({
+        code: 'STORM',
+        emoji: '⛈',
+        severity: 'high',
+        title: c.label,
+        tip: 'Momaqaldiroq va kuchli shamoldan ehtiyot bo‘ling, ochiq joylarda uzoq qolmang.',
+      });
+    }
+    if (c.isFreezing || (s.temp <= 0 && (s.rain > 0 || s.precipitation > 0))) {
+      pushHazard({
+        code: 'FREEZING_RAIN',
+        emoji: '🧊',
+        severity: 'high',
+        title: 'Muzlovchi yomg‘ir va yaxmalak xavfi',
+        tip: 'Yo‘llar sirpanchiq bo‘lishi mumkin — qulay va sirpanmaydigan oyoq kiyim kiying.',
+      });
+    }
+    if (c.isSnow || s.snowfall > 0) {
+      pushHazard({
+        code: 'SNOW',
+        emoji: '❄️',
+        severity: 'high',
+        title: c.label || 'Qor yog‘ishi',
+        tip: 'Issiq kurtka, bosh kiyim va suv o‘tkazmaydigan oyoq kiyim tavsiya etiladi.',
+      });
+    }
+    if (c.isRain || s.rain > 0 || s.precipProb >= 55) {
+      pushHazard({
+        code: 'RAIN',
+        emoji: '🌧',
+        severity: s.rain >= 2 ? 'high' : 'medium',
+        title: c.isRain ? c.label : `Yomg‘ir ehtimoli yuqori (${s.precipProb}%)`,
+        tip: 'O‘zingiz bilan soyabon (zontik) olishni unutmang!',
+      });
+    }
+    if (c.isFog || (s.visibility > 0 && s.visibility < 1000)) {
+      pushHazard({
+        code: 'FOG',
+        emoji: '🌫',
+        severity: 'medium',
+        title: c.isFog ? c.label : `Ko‘rish masofasi past (${s.visibility} m tuman)`,
+        tip: 'Tuman tufayli yo‘llarda ehtiyot bo‘ling va vaqtni zaxira bilan rejalang.',
+      });
+    }
+    if (s.windGusts >= 40 || s.windSpeed >= 28) {
+      pushHazard({
+        code: 'STRONG_WIND',
+        emoji: '💨',
+        severity: 'medium',
+        title: `Kuchli shamol (${Math.round(Math.max(s.windGusts, s.windSpeed))} km/soat)`,
+        tip: 'Shamolga chidamli ustki kiyim kiying, soyabon ishlatishda ehtiyot bo‘ling.',
+      });
+    }
+    if (s.temp <= -5 || s.feelsLike <= -8) {
+      pushHazard({
+        code: 'EXTREME_COLD',
+        emoji: '🥶',
+        severity: 'high',
+        title: `Kuchli sovuq (${s.temp}°C, his etilishi ${s.feelsLike}°C)`,
+        tip: 'Qalin issiq kiyim, sharf va qo‘lqop kiyish zarur.',
+      });
+    }
+    if (s.temp >= 36) {
+      pushHazard({
+        code: 'EXTREME_HEAT',
+        emoji: '🥵',
+        severity: 'medium',
+        title: `Jazirama issiq (${s.temp}°C)`,
+        tip: 'Yengil kiyining va o‘zingiz bilan suv olib yuring.',
+      });
+    }
+  }
+
+  return hazards;
+}
+
+function analyzeCommuteWeather(forecast, options = {}) {
+  const {
+    dateIso,
+    arrivalMin = 8 * 60,
+    dismissalMin = 12 * 60 + 20,
+    nowMin = arrivalMin,
+    tempDropThresholdC = 5,
+  } = options;
+
+  const atArrival = getHourSnapshot(forecast, dateIso, arrivalMin);
+  const atDismissal = getHourSnapshot(forecast, dateIso, dismissalMin);
+  const currentSnap = getHourSnapshot(forecast, dateIso, nowMin) || atArrival;
+
+  let current = currentSnap;
+  if (forecast?.current && Math.abs(nowMin - arrivalMin) > 15 && nowMin === options.nowMin && !options.ignoreCurrentBlock) {
+    // Prefer hourly snapshot for deterministic historical/future tests; use current block only if matching live hour
+  }
+
+  const daily = forecast?.daily || {};
+  let dayIdx = Array.isArray(daily.time) ? daily.time.indexOf(dateIso) : 0;
+  if (dayIdx < 0) dayIdx = 0;
+  const dayMin = round1(numAt(daily.temperature_2m_min, dayIdx, Math.min(atArrival?.temp ?? 0, atDismissal?.temp ?? 0)));
+  const dayMax = round1(numAt(daily.temperature_2m_max, dayIdx, Math.max(atArrival?.temp ?? 0, atDismissal?.temp ?? 0)));
+  const sunrise = Array.isArray(daily.sunrise) && daily.sunrise[dayIdx] ? String(daily.sunrise[dayIdx]).slice(11, 16) : null;
+  const sunset = Array.isArray(daily.sunset) && daily.sunset[dayIdx] ? String(daily.sunset[dayIdx]).slice(11, 16) : null;
+
+  const arrivalTemp = atArrival ? atArrival.temp : current.temp;
+  const effectiveNowTemp = round1(Math.min(current.temp, atDismissal ? atDismissal.temp : current.temp));
+  const tempDropFromArrival = round1(arrivalTemp - effectiveNowTemp);
+
+  const arrivalFeels = atArrival ? atArrival.feelsLike : current.feelsLike;
+  const effectiveNowFeels = round1(Math.min(current.feelsLike, atDismissal ? atDismissal.feelsLike : current.feelsLike));
+  const feelsDropFromArrival = round1(arrivalFeels - effectiveNowFeels);
+
+  const crossedFreezing = arrivalTemp > 1 && effectiveNowTemp <= 0 && tempDropFromArrival >= 3;
+  const threshold = Number(tempDropThresholdC) || 5;
+  const isSuddenDrop =
+    tempDropFromArrival >= threshold ||
+    feelsDropFromArrival >= threshold + 1 ||
+    crossedFreezing;
+
+  const expectedDropByDismissal = atArrival && atDismissal
+    ? round1(atArrival.temp - atDismissal.temp)
+    : 0;
+
+  const dropAnalysis = {
+    arrivalTemp,
+    effectiveNowTemp,
+    tempDropFromArrival,
+    feelsDropFromArrival,
+    crossedFreezing,
+    isSuddenDrop,
+    expectedDropByDismissal,
+    threshold,
+  };
+
+  const hazards = detectHazards(current, [atDismissal], dropAnalysis);
+  const preClassHazards = detectHazards(atArrival, [atDismissal], {
+    ...dropAnalysis,
+    isSuddenDrop: expectedDropByDismissal >= threshold || (arrivalTemp > 1 && (atDismissal?.temp ?? arrivalTemp) <= 0 && expectedDropByDismissal >= 3),
+    tempDropFromArrival: expectedDropByDismissal,
+    effectiveNowTemp: atDismissal?.temp ?? arrivalTemp,
+  });
+
+  return {
+    dateIso,
+    current,
+    atArrival,
+    atDismissal,
+    dayMin,
+    dayMax,
+    sunrise,
+    sunset,
+    dropAnalysis,
+    hazards,
+    preClassHazards,
+    hasSevereWeather: hazards.some((h) => h.severity === 'high'),
+    hasAlertCondition: hazards.length > 0,
+  };
+}
+
+function getSmartClothingAdvice(snapshot, dayMinTemp, hazards = [], expectedDropByDismissal = 0) {
+  if (!snapshot) return '';
+  const minT = Math.min(snapshot.temp, snapshot.feelsLike, Number.isFinite(dayMinTemp) ? dayMinTemp : snapshot.temp);
+  const codes = new Set((hazards || []).map((h) => h.code));
+
+  const tips = [];
+  if (minT <= 0) {
+    tips.push('🧥 Qalin qishki kurtka/palto, issiq bosh kiyim va qo‘lqop kiying.');
+  } else if (minT <= 7) {
+    tips.push('🧥 Issiq kurtka va sharf kiyish tavsiya etiladi — havo salqin.');
+  } else if (minT <= 14) {
+    tips.push('🧥 Yengil kurtka yoki sviter olib chiqing.');
+  } else if (minT <= 22) {
+    tips.push('👕 Qulay yengil kiyim mos keladi.');
+  } else {
+    tips.push('☀️ Yengil va havo o‘tkazadigan kiyim kiying.');
+  }
+
+  if (codes.has('RAIN') || codes.has('FREEZING_RAIN') || codes.has('STORM')) {
+    tips.push('☂️ Soyabon (zontik) va suv o‘tkazmaydigan oyoq kiyim oling.');
+  }
+  if (codes.has('SNOW') || codes.has('FREEZING_RAIN')) {
+    tips.push('🥾 Sirpanmaydigan issiq oyoq kiyim kiyganingiz ma’qul.');
+  }
+  if (expectedDropByDismissal >= 5) {
+    tips.push(`⚠️ Dars tugashiga borib havo ${expectedDropByDismissal}°C ga soviydi — issiqroq kiyinib chiqing!`);
+  }
+
+  return tips.join('\n');
+}
+
+// ── HTML Formatters ──────────────────────────────────────────────────────────
+
+function formatPreClassWeatherCard(analysis, options = {}) {
+  const {
+    groupName = '',
+    firstLesson = null,
+    lastLesson = null,
+    shiftLabel = '',
+    timingLabel = '',
+    clothingTipsEnabled = true,
+  } = options;
+
+  const city = escapeHtml(config.WEATHER_CITY_NAME || 'Toshkent');
+  const arr = analysis.atArrival || analysis.current;
+  const dis = analysis.atDismissal || arr;
+  const cond = arr.condition || interpretWmoCode(arr.weatherCode);
+
+  const lines = [
+    `${cond.emoji} <b>O‘qishga chiqishdan oldingi ob-havo (${city})</b>`,
+    timingLabel ? `⏰ <i>${escapeHtml(timingLabel)}</i>` : '',
+    '━━━━━━━━━━━━━━━━━━━━',
+  ].filter(Boolean);
+
+  if (groupName || firstLesson) {
+    const startT = firstLesson?.startTime || '08:00';
+    const endT = lastLesson?.endTime || '';
+    const span = endT ? `${startT}–${endT}` : startT;
+    lines.push(
+      `🎓 <b>Guruh:</b> ${escapeHtml(groupName || '—')}${shiftLabel ? ` (${escapeHtml(shiftLabel)})` : ''}`,
+      `🕒 <b>Bugungi darslar:</b> <code>${escapeHtml(span)}</code>`,
+      ''
+    );
+  }
+
+  lines.push(
+    `🌡 <b>Chiqish vaqtida:</b> <b>${arr.temp}°C</b> (his etilishi: ${arr.feelsLike}°C) — ${escapeHtml(cond.label)}`,
+    `🏁 <b>Dars tugashida (${escapeHtml(lastLesson?.endTime || '')}):</b> <b>${dis.temp}°C</b> — ${escapeHtml(dis.condition?.label || '')}`,
+    `💧 <b>Yog‘ingarchilik ehtimoli:</b> ${Math.max(arr.precipProb, dis.precipProb)}% • 💨 <b>Shamol:</b> ${arr.windSpeed} km/s`,
+    `📊 <b>Kunlik harorat:</b> ${analysis.dayMin}°C ... ${analysis.dayMax}°C`
+  );
+
+  const hazards = analysis.preClassHazards || analysis.hazards || [];
+  if (hazards.length > 0) {
+    lines.push('', '⚠️ <b>Alohida ogohlantirishlar:</b>');
+    for (const h of hazards) {
+      lines.push(`${h.emoji} <b>${escapeHtml(h.title)}:</b> ${escapeHtml(h.tip)}`);
+    }
+  }
+
+  if (clothingTipsEnabled) {
+    const advice = getSmartClothingAdvice(
+      arr,
+      Math.min(analysis.dayMin, dis.temp),
+      hazards,
+      analysis.dropAnalysis?.expectedDropByDismissal || 0
+    );
+    if (advice) {
+      lines.push('', `🧣 <b>Tavsiya:</b>\n${escapeHtml(advice)}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function formatPreDismissalWeatherCard(analysis, options = {}) {
+  const {
+    groupName = '',
+    firstLesson = null,
+    lastLesson = null,
+    minutesUntilEnd = 30,
+    clothingTipsEnabled = true,
+  } = options;
+
+  const city = escapeHtml(config.WEATHER_CITY_NAME || 'Toshkent');
+  const nowSnap = analysis.current;
+  const arr = analysis.atArrival || nowSnap;
+  const cond = nowSnap.condition || interpretWmoCode(nowSnap.weatherCode);
+  const hasAlerts = analysis.hazards && analysis.hazards.length > 0;
+
+  const headerIcon = hasAlerts ? '🚨' : cond.emoji;
+  const lines = [
+    `${headerIcon} <b>Dars tugashiga ${Number(minutesUntilEnd) || 30} daqiqa qoldi — Tashqari ob-havo (${city})</b>`,
+    '━━━━━━━━━━━━━━━━━━━━',
+  ];
+
+  if (groupName) {
+    lines.push(`🎓 <b>Guruh:</b> ${escapeHtml(groupName)} (oxirgi dars: <code>${escapeHtml(lastLesson?.endTime || '')}</code>)`);
+  }
+
+  lines.push(
+    `🌡 <b>Hozir tashqarida:</b> <b>${nowSnap.temp}°C</b> (his etilishi: ${nowSnap.feelsLike}°C) — ${escapeHtml(cond.label)}`,
+    `🕒 <b>Kelgan vaqtingizda (${escapeHtml(firstLesson?.startTime || '')}):</b> ${arr.temp}°C`,
+    `💧 <b>Namlik:</b> ${nowSnap.humidity}% • 💨 <b>Shamol:</b> ${nowSnap.windSpeed} km/s`
+  );
+
+  if (analysis.hazards && analysis.hazards.length > 0) {
+    lines.push('', '⚠️ <b>DIQQAT — Tashqarida noqulay sharoit:</b>');
+    for (const h of analysis.hazards) {
+      lines.push(`${h.emoji} <b>${escapeHtml(h.title)}</b>\n   <i>${escapeHtml(h.tip)}</i>`);
+    }
+  } else {
+    lines.push('', '✅ <i>Tashqarida keskin o‘zgarish yoki xavfli ob-havo kuzatilmadi.</i>');
+  }
+
+  if (clothingTipsEnabled) {
+    const advice = getSmartClothingAdvice(nowSnap, nowSnap.temp, analysis.hazards, 0);
+    if (advice) {
+      lines.push('', `🧥 <b>Qaytish tavsiyasi:</b>\n${escapeHtml(advice)}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function formatLiveWeatherCard(analysis, options = {}) {
+  const { groupName = null, firstLesson = null, lastLesson = null, isHolidayOff = false } = options;
+  const city = escapeHtml(config.WEATHER_CITY_NAME || 'Toshkent');
+  const cur = analysis.current;
+  const cond = cur.condition || interpretWmoCode(cur.weatherCode);
+
+  const lines = [
+    `${cond.emoji} <b>${city} — Aqlli Ob-havo Monitoringi</b>`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    `🌡 <b>Hozirgi harorat:</b> <b>${cur.temp}°C</b> (his etilishi: ${cur.feelsLike}°C)`,
+    `☁️ <b>Holat:</b> ${escapeHtml(cond.label)}`,
+    `📊 <b>Bugungi diapazon:</b> ${analysis.dayMin}°C ... ${analysis.dayMax}°C`,
+    `💧 <b>Namlik:</b> ${cur.humidity}% • 🌧 <b>Yog‘in ehtimoli:</b> ${cur.precipProb}%`,
+    `💨 <b>Shamol:</b> ${cur.windSpeed} km/s (shiddati: ${cur.windGusts} km/s)`,
+  ];
+
+  if (analysis.sunrise && analysis.sunset) {
+    lines.push(`🌅 <b>Quyosh:</b> ${escapeHtml(analysis.sunrise)} — 🌇 ${escapeHtml(analysis.sunset)}`);
+  }
+
+  if (groupName && firstLesson && lastLesson && !isHolidayOff) {
+    const arr = analysis.atArrival || cur;
+    const dis = analysis.atDismissal || cur;
+    lines.push(
+      '',
+      `🎓 <b>Guruhingiz (${escapeHtml(groupName)}) bugungi smenasi:</b>`,
+      `• Kirish (${escapeHtml(firstLesson.startTime)}): <b>${arr.temp}°C</b> ${arr.condition?.emoji || ''}`,
+      `• Chiqish (${escapeHtml(lastLesson.endTime)}): <b>${dis.temp}°C</b> ${dis.condition?.emoji || ''}`
+    );
+  } else if (isHolidayOff) {
+    lines.push('', '🎉 <i>Bugun dam olish kuni — avtomatik smena ogohlantirishlari pauzada.</i>');
+  }
+
+  if (analysis.hazards && analysis.hazards.length > 0) {
+    lines.push('', '⚠️ <b>Faol ogohlantirishlar:</b>');
+    for (const h of analysis.hazards) {
+      lines.push(`${h.emoji} ${escapeHtml(h.title)}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+// ── Time Snapping Helper (5-minute cron alignment) ───────────────────────────
+
+function snapTo5MinuteInterval(timeStr) {
+  if (!timeStr || typeof timeStr !== 'string') return null;
+  const match = timeStr.trim().match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+  if (!match) return null;
+
+  let hh = parseInt(match[1], 10);
+  const mm = parseInt(match[2], 10);
+  if (hh < 5 || hh > 22) return null;
+
+  const isExact5 = mm % 5 === 0;
+  let finalMM = Math.round(mm / 5) * 5;
+  if (finalMM === 60) {
+    finalMM = 0;
+    hh = Math.min(22, hh + 1);
+  }
+
+  const original = `${String(parseInt(match[1], 10)).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  const snappedTime = `${String(hh).padStart(2, '0')}:${String(finalMM).padStart(2, '0')}`;
+  return {
+    isValid: true,
+    isExact5,
+    original,
+    snappedTime,
+    hh,
+    mm: finalMM,
+  };
+}
+
+module.exports = {
+  getTashkentForecast,
+  interpretWmoCode,
+  getHourSnapshot,
+  detectHazards,
+  analyzeCommuteWeather,
+  getSmartClothingAdvice,
+  formatPreClassWeatherCard,
+  formatPreDismissalWeatherCard,
+  formatLiveWeatherCard,
+  snapTo5MinuteInterval,
+  setWeatherFetcherForTests,
+  clearWeatherCache,
+};

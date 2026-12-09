@@ -102,6 +102,7 @@ const handlers = {
   featureFlags: require("./src/handlers/featureFlagAdminHandler"),
   universalHub: require("./src/handlers/universalTestHub"),
   holidays: require("./src/handlers/holidayAdminHandler"),
+  weather: require("./src/handlers/weatherHandler"),
 };
 
 
@@ -561,6 +562,8 @@ bot.on("message", async (ctx, next) => {
     [States.ADMIN_WARNING]: () => handlers.contact.onAdminWarningInput && handlers.contact.onAdminWarningInput(ctx),
     [States.ADMIN_HOLIDAY_ADD]: () => handlers.holidays.onHolidayAddInput && handlers.holidays.onHolidayAddInput(ctx),
     [States.ADMIN_HOLIDAY_GREETING]: () => handlers.holidays.onHolidayGreetingInput && handlers.holidays.onHolidayGreetingInput(ctx),
+    [States.WEATHER_CUSTOM_MORNING]: () => handlers.weather.onCustomWeatherTimeInput && handlers.weather.onCustomWeatherTimeInput(ctx, 'morning'),
+    [States.WEATHER_CUSTOM_AFTERNOON]: () => handlers.weather.onCustomWeatherTimeInput && handlers.weather.onCustomWeatherTimeInput(ctx, 'afternoon'),
 
     // Admin AI tests generator
     [States.ADMIN_AI_TESTS_TEXT]: () => handlers.aiTests.onAiTestsText(ctx),
@@ -831,6 +834,15 @@ async function main() {
     logger.warn("Bayram taqvimi xizmatini yuklashda xatolik:", { error: err.message });
   }
 
+  // Initialize Smart Weather Settings Repository (auto-bootstraps DB table)
+  try {
+    const weatherRepository = require("./src/repositories/weatherRepository");
+    await weatherRepository.init();
+    logger.info("🌦 Aqlli Ob-havo sozlamalari bazasi tayyor");
+  } catch (err) {
+    logger.warn("Ob-havo omborini yuklashda xatolik:", { error: err.message });
+  }
+
   // Pre-load EduPage Timetable from L3 Disk Cache into RAM (Zero cold-start delay)
   try {
     await edupageService.getIndexedDatabase();
@@ -911,10 +923,14 @@ async function main() {
     timezone: "Asia/Tashkent",
   });
 
-  // 5. Smart Schedule v2.0: 5-minute caching-aligned interval scheduler & bell
-  const intervalCron = cron.schedule("*/5 6-22 * * *", () => {
+  // 5. Smart Schedule v2.0 & Smart Weather: 5-minute interval scheduler
+  const weatherAlertDispatcher = require("./src/services/weatherAlertDispatcher");
+  const intervalCron = cron.schedule("*/5 5-22 * * *", () => {
     scheduleWatcher.runSmartScheduleIntervalTick(bot).catch((err) => {
       logger.error("Smart schedule interval tick error:", { error: err.message });
+    });
+    weatherAlertDispatcher.runWeatherIntervalTick(bot).catch((err) => {
+      logger.error("Smart weather interval tick error:", { error: err.message });
     });
   }, {
     timezone: "Asia/Tashkent",

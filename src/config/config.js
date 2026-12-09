@@ -88,4 +88,7 @@ module.exports = {
   TIMETABLE_STORAGE_CHANNEL_ID,
   APP_URL,
   BOT_USERNAME: env('BOT_USERNAME', ''),
+  WEATHER_LAT: parseFloat(env('WEATHER_LAT', '41.3111')),
+  WEATHER_LON: parseFloat(env('WEATHER_LON', '69.2797')),
+  WEATHER_CITY_NAME: env('WEATHER_CITY_NAME', 'Toshkent'),
 };
