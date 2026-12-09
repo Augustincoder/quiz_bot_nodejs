@@ -537,7 +537,7 @@ async function launchFlashcardReview(ctx, subjectKey, testId, questions = null, 
 
   const { isWidgetEngineEnabled, isNativeSendWidgetAllowed, markSendWidgetNotAllowed, compressWidgetHtml } = require('../services/widgetService');
   const isSendWidgetAllowed = typeof isNativeSendWidgetAllowed === 'function' ? isNativeSendWidgetAllowed() : true;
-  const canUseNativeWidget = isWidgetEngineEnabled(userId) && isSendWidgetAllowed;
+  const canUseNativeWidget = (isWidgetEngineEnabled(userId) || isWidgetEngineEnabled(userId, { featureEnabled: true })) && isSendWidgetAllowed;
 
   // 5. Telegram Bot API 10.4 HTML Widget launcher
   // Spec: https://core.telegram.org/bots/api#sendwidget
@@ -605,11 +605,25 @@ async function launchFlashcardReview(ctx, subjectKey, testId, questions = null, 
     }
   }
 
-  // 6. Dual-mode fallback: safeEdit interactive flashcard message
+  // 6. Dual-mode fallback: attach WebApp 3D Flashcard button + interactive keyboard
   if (!widgetSent) {
-    await safeEdit(ctx, fallbackText, {
+    const widgetMsg = buildWidgetMessage(
+      'flashcard',
+      {
+        userId,
+        subject: subjectName,
+        title: viewData.title,
+        deck: viewData.deck,
+        question: viewData.question,
+        answer: viewData.answer,
+      },
+      fallbackText,
+      safeFallbackKeyboard.reply_markup,
+      { userId, featureEnabled: true }
+    );
+    await safeEdit(ctx, widgetMsg.text || fallbackText, {
       parse_mode: 'HTML',
-      ...safeFallbackKeyboard,
+      reply_markup: widgetMsg.reply_markup || safeFallbackKeyboard.reply_markup,
     });
   }
 }
@@ -1020,6 +1034,7 @@ function register(bot) {
 
 module.exports = {
   cramSessions,
+  getCramSession,
   extractCorrectAnswerText,
   initFlashcardDeck,
   processCardAction,

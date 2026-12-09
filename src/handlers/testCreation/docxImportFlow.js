@@ -655,7 +655,7 @@ async function cbOpenInspector(ctx) {
   });
 
   const userId = ctx.from?.id || 0;
-  const isWidgetEngine = featureFlagService.isFeatureEnabledSync('FEATURE_WIDGET_ENGINE', userId);
+  const isWidgetEngine = widgetService.isWidgetEngineEnabled(userId, { featureEnabled: true });
   let widgetSent = false;
 
   // Try native Telegram Bot API 10.4 sendWidget in private chats
@@ -746,7 +746,7 @@ async function cbOpenInspector(ctx) {
     Markup.inlineKeyboard([
       [Markup.button.callback("🔙 Menyuga qaytish", data.is_auto_docx ? "show_status_menu" : "back_to_dashboard")],
     ]),
-    { userId }
+    { userId, featureEnabled: true }
   );
 
   return safeEdit(ctx, widgetMsg.text, {

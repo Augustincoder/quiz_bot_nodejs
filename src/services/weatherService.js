@@ -719,6 +719,254 @@ function snapTo5MinuteInterval(timeStr) {
   };
 }
 
+// ── Telegram 10.4 Weather Widget Builders ────────────────────────────────────
+
+function extractHourlyTimeline(forecast, dateIso, startMin = 0, count = 8) {
+  const hourly = forecast?.hourly;
+  if (!hourly || !Array.isArray(hourly.time) || hourly.time.length === 0) {
+    return [];
+  }
+
+  const clampedMin = Math.max(0, Math.min(23 * 60 + 59, Number(startMin) || 0));
+  const hourFloor = Math.floor(clampedMin / 60);
+  const targetPrefix = `${dateIso}T${String(hourFloor).padStart(2, '0')}:00`;
+
+  let startIdx = hourly.time.indexOf(targetPrefix);
+  if (startIdx === -1) {
+    const dayPrefix = `${dateIso}T`;
+    startIdx = hourly.time.findIndex((t) => typeof t === 'string' && t.startsWith(dayPrefix));
+    if (startIdx === -1) startIdx = 0;
+  }
+
+  const maxCount = Math.max(1, Math.min(24, Number(count) || 8));
+  const endIdx = Math.min(hourly.time.length, startIdx + maxCount);
+  const out = [];
+
+  for (let i = startIdx; i < endIdx; i++) {
+    const iso = String(hourly.time[i] || '');
+    const hh = iso.length >= 16 ? iso.slice(11, 16) : `${String(i % 24).padStart(2, '0')}:00`;
+    const code = numAt(hourly.weather_code, i, 0);
+    const cond = interpretWmoCode(code);
+    out.push({
+      h: hh,
+      t: round1(numAt(hourly.temperature_2m, i, 0)),
+      fl: round1(numAt(hourly.apparent_temperature, i, 0)),
+      p: Math.round(numAt(hourly.precipitation_probability, i, 0)),
+      w: round1(numAt(hourly.wind_speed_10m, i, 0)),
+      c: code,
+      e: cond.emoji,
+      lbl: cond.label,
+    });
+  }
+
+  return out;
+}
+
+function buildWeatherWidgetPayload(forecast, analysis, options = {}) {
+  const {
+    mode = 'live',
+    groupName = null,
+    shiftLabel = '',
+    timingLabel = '',
+    firstLesson = null,
+    lastLesson = null,
+    minutesUntilEnd = 30,
+    isHolidayOff = false,
+    clothingTipsEnabled = true,
+    prefs = null,
+    updatedAt = null,
+    startHourMin = null,
+  } = options;
+
+  const city = String(config.WEATHER_CITY_NAME || 'Toshkent');
+  const cur = analysis?.current || {
+    temp: 0,
+    feelsLike: 0,
+    humidity: 0,
+    precipProb: 0,
+    precipitation: 0,
+    windSpeed: 0,
+    windGusts: 0,
+    visibility: 10000,
+    weatherCode: 0,
+    condition: interpretWmoCode(0),
+  };
+  const arr = analysis?.atArrival || cur;
+  const dis = analysis?.atDismissal || cur;
+  const curCond = cur.condition || interpretWmoCode(cur.weatherCode);
+
+  const activeHazards = mode === 'pre'
+    ? (analysis?.preClassHazards || analysis?.hazards || [])
+    : (analysis?.hazards || []);
+
+  let adviceLines = [];
+  if (clothingTipsEnabled !== false) {
+    const refSnap = mode === 'pre' ? arr : cur;
+    const minRefTemp = mode === 'pre'
+      ? Math.min(Number.isFinite(analysis?.dayMin) ? analysis.dayMin : refSnap.temp, dis.temp)
+      : cur.temp;
+    const expectedDrop = mode === 'pre' ? (analysis?.dropAnalysis?.expectedDropByDismissal || 0) : 0;
+    const rawAdvice = getSmartClothingAdvice(refSnap, minRefTemp, activeHazards, expectedDrop);
+    adviceLines = rawAdvice ? rawAdvice.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+  }
+
+  let effectiveHourMin = Number.isFinite(startHourMin) ? startHourMin : null;
+  if (effectiveHourMin === null) {
+    if (cur.timeIso && String(cur.timeIso).length >= 13) {
+      const hh = parseInt(String(cur.timeIso).slice(11, 13), 10);
+      if (Number.isFinite(hh)) effectiveHourMin = hh * 60;
+    }
+    if (effectiveHourMin === null) effectiveHourMin = 8 * 60;
+  }
+
+  const hourly = extractHourlyTimeline(forecast, analysis?.dateIso || '', effectiveHourMin, 8);
+
+  const timeFormatted = updatedAt || new Date().toLocaleTimeString('uz-UZ', {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Tashkent',
+  });
+
+  return {
+    title: `${city} Ob-havo`,
+    mode: mode === 'pre' || mode === 'end' ? mode : 'live',
+    city,
+    dateIso: analysis?.dateIso || '',
+    updatedAt: timeFormatted,
+    groupName: groupName || null,
+    shiftLabel: shiftLabel || '',
+    timingLabel: timingLabel || '',
+    minutesUntilEnd: Number(minutesUntilEnd) || 30,
+    isHolidayOff: Boolean(isHolidayOff),
+    current: {
+      temp: cur.temp,
+      feelsLike: cur.feelsLike,
+      humidity: cur.humidity,
+      precipProb: cur.precipProb,
+      precipitation: cur.precipitation,
+      windSpeed: cur.windSpeed,
+      windGusts: cur.windGusts,
+      visibility: cur.visibility,
+      code: cur.weatherCode,
+      label: curCond.label,
+      emoji: curCond.emoji,
+    },
+    day: {
+      min: analysis?.dayMin ?? cur.temp,
+      max: analysis?.dayMax ?? cur.temp,
+      sunrise: analysis?.sunrise || null,
+      sunset: analysis?.sunset || null,
+    },
+    commute: {
+      startTime: firstLesson?.startTime || '08:00',
+      endTime: lastLesson?.endTime || '12:20',
+      arrival: {
+        temp: arr.temp,
+        feelsLike: arr.feelsLike,
+        precipProb: arr.precipProb,
+        code: arr.weatherCode,
+        label: arr.condition?.label || '',
+        emoji: arr.condition?.emoji || '🌤',
+      },
+      dismissal: {
+        temp: dis.temp,
+        feelsLike: dis.feelsLike,
+        precipProb: dis.precipProb,
+        code: dis.weatherCode,
+        label: dis.condition?.label || '',
+        emoji: dis.condition?.emoji || '🌤',
+      },
+      drop: {
+        diff: analysis?.dropAnalysis?.tempDropFromArrival || 0,
+        expected: analysis?.dropAnalysis?.expectedDropByDismissal || 0,
+        isSudden: Boolean(analysis?.dropAnalysis?.isSuddenDrop),
+        crossedFreezing: Boolean(analysis?.dropAnalysis?.crossedFreezing),
+        threshold: analysis?.dropAnalysis?.threshold || 5,
+      },
+    },
+    hourly,
+    hazards: activeHazards.slice(0, 5).map((h) => ({
+      code: h.code,
+      emoji: h.emoji,
+      severity: h.severity,
+      title: h.title,
+      tip: h.tip,
+    })),
+    advice: adviceLines,
+    prefs: prefs ? {
+      weatherEnabled: prefs.weather_enabled !== false,
+      preClassMode: prefs.pre_class_mode || 'offset_before_first',
+      preClassOffset: Number(prefs.pre_class_offset_min) || 90,
+      preDismissalOffset: Number(prefs.pre_dismissal_offset_min) || 30,
+      preDismissalMode: prefs.pre_dismissal_mode || 'always',
+      dropThreshold: Number(prefs.temp_drop_threshold_c) || 5,
+      clothingTips: prefs.clothing_tips_enabled !== false,
+    } : null,
+  };
+}
+
+function makeSafeWeatherWidgetPublicData(widgetPayload = {}) {
+  const cur = widgetPayload.current || {};
+  const day = widgetPayload.day || {};
+  const com = widgetPayload.commute || {};
+  const arr = com.arrival || {};
+  const dis = com.dismissal || {};
+  const drop = com.drop || {};
+
+  const compact = {
+    t: 'w',
+    m: widgetPayload.mode || 'live',
+    city: String(widgetPayload.city || 'Toshkent').slice(0, 24),
+    upd: String(widgetPayload.updatedAt || '').slice(0, 8),
+    tmp: cur.temp ?? 0,
+    fl: cur.feelsLike ?? 0,
+    hum: cur.humidity ?? 0,
+    pp: cur.precipProb ?? 0,
+    ws: cur.windSpeed ?? 0,
+    cd: cur.code ?? 0,
+    lbl: String(cur.label || '').slice(0, 32),
+    mn: day.min ?? 0,
+    mx: day.max ?? 0,
+    grp: widgetPayload.groupName ? String(widgetPayload.groupName).slice(0, 20) : '',
+    st: String(com.startTime || '08:00').slice(0, 5),
+    et: String(com.endTime || '12:20').slice(0, 5),
+    at: arr.temp ?? cur.temp ?? 0,
+    dt: dis.temp ?? cur.temp ?? 0,
+    drp: drop.isSudden ? (drop.diff || 0) : 0,
+    hz: (widgetPayload.hazards || []).slice(0, 2).map((h) => String(h.title || '').slice(0, 42)),
+    tip: String((widgetPayload.advice && widgetPayload.advice[0]) || '').slice(0, 90),
+    hrs: (widgetPayload.hourly || []).slice(0, 6).map((x) => [
+      String(x.h || '').slice(0, 2),
+      Math.round(Number(x.t) || 0),
+      Math.round(Number(x.p) || 0),
+      Number(x.c) || 0,
+    ]),
+  };
+
+  let serialized = JSON.stringify(compact);
+  if (Buffer.byteLength(serialized, 'utf8') > 980) {
+    compact.hrs = compact.hrs.slice(0, 4);
+    serialized = JSON.stringify(compact);
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > 980) {
+    compact.tip = compact.tip.slice(0, 45);
+    compact.hz = compact.hz.slice(0, 1).map((s) => s.slice(0, 28));
+    serialized = JSON.stringify(compact);
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > 980) {
+    compact.hrs = [];
+    compact.tip = '';
+    serialized = JSON.stringify(compact);
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > 1024) {
+    compact.hz = [];
+    compact.lbl = compact.lbl.slice(0, 16);
+    serialized = JSON.stringify(compact);
+  }
+
+  return serialized;
+}
+
 module.exports = {
   getTashkentForecast,
   interpretWmoCode,
@@ -730,6 +978,9 @@ module.exports = {
   formatPreDismissalWeatherCard,
   formatLiveWeatherCard,
   snapTo5MinuteInterval,
+  extractHourlyTimeline,
+  buildWeatherWidgetPayload,
+  makeSafeWeatherWidgetPublicData,
   setWeatherFetcherForTests,
   clearWeatherCache,
 };

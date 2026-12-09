@@ -251,11 +251,11 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'weather-alert') {
-      const { userId, message } = job.data || {};
+      const { userId, message, widgetPayload } = job.data || {};
       if (!userId || !message) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
       const weatherAlertDispatcher = require('../services/weatherAlertDispatcher');
-      await weatherAlertDispatcher.sendWeatherAlertMessage(bot, userId, message, { throwOnTransient: true });
+      await weatherAlertDispatcher.sendWeatherAlertMessage(bot, userId, message, { throwOnTransient: true, widgetPayload });
       if (job.id) await markUserSentInJob(job.id, userId);
       return;
     }

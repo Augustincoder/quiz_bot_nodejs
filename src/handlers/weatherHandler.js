@@ -10,6 +10,7 @@
  */
 
 const { Markup } = require('telegraf');
+const config = require('../config/config');
 const logger = require('../core/logger');
 const dbService = require('../services/dbService');
 const edupageService = require('../services/edupageService');
@@ -17,6 +18,7 @@ const scheduleService = require('../services/scheduleService');
 const holidayService = require('../services/holidayService');
 const weatherService = require('../services/weatherService');
 const weatherRepository = require('../repositories/weatherRepository');
+const widgetService = require('../services/widgetService');
 const featureFlagService = require('../services/featureFlagService');
 const errorReporter = require('../services/errorReporterService');
 const {
@@ -159,6 +161,279 @@ function buildWeatherSettingsKeyboard(prefs) {
   ]);
 }
 
+async function buildUserWeatherContextAndPayload(userId, mode = 'live', options = {}) {
+  const normalizedMode = mode === 'pre' || mode === 'end' ? mode : 'live';
+  const rawClass = options.groupName !== undefined
+    ? options.groupName
+    : (userId ? await dbService.getUserClass(userId) : null);
+  const className = rawClass ? (edupageService.getCanonicalGroupName(rawClass) || rawClass) : null;
+
+  const nowTashkent = options.nowOverride
+    ? edupageService.getTashkentNow(options.nowOverride)
+    : edupageService.getTashkentNow();
+  const todayIso = holidayService.toTashkentIsoDate(nowTashkent);
+  const todayHol = await holidayService.getDateStatus(todayIso).catch(() => null);
+  const isHolidayOff = Boolean(todayHol && todayHol.isDayOff && !todayHol.isSunday);
+
+  const shiftCtx = getUserShiftContext(className, nowTashkent);
+  const prefs = await weatherRepository.getUserWeatherSettings(userId);
+  const forecast = options.forecastOverride || (await weatherService.getTashkentForecast(Boolean(options.forceRefresh)));
+
+  const nowMin = normalizedMode === 'end'
+    ? Math.max(0, shiftCtx.dismissalMin - (prefs.pre_dismissal_offset_min || 30))
+    : (normalizedMode === 'pre'
+      ? Math.max(0, shiftCtx.arrivalMin - (prefs.pre_class_offset_min || 90))
+      : nowTashkent.getHours() * 60 + nowTashkent.getMinutes());
+
+  const analysis = weatherService.analyzeCommuteWeather(forecast, {
+    dateIso: todayIso,
+    arrivalMin: shiftCtx.arrivalMin,
+    dismissalMin: shiftCtx.dismissalMin,
+    nowMin,
+    tempDropThresholdC: prefs.temp_drop_threshold_c,
+  });
+
+  const displayGroup = className || (normalizedMode === 'live' ? null : 'Namuna-guruh');
+  const timingLabel = `1-darsdan ${prefs.pre_class_offset_min || 90} daqiqa oldin`;
+  const shiftLabel = shiftCtx.isAfternoonShift ? '2-smena' : '1-smena';
+
+  const widgetPayload = weatherService.buildWeatherWidgetPayload(forecast, analysis, {
+    mode: normalizedMode,
+    groupName: className,
+    shiftLabel,
+    timingLabel,
+    firstLesson: shiftCtx.firstLesson || { startTime: '08:00' },
+    lastLesson: shiftCtx.lastLesson || { endTime: '12:20' },
+    minutesUntilEnd: prefs.pre_dismissal_offset_min || 30,
+    isHolidayOff,
+    clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
+    prefs,
+  });
+
+  const fallbackText = normalizedMode === 'end'
+    ? weatherService.formatPreDismissalWeatherCard(analysis, {
+        groupName: displayGroup,
+        firstLesson: shiftCtx.firstLesson || { startTime: '08:00' },
+        lastLesson: shiftCtx.lastLesson || { endTime: '12:20' },
+        minutesUntilEnd: prefs.pre_dismissal_offset_min || 30,
+        clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
+      })
+    : (normalizedMode === 'pre'
+      ? weatherService.formatPreClassWeatherCard(analysis, {
+          groupName: displayGroup,
+          firstLesson: shiftCtx.firstLesson || { startTime: '08:00' },
+          lastLesson: shiftCtx.lastLesson || { endTime: '12:20' },
+          shiftLabel,
+          timingLabel,
+          clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
+        })
+      : weatherService.formatLiveWeatherCard(analysis, {
+          groupName: className,
+          prefs,
+          firstLesson: shiftCtx.firstLesson,
+          lastLesson: shiftCtx.lastLesson,
+          isHolidayOff,
+        }));
+
+  return {
+    forecast,
+    analysis,
+    prefs,
+    shiftCtx,
+    className,
+    isHolidayOff,
+    widgetPayload,
+    fallbackText,
+  };
+}
+
+async function sendWeatherWidgetOrFallback(telegram, chatId, userId, widgetPayload, fallbackText, fallbackKb, options = {}) {
+  const {
+    ctx = null,
+    isPrivate = true,
+    editIfCallback = false,
+    forceTextOnly = false,
+    baseUrl = null,
+  } = options;
+
+  const kbMarkup = fallbackKb?.reply_markup || fallbackKb || { inline_keyboard: [] };
+  const weatherWidgetOn = !forceTextOnly && await featureFlagService.isFeatureEnabled(
+    'FEATURE_WEATHER_WIDGET',
+    userId,
+    { chatId, isGroup: !isPrivate }
+  );
+  const widgetEngineOn = widgetService.isWidgetEngineEnabled(userId, { featureEnabled: weatherWidgetOn });
+
+  if (
+    weatherWidgetOn &&
+    widgetEngineOn &&
+    isPrivate &&
+    widgetService.isNativeSendWidgetAllowed() &&
+    telegram &&
+    typeof telegram.callApi === 'function'
+  ) {
+    try {
+      const inlineHtml = widgetService.buildInlineWeatherWidgetHtml(widgetPayload);
+      const compression = widgetService.compressWidgetHtml(inlineHtml);
+      if (compression.valid) {
+        const safePublicData = weatherService.makeSafeWeatherWidgetPublicData(widgetPayload);
+        const widgetRes = await telegram.callApi('sendWidget', {
+          chat_id: chatId,
+          html: inlineHtml,
+          public_data: safePublicData,
+          chat_data: safePublicData,
+          is_shared: true,
+          allow_queries: true,
+          reply_markup: { inline_keyboard: [[{ text: '⚙️ Sozlamalar', callback_data: 'weather_settings' }]] },
+        });
+
+        if (widgetRes && widgetRes.message_id) {
+          if (ctx?.callbackQuery?.message) {
+            await ctx.deleteMessage().catch(() => {});
+          }
+          return { sent: true, mode: 'native_widget', messageId: widgetRes.message_id };
+        }
+      }
+    } catch (widgetErr) {
+      const isNotAllowed = String(widgetErr?.message || '').includes('INPUT_MEDIA_WIDGET_NOT_ALLOWED');
+      if (isNotAllowed) {
+        widgetService.markSendWidgetNotAllowed(60 * 60 * 1000);
+        logger.warn('Telegram Bot API: native sendWidget is not whitelisted for weather (INPUT_MEDIA_WIDGET_NOT_ALLOWED). Falling back to WebApp/Text.');
+      } else {
+        errorReporter.report(widgetErr, { source: 'weatherHandler.sendWidget', featureKey: 'FEATURE_WEATHER_WIDGET' }).catch(() => {});
+        logger.warn('weatherHandler sendWidget failed, falling back:', { error: widgetErr.message });
+      }
+    }
+  }
+
+  let outText = fallbackText;
+  let outMarkup = kbMarkup;
+  let deliveryMode = 'classic_text';
+
+  if (weatherWidgetOn && widgetEngineOn) {
+    const widgetMsg = widgetService.buildWidgetMessage(
+      'weather',
+      widgetPayload,
+      fallbackText,
+      kbMarkup,
+      {
+        userId,
+        baseUrl: baseUrl || config.APP_URL,
+        ttlMs: 12 * 60 * 60 * 1000,
+        featureEnabled: weatherWidgetOn,
+      }
+    );
+    outText = widgetMsg.text || fallbackText;
+    outMarkup = widgetMsg.reply_markup || kbMarkup;
+    deliveryMode = widgetMsg.url ? 'webapp_fallback' : 'text_fallback';
+  }
+
+  const sendOpts = { parse_mode: 'HTML', reply_markup: outMarkup };
+  if (editIfCallback && ctx?.callbackQuery) {
+    await safeEdit(ctx, outText, sendOpts);
+  } else if (ctx && typeof ctx.reply === 'function') {
+    await ctx.reply(outText, sendOpts);
+  } else if (telegram && typeof telegram.sendMessage === 'function') {
+    await telegram.sendMessage(chatId, outText, sendOpts);
+  }
+
+  return { sent: true, mode: deliveryMode };
+}
+
+function parseWeatherWidgetQueryData(rawData) {
+  const str = String(rawData || '').trim();
+  if (str === 'w:refresh') return { action: 'refresh', mode: null };
+  if (str === 'w:mode:live' || str === 'w:mode:pre' || str === 'w:mode:end') {
+    return { action: 'mode', mode: str.slice(7) };
+  }
+  if (str.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(str);
+      return {
+        action: parsed.a || parsed.action || 'refresh',
+        mode: parsed.m || parsed.mode || null,
+      };
+    } catch {}
+  }
+  return { action: 'refresh', mode: null };
+}
+
+async function handleWeatherWidgetQuery(ctx, query) {
+  if (!query) return;
+  const userId = query.from?.id;
+  const chatId = query.message?.chat?.id || query.chat?.id || ctx.chat?.id || userId;
+  const messageId = query.message?.message_id || query.message_id;
+
+  const smartOn = await featureFlagService.isFeatureEnabled('FEATURE_SMART_WEATHER', userId, { chatId, isGroup: false });
+  const widgetOn = await featureFlagService.isFeatureEnabled('FEATURE_WEATHER_WIDGET', userId, { chatId, isGroup: false });
+  if (!smartOn || !widgetOn) {
+    return ctx.telegram?.callApi('answerWidgetQuery', { widget_query_id: query.id, data: 'DISABLED' }).catch(() => {});
+  }
+
+  const { action, mode } = parseWeatherWidgetQueryData(query.data);
+  let answerData = 'OK';
+  try {
+    const { widgetPayload } = await buildUserWeatherContextAndPayload(userId, mode || 'live', {
+      forceRefresh: action === 'refresh',
+    });
+    const newPublicDataStr = weatherService.makeSafeWeatherWidgetPublicData(widgetPayload);
+    answerData = newPublicDataStr;
+
+    if (chatId && messageId) {
+      await ctx.telegram?.callApi('editMessageWidgetData', {
+        chat_id: chatId,
+        message_id: messageId,
+        public_data: newPublicDataStr,
+        chat_data: newPublicDataStr,
+      }).catch((err) => logger.debug('weather editMessageWidgetData error:', err.message));
+    }
+  } catch (err) {
+    logger.warn('handleWeatherWidgetQuery error:', { error: err.message });
+    errorReporter.report(err, { source: 'weatherHandler.widgetQuery', featureKey: 'FEATURE_WEATHER_WIDGET' }).catch(() => {});
+  }
+
+  await ctx.telegram?.callApi('answerWidgetQuery', {
+    widget_query_id: query.id,
+    data: answerData,
+  }).catch(() => {});
+}
+
+async function handleWeatherSharedWidgetQuery(ctx, query) {
+  if (!query) return;
+  const userId = query.from?.id;
+  const smartOn = await featureFlagService.isFeatureEnabled('FEATURE_SMART_WEATHER', userId);
+  const widgetOn = await featureFlagService.isFeatureEnabled('FEATURE_WEATHER_WIDGET', userId);
+  if (!smartOn || !widgetOn) {
+    return ctx.telegram?.callApi('answerWidgetQuery', { widget_query_id: query.id, data: 'DISABLED' }).catch(() => {});
+  }
+
+  const { action, mode } = parseWeatherWidgetQueryData(query.data);
+  let answerData = 'OK';
+  try {
+    const { widgetPayload } = await buildUserWeatherContextAndPayload(userId, mode || 'live', {
+      forceRefresh: action === 'refresh',
+    });
+    const newPublicDataStr = weatherService.makeSafeWeatherWidgetPublicData(widgetPayload);
+    answerData = newPublicDataStr;
+
+    if (query.widget_id) {
+      await ctx.telegram?.callApi('editSharedWidgetData', {
+        widget_id: query.widget_id,
+        public_data: newPublicDataStr,
+        cache_time: 60,
+      }).catch((err) => logger.debug('weather editSharedWidgetData error:', err.message));
+    }
+  } catch (err) {
+    logger.warn('handleWeatherSharedWidgetQuery error:', { error: err.message });
+    errorReporter.report(err, { source: 'weatherHandler.sharedWidgetQuery', featureKey: 'FEATURE_WEATHER_WIDGET' }).catch(() => {});
+  }
+
+  await ctx.telegram?.callApi('answerWidgetQuery', {
+    widget_query_id: query.id,
+    data: answerData,
+  }).catch(() => {});
+}
+
 async function cmdWeatherLive(ctx) {
   if (!(await ensureWeatherFeatureEnabled(ctx))) return;
   await safeAnswerCb(ctx);
@@ -166,40 +441,16 @@ async function cmdWeatherLive(ctx) {
 
   try {
     const userId = ctx.from?.id;
-    const rawClass = userId ? await dbService.getUserClass(userId) : null;
-    const className = rawClass ? (edupageService.getCanonicalGroupName(rawClass) || rawClass) : null;
-    const nowTashkent = edupageService.getTashkentNow();
-    const todayIso = holidayService.toTashkentIsoDate(nowTashkent);
-    const nowMin = nowTashkent.getHours() * 60 + nowTashkent.getMinutes();
-
-    const todayHol = await holidayService.getDateStatus(todayIso).catch(() => null);
-    const isHolidayOff = Boolean(todayHol && todayHol.isDayOff && !todayHol.isSunday);
-    const shiftCtx = getUserShiftContext(className, nowTashkent);
-    const prefs = await weatherRepository.getUserWeatherSettings(userId);
-    const forecast = await weatherService.getTashkentForecast();
-
-    const analysis = weatherService.analyzeCommuteWeather(forecast, {
-      dateIso: todayIso,
-      arrivalMin: shiftCtx.arrivalMin,
-      dismissalMin: shiftCtx.dismissalMin,
-      nowMin,
-      tempDropThresholdC: prefs.temp_drop_threshold_c,
-    });
-
-    const text = weatherService.formatLiveWeatherCard(analysis, {
-      groupName: className,
-      prefs,
-      firstLesson: shiftCtx.firstLesson,
-      lastLesson: shiftCtx.lastLesson,
-      isHolidayOff,
-    });
-
+    const chatId = ctx.chat?.id || userId;
+    const isPrivate = !ctx.chat?.type || ctx.chat.type === 'private';
+    const { widgetPayload, fallbackText } = await buildUserWeatherContextAndPayload(userId, 'live');
     const kb = buildLiveWeatherKeyboard();
-    if (ctx.callbackQuery) {
-      await safeEdit(ctx, text, { parse_mode: 'HTML', ...kb });
-    } else {
-      await ctx.reply(text, { parse_mode: 'HTML', ...kb });
-    }
+
+    await sendWeatherWidgetOrFallback(ctx.telegram, chatId, userId, widgetPayload, fallbackText, kb, {
+      ctx,
+      isPrivate,
+      editIfCallback: Boolean(ctx.callbackQuery),
+    });
   } catch (err) {
     logger.error('cmdWeatherLive error', { error: err.message });
     errorReporter.report(err, { source: 'weatherHandler.live', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
@@ -326,49 +577,17 @@ async function previewWeatherCard(ctx, type = 'pre') {
   await safeAnswerCb(ctx);
   try {
     const userId = ctx.from?.id;
-    const rawClass = userId ? await dbService.getUserClass(userId) : null;
-    const className = rawClass ? (edupageService.getCanonicalGroupName(rawClass) || rawClass) : 'Namuna-guruh';
-    const nowTashkent = edupageService.getTashkentNow();
-    const todayIso = holidayService.toTashkentIsoDate(nowTashkent);
-    const shiftCtx = getUserShiftContext(rawClass ? className : null, nowTashkent);
-    const prefs = await weatherRepository.getUserWeatherSettings(userId);
-    const forecast = await weatherService.getTashkentForecast();
-
-    const nowMin = type === 'end'
-      ? Math.max(0, shiftCtx.dismissalMin - (prefs.pre_dismissal_offset_min || 30))
-      : Math.max(0, shiftCtx.arrivalMin - (prefs.pre_class_offset_min || 90));
-
-    const analysis = weatherService.analyzeCommuteWeather(forecast, {
-      dateIso: todayIso,
-      arrivalMin: shiftCtx.arrivalMin,
-      dismissalMin: shiftCtx.dismissalMin,
-      nowMin,
-      tempDropThresholdC: prefs.temp_drop_threshold_c,
-    });
-
-    const card = type === 'end'
-      ? weatherService.formatPreDismissalWeatherCard(analysis, {
-          groupName: className,
-          firstLesson: shiftCtx.firstLesson || { startTime: '08:00' },
-          lastLesson: shiftCtx.lastLesson || { endTime: '12:20' },
-          minutesUntilEnd: prefs.pre_dismissal_offset_min || 30,
-          clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
-        })
-      : weatherService.formatPreClassWeatherCard(analysis, {
-          groupName: className,
-          firstLesson: shiftCtx.firstLesson || { startTime: '08:00' },
-          lastLesson: shiftCtx.lastLesson || { endTime: '12:20' },
-          shiftLabel: shiftCtx.isAfternoonShift ? '2-smena' : '1-smena',
-          timingLabel: `1-darsdan ${prefs.pre_class_offset_min || 90} daqiqa oldin`,
-          clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
-        });
-
+    const chatId = ctx.chat?.id || userId;
+    const isPrivate = !ctx.chat?.type || ctx.chat.type === 'private';
+    const mode = type === 'end' ? 'end' : 'pre';
+    const { widgetPayload, fallbackText } = await buildUserWeatherContextAndPayload(userId, mode);
     const kb = Markup.inlineKeyboard([[Markup.button.callback('⬅️ Ob-havoga qaytish', 'weather_live')]]);
-    if (ctx.callbackQuery) {
-      await safeEdit(ctx, card, { parse_mode: 'HTML', ...kb });
-    } else {
-      await ctx.reply(card, { parse_mode: 'HTML', ...kb });
-    }
+
+    await sendWeatherWidgetOrFallback(ctx.telegram, chatId, userId, widgetPayload, fallbackText, kb, {
+      ctx,
+      isPrivate,
+      editIfCallback: Boolean(ctx.callbackQuery),
+    });
   } catch (err) {
     errorReporter.report(err, { source: 'weatherHandler.preview', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
     await ctx.reply('⚠️ Ob-havo ko‘rinishini tayyorlab bo‘lmadi.').catch(() => {});
@@ -381,11 +600,11 @@ async function cmdTestWeatherTick(ctx) {
 }
 
 function register(bot) {
-  bot.command(['obhavo', 'weather'], cmdWeatherLive);
+  bot.command(['obhavo', 'weather', 'obhavo_widget', 'weather_widget'], cmdWeatherLive);
   bot.command(['obhavo_sozlama', 'weather_settings'], (ctx) => renderWeatherSettings(ctx));
   bot.command('test_weather_tick', adminGuard(cmdTestWeatherTick));
 
-  bot.action('weather_live', cmdWeatherLive);
+  bot.action(['weather_live', 'weather_widget'], cmdWeatherLive);
   bot.action('weather_settings', (ctx) => renderWeatherSettings(ctx));
   bot.action('w_preview_pre', (ctx) => previewWeatherCard(ctx, 'pre'));
   bot.action('w_preview_end', (ctx) => previewWeatherCard(ctx, 'end'));
@@ -513,4 +732,8 @@ module.exports = {
   buildWeatherSettingsKeyboard,
   buildLiveWeatherKeyboard,
   previewWeatherCard,
+  buildUserWeatherContextAndPayload,
+  sendWeatherWidgetOrFallback,
+  handleWeatherWidgetQuery,
+  handleWeatherSharedWidgetQuery,
 };

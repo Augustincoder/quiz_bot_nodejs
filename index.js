@@ -271,6 +271,9 @@ bot.use(async (ctx, next) => {
   if (ctx.update?.widget_query) {
     const q = ctx.update.widget_query;
     const rawData = String(q.data || '');
+    if ((rawData.startsWith('w:') || rawData.includes('"t":"w"')) && handlers.weather?.handleWeatherWidgetQuery) {
+      return handlers.weather.handleWeatherWidgetQuery(ctx, q);
+    }
     if (rawData.includes('docx') && handlers.testCreation?.handleDocxWidgetQuery) {
       return handlers.testCreation.handleDocxWidgetQuery(ctx, q);
     }
@@ -281,6 +284,9 @@ bot.use(async (ctx, next) => {
   if (ctx.update?.shared_widget_query) {
     const sq = ctx.update.shared_widget_query;
     const rawData = String(sq.data || '');
+    if ((rawData.startsWith('w:') || rawData.includes('"t":"w"')) && handlers.weather?.handleWeatherSharedWidgetQuery) {
+      return handlers.weather.handleWeatherSharedWidgetQuery(ctx, sq);
+    }
     if (rawData.includes('docx') && handlers.testCreation?.handleDocxSharedWidgetQuery) {
       return handlers.testCreation.handleDocxSharedWidgetQuery(ctx, sq);
     }
@@ -975,7 +981,11 @@ async function main() {
   });
 
   const corsOrigin = process.env.FRONTEND_URL || (process.env.NODE_ENV === "production" ? false : "*");
-  app.use(cors({ origin: corsOrigin }));
+  const globalCors = cors({ origin: corsOrigin });
+  app.use((req, res, next) => {
+    if (req.path.startsWith("/widget")) return next();
+    return globalCors(req, res, next);
+  });
 
   const useWebhook = process.env.USE_WEBHOOK === "true" && typeof APP_URL === "string" && /^https:\/\/.+/i.test(APP_URL.trim());
   const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET ||
@@ -1022,26 +1032,28 @@ async function main() {
     logger.warn("Startup getMe() deferred:", { error: err.message });
   }
 
+  const ALLOWED_UPDATES = [
+    "message",
+    "callback_query",
+    "poll",
+    "poll_answer",
+    "widget_query",
+    "shared_widget_query",
+    "my_chat_member",
+    "chat_member",
+  ];
+
   if (useWebhook) {
     const webhookUrl = `${APP_URL.trim().replace(/\/+$/, "")}/tg-webhook`;
     await bot.telegram.setWebhook(webhookUrl, {
       secret_token: WEBHOOK_SECRET,
       drop_pending_updates: false,
-      allowed_updates: [
-        "message",
-        "callback_query",
-        "poll",
-        "poll_answer",
-        "widget_query",
-        "shared_widget_query",
-        "my_chat_member",
-        "chat_member",
-      ],
+      allowed_updates: ALLOWED_UPDATES,
     });
     logger.info("🤖 Bot successfully launched in WEBHOOK mode", { webhookUrl });
   } else {
     await bot.telegram.deleteWebhook({ drop_pending_updates: false });
-    await bot.launch({ dropPendingUpdates: false });
+    await bot.launch({ dropPendingUpdates: false, allowedUpdates: ALLOWED_UPDATES });
     logger.info("🤖 Bot successfully launched in POLLING mode");
   }
 }

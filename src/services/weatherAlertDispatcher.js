@@ -72,7 +72,22 @@ function clearLocalWeatherDedupe() {
 async function sendWeatherAlertMessage(bot, chatId, htmlMessage, options = {}) {
   if (!bot || !chatId || !htmlMessage) return false;
   try {
-    await bot.telegram.sendMessage(chatId, truncateText(htmlMessage, 4000), {
+    const safeText = truncateText(htmlMessage, 4000);
+    if (options?.widgetPayload) {
+      const weatherHandler = require('../handlers/weatherHandler');
+      const compactKb = { inline_keyboard: [[{ text: '⚙️ Sozlamalar', callback_data: 'weather_settings' }]] };
+      await weatherHandler.sendWeatherWidgetOrFallback(
+        bot.telegram,
+        chatId,
+        chatId,
+        options.widgetPayload,
+        safeText,
+        compactKb,
+        { isPrivate: true }
+      );
+      return true;
+    }
+    await bot.telegram.sendMessage(chatId, safeText, {
       parse_mode: 'HTML',
     });
     return true;
@@ -234,14 +249,27 @@ async function runWeatherIntervalTick(bot, options = {}) {
               timingLabel,
               clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
             });
+            const widgetOn = await featureFlagService.isFeatureEnabled('FEATURE_WEATHER_WIDGET', uid);
+            const widgetPayload = widgetOn
+              ? weatherService.buildWeatherWidgetPayload(forecast, analysis, {
+                  mode: 'pre',
+                  groupName,
+                  shiftLabel: isAfternoonShift ? '2-smena' : '1-smena',
+                  timingLabel,
+                  firstLesson,
+                  lastLesson,
+                  clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
+                  prefs,
+                })
+              : null;
             if (useQueue) {
               queuedJobs.push({
                 name: 'weather-alert',
-                data: { userId: uid, message: cardHtml },
+                data: { userId: uid, message: cardHtml, widgetPayload },
                 opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
               });
             } else {
-              const sent = await sendWeatherAlertMessage(bot, uid, cardHtml);
+              const sent = await sendWeatherAlertMessage(bot, uid, cardHtml, { widgetPayload });
               if (sent) await new Promise((r) => setTimeout(r, 40));
             }
           }
@@ -274,14 +302,27 @@ async function runWeatherIntervalTick(bot, options = {}) {
                 minutesUntilEnd,
                 clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
               });
+              const widgetOn = await featureFlagService.isFeatureEnabled('FEATURE_WEATHER_WIDGET', uid);
+              const widgetPayload = widgetOn
+                ? weatherService.buildWeatherWidgetPayload(forecast, analysis, {
+                    mode: 'end',
+                    groupName,
+                    shiftLabel: isAfternoonShift ? '2-smena' : '1-smena',
+                    firstLesson,
+                    lastLesson,
+                    minutesUntilEnd,
+                    clothingTipsEnabled: prefs.clothing_tips_enabled !== false,
+                    prefs,
+                  })
+                : null;
               if (useQueue) {
                 queuedJobs.push({
                   name: 'weather-alert',
-                  data: { userId: uid, message: cardHtml },
+                  data: { userId: uid, message: cardHtml, widgetPayload },
                   opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
                 });
               } else {
-                const sent = await sendWeatherAlertMessage(bot, uid, cardHtml);
+                const sent = await sendWeatherAlertMessage(bot, uid, cardHtml, { widgetPayload });
                 if (sent) await new Promise((r) => setTimeout(r, 40));
               }
             }

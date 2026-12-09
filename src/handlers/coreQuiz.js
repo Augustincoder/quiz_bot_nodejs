@@ -932,7 +932,7 @@ async function cbMyGroupQuizResult(ctx, testSession = null) {
   try {
     const widgetService = require("../services/widgetService");
     const baseUrl = String(APP_URL || '').replace(/\/+$/, "");
-    if (baseUrl) {
+    if (baseUrl && widgetService.isWidgetEngineEnabled(userId)) {
       const top3Sorted = sortGroupScores(scores).slice(0, 3);
       const token = widgetService.createWidgetToken(userId, "podium", {
         chatId,
@@ -950,16 +950,19 @@ async function cbMyGroupQuizResult(ctx, testSession = null) {
           advice: analysis.ghostCoachAdvice,
         },
       });
-      replyMarkup = {
-        inline_keyboard: [
-          [
-            {
-              text: "🏛 3D Radar & Shohsupani ochish",
-              web_app: { url: `${baseUrl}/widget/${token}` },
-            },
+      const widgetUrl = `${baseUrl}/widget/${token}`;
+      if (widgetService.isValidWebAppUrl(widgetUrl)) {
+        replyMarkup = {
+          inline_keyboard: [
+            [
+              {
+                text: "🏛 3D Radar & Shohsupani ochish",
+                web_app: { url: widgetUrl },
+              },
+            ],
           ],
-        ],
-      };
+        };
+      }
     }
   } catch {}
 

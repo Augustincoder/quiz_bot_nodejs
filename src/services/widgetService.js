@@ -53,8 +53,14 @@ function isValidWebAppUrl(url) {
  * @param {string|number} userId
  * @returns {boolean}
  */
-function isWidgetEngineEnabled(userId) {
+function isWidgetEngineEnabled(userId, options = {}) {
   if (!featureFlagService) return true;
+  if (featureFlagService.getFeatureState?.('FEATURE_WIDGET_ENGINE') === featureFlagService.STATES?.OFF) {
+    return false;
+  }
+  if (options && options.featureEnabled === true) {
+    return true;
+  }
   return featureFlagService.isFeatureEnabledSync('FEATURE_WIDGET_ENGINE', userId);
 }
 
@@ -204,7 +210,7 @@ function createWidgetToken(userId, type, payload = {}, ttlMs = DEFAULT_TTL_MS) {
 
   let effectivePayload = payload && typeof payload === 'object' ? payload : {};
   const rawPayloadJson = JSON.stringify(effectivePayload);
-  if (rawPayloadJson.length > 400 && effectiveTtlMs > 0) {
+  if (Buffer.byteLength(rawPayloadJson, 'utf8') > 400 && effectiveTtlMs > 0) {
     const sid = crypto.randomBytes(12).toString('hex');
     widgetPayloadStore.set(sid, effectivePayload, effectiveTtlMs);
     try {
@@ -361,6 +367,7 @@ const TEMPLATE_MAP = {
   docxhealer: 'docxHealerWidget.html',
   docx_healer: 'docxHealerWidget.html',
   docxHealer: 'docxHealerWidget.html',
+  weather: 'weatherWidget.html',
 };
 
 const TEMPLATE_DIR = path.join(__dirname, '../widgets/views');
@@ -421,7 +428,7 @@ function renderWidgetHtml(type, data = {}) {
  */
 function buildWidgetMessage(type, payload = {}, fallbackText = '', fallbackKeyboard = null, options = {}) {
   const userId = options.userId !== undefined ? options.userId : (payload?.userId || 0);
-  const isEnabled = isWidgetEngineEnabled(userId);
+  const isEnabled = isWidgetEngineEnabled(userId, options);
 
   if (!isEnabled) {
     logger.warn(`[widgetService] Widget engine is disabled for user ${userId}`);
@@ -470,7 +477,9 @@ function buildWidgetMessage(type, payload = {}, fallbackText = '', fallbackKeybo
       if (!hasWebApp) {
         const buttonLabel = type === 'flashcard'
           ? '🎴 3D Kartochka (Web App)'
-          : (type === 'podium' ? '🏛 3D Shohsupa & Radar' : '🚀 Visual Inspektorni Ochish');
+          : (type === 'podium'
+            ? '🏛 3D Shohsupa & Radar'
+            : (type === 'weather' ? '🌦 Interaktiv Ob-havo Widget' : '🚀 Visual Inspektorni Ochish'));
         defaultKeyboard = {
           inline_keyboard: [
             [{ text: buttonLabel, web_app: { url: widgetUrl } }],
@@ -528,10 +537,37 @@ function compressWidgetHtml(html) {
   };
 }
 
+function getCompressedByteSize(html) {
+  return zlib.deflateSync(Buffer.from(html, 'utf8'), { level: 9 }).length;
+}
+
+function injectInlineData(tpl, jsonStr) {
+  const safe = String(jsonStr)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\//g, '\\/');
+  if (tpl.includes('/*INITIAL_DATA_PLACEHOLDER*/')) {
+    return tpl.replace(/\/\*INITIAL_DATA_PLACEHOLDER\*\//g, () => safe);
+  }
+  if (tpl.includes('{{DATA_JSON}}')) {
+    return tpl.replace(/\{\{DATA_JSON\}\}/g, () => safe);
+  }
+  return tpl.replace('window.__WIDGET_DATA__ = {{DATA_JSON}};', () => `window.__WIDGET_DATA__ = ${safe};`);
+}
+
+function getWidgetDiagnostics() {
+  return {
+    appUrl: APP_URL,
+    appUrlValid: isValidWebAppUrl(APP_URL),
+    nativeSendWidgetAllowed: isNativeSendWidgetAllowed(),
+    nativeBlockedUntil: sendWidgetNotAllowedUntil || null,
+  };
+}
+
 /**
  * Builds self-contained, inline HTML for Telegram Bot API 10.4 `sendWidget` (Flashcard).
  * Crafted in Linear/Obsidian Pro style with SVG vector icons, tabular numerals,
- * and strict 2-layer DOM+CSS answer hiding. Compressed size ~2.1KB (< 4096B limit).
+ * and strict 2-layer DOM+CSS answer hiding. Enforces <= 4096B zlib limit.
  *
  * @param {object} viewData
  * @returns {string} Fully standalone inline HTML
@@ -541,25 +577,34 @@ function buildInlineFlashcardWidgetHtml(viewData = {}) {
   const aClean = decodeHtmlEntities(viewData.answer || 'Javob...');
   const titleClean = decodeHtmlEntities(viewData.subjectName ? `${viewData.subjectName} • ${viewData.blockName || ''}` : 'Flashcard Studio');
 
-  const initialData = JSON.stringify({
-    title: titleClean,
-    q: qClean,
-    a: aClean,
-    total: viewData.total || 0,
-    learned: viewData.learnedCount || 0,
-    cardIdx: viewData.cardIdx || 0,
-  }).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-
   let tpl;
   try {
     tpl = getTemplateContent('inlineFlashcard.html');
   } catch {
     tpl = getTemplateContent('flashcardWidget.html');
   }
-  if (tpl.includes('/*INITIAL_DATA_PLACEHOLDER*/')) {
-    return tpl.replace(/\/\*INITIAL_DATA_PLACEHOLDER\*\//g, () => initialData);
+
+  const budgets = [
+    { q: 400, a: 300, t: 80 },
+    { q: 220, a: 160, t: 50 },
+    { q: 140, a: 100, t: 32 },
+    { q: 80, a: 60, t: 24 },
+  ];
+
+  let out = '';
+  for (const b of budgets) {
+    const initialData = JSON.stringify({
+      title: titleClean.slice(0, b.t),
+      q: qClean.slice(0, b.q),
+      a: aClean.slice(0, b.a),
+      total: viewData.total || 0,
+      learned: viewData.learnedCount || 0,
+      cardIdx: viewData.cardIdx || 0,
+    });
+    out = injectInlineData(tpl, initialData);
+    if (getCompressedByteSize(out) <= 3980) return out;
   }
-  return tpl.replace('window.__WIDGET_DATA__ = {{DATA_JSON}};', () => `window.__WIDGET_DATA__ = ${initialData};`);
+  return out;
 }
 
 /**
@@ -585,39 +630,89 @@ function buildInlineDocxHealerWidgetHtml(viewData = {}) {
         },
       ];
 
-  const boundedQuestions = rawQuestions.slice(0, 10);
-  const initialData = JSON.stringify({
-    title: decodeHtmlEntities(viewData.fileName || viewData.title || 'Docx Healer').slice(0, 50),
-    total: rawQuestions.length,
-    curIdx: typeof viewData.currentIndex === 'number' ? viewData.currentIndex : 0,
-    questions: boundedQuestions.map((q, i) => {
-      const qText = q.questionText || q.question || q.raw || 'Savol';
-      return {
-        id: q.id || (i + 1),
-        q: decodeHtmlEntities(typeof qText === 'string' ? qText : 'Savol').slice(0, 200),
-        err: decodeHtmlEntities(q.error || 'Kalit talab etiladi').slice(0, 60),
-        opts: (q.options || []).map((o) => {
-          const t = typeof o === 'string' ? o : (o.cleanText || o.text || '');
-          const isOk = typeof o === 'object' ? Boolean(o.isCorrect) : false;
-          return {
-            t: decodeHtmlEntities(t).slice(0, 70),
-            ok: isOk,
-          };
-        }),
-      };
-    }),
-  }).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-
   let tpl;
   try {
     tpl = getTemplateContent('inlineDocxHealer.html');
   } catch {
     tpl = getTemplateContent('docxHealerWidget.html');
   }
-  if (tpl.includes('/*INITIAL_DATA_PLACEHOLDER*/')) {
-    return tpl.replace(/\/\*INITIAL_DATA_PLACEHOLDER\*\//g, () => initialData);
+
+  const budgets = [
+    { count: 5, q: 180, o: 65, err: 50 },
+    { count: 3, q: 140, o: 55, err: 40 },
+    { count: 2, q: 120, o: 45, err: 32 },
+    { count: 1, q: 100, o: 40, err: 28 },
+  ];
+
+  let out = '';
+  for (const b of budgets) {
+    const boundedQuestions = rawQuestions.slice(0, b.count);
+    const initialData = JSON.stringify({
+      title: decodeHtmlEntities(viewData.fileName || viewData.title || 'Docx Healer').slice(0, 40),
+      total: rawQuestions.length,
+      curIdx: typeof viewData.currentIndex === 'number' ? viewData.currentIndex : 0,
+      questions: boundedQuestions.map((q, i) => {
+        const qText = q.questionText || q.question || q.raw || 'Savol';
+        return {
+          id: q.id || (i + 1),
+          q: decodeHtmlEntities(typeof qText === 'string' ? qText : 'Savol').slice(0, b.q),
+          err: decodeHtmlEntities(q.error || 'Kalit talab etiladi').slice(0, b.err),
+          opts: (q.options || []).slice(0, 5).map((o) => {
+            const t = typeof o === 'string' ? o : (o.cleanText || o.text || '');
+            const isOk = typeof o === 'object' ? Boolean(o.isCorrect) : false;
+            return {
+              t: decodeHtmlEntities(t).slice(0, b.o),
+              ok: isOk,
+            };
+          }),
+        };
+      }),
+    });
+    out = injectInlineData(tpl, initialData);
+    if (getCompressedByteSize(out) <= 3950) return out;
   }
-  return tpl.replace(/\{\{DATA_JSON\}\}/g, () => initialData);
+  return out;
+}
+
+/**
+ * Builds self-contained, inline HTML for Telegram Bot API 10.4 `sendWidget` (Weather).
+ * Strictly bounded <= 4096 bytes zlib compressed.
+ *
+ * @param {object} widgetPayload
+ * @returns {string} Fully standalone inline HTML
+ */
+function buildInlineWeatherWidgetHtml(widgetPayload = {}) {
+  let compactObj;
+  if (widgetPayload && widgetPayload.t === 'w' && widgetPayload.tmp !== undefined) {
+    compactObj = { ...widgetPayload };
+  } else {
+    const weatherService = require('./weatherService');
+    compactObj = JSON.parse(weatherService.makeSafeWeatherWidgetPublicData(widgetPayload));
+  }
+
+  let tpl;
+  try {
+    tpl = getTemplateContent('inlineWeather.html');
+  } catch {
+    tpl = getTemplateContent('weatherWidget.html');
+  }
+
+  let out = injectInlineData(tpl, JSON.stringify(compactObj));
+  if (getCompressedByteSize(out) <= 3950) return out;
+
+  compactObj.hrs = Array.isArray(compactObj.hrs) ? compactObj.hrs.slice(0, 4) : [];
+  out = injectInlineData(tpl, JSON.stringify(compactObj));
+  if (getCompressedByteSize(out) <= 3950) return out;
+
+  compactObj.tip = compactObj.tip ? String(compactObj.tip).slice(0, 45) : '';
+  compactObj.hz = Array.isArray(compactObj.hz) ? compactObj.hz.slice(0, 1) : [];
+  out = injectInlineData(tpl, JSON.stringify(compactObj));
+  if (getCompressedByteSize(out) <= 3950) return out;
+
+  compactObj.hrs = [];
+  compactObj.tip = '';
+  out = injectInlineData(tpl, JSON.stringify(compactObj));
+  return out;
 }
 
 module.exports = {
@@ -636,6 +731,8 @@ module.exports = {
   compressWidgetHtml,
   buildInlineFlashcardWidgetHtml,
   buildInlineDocxHealerWidgetHtml,
+  buildInlineWeatherWidgetHtml,
   isNativeSendWidgetAllowed,
   markSendWidgetNotAllowed,
+  getWidgetDiagnostics,
 };

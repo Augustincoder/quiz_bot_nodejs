@@ -19,6 +19,7 @@ const ALLOWED_ACTIONS_BY_TYPE = Object.freeze({
   docxHealer: new Set(['fix_option', 'auto_heal_all', 'save_docx', 'delete_question']),
   docxhealer: new Set(['fix_option', 'auto_heal_all', 'save_docx', 'delete_question']),
   docx_healer: new Set(['fix_option', 'auto_heal_all', 'save_docx', 'delete_question']),
+  weather: new Set(['weather_refresh', 'weather_switch_mode', 'weather_toggle_pref']),
 });
 
 const WidgetOptionSchema = z.union([
@@ -46,9 +47,20 @@ const WidgetHealerDataSchema = z.object({
   questions: WidgetQuestionsArraySchema.optional(),
 }).passthrough();
 
+const WeatherQueryDataSchema = z.object({
+  mode: z.enum(['live', 'pre', 'end']).optional(),
+  key: z.enum(['clothing_tips_enabled', 'weather_enabled', 'pre_dismissal_mode']).optional(),
+}).passthrough();
+
 function getAllowedCorsOrigins() {
   const allowed = new Set(['https://web.telegram.org']);
-  for (const candidate of [APP_URL, process.env.APP_URL, process.env.FRONTEND_URL]) {
+  for (const candidate of [
+    APP_URL,
+    process.env.APP_URL,
+    process.env.WEBAPP_URL,
+    process.env.BASE_URL,
+    process.env.FRONTEND_URL,
+  ]) {
     if (!candidate) continue;
     try {
       allowed.add(new URL(candidate).origin);
@@ -252,7 +264,9 @@ async function executeQueryAction(verifiedToken, action, data) {
         try {
           const cramHandler = require('../handlers/cramReviewHandler');
           const userKey = String(userId);
-          const session = cramHandler.cramSessions?.get(userKey);
+          const session =
+            (typeof cramHandler.getCramSession === 'function' ? await cramHandler.getCramSession(userKey) : null) ||
+            cramHandler.cramSessions?.get(userKey);
           if (session && session.deck) {
             cramHandler.processCardAction(session.deck, cardAct, cardIdx);
             cramHandler.cramSessions.set(userKey, session);
@@ -517,6 +531,56 @@ async function executeQueryAction(verifiedToken, action, data) {
       };
     }
 
+    case 'weather_refresh':
+    case 'weather_switch_mode': {
+      if (data !== undefined && data !== null) {
+        const parsed = WeatherQueryDataSchema.safeParse(data);
+        if (!parsed.success) {
+          const valErr = new Error('Validatsiya xatosi: noto‘g‘ri ob-havo rejimi');
+          valErr.status = 400;
+          throw valErr;
+        }
+      }
+      const userId = verifiedToken.userId;
+      const mode = data?.mode || verifiedToken.payload?.mode || 'live';
+      const weatherHandler = require('../handlers/weatherHandler');
+      const { widgetPayload } = await weatherHandler.buildUserWeatherContextAndPayload(userId, mode, {
+        forceRefresh: action === 'weather_refresh',
+        groupName: verifiedToken.payload?.groupName || null,
+      });
+      return { status: 'ok', widgetData: widgetPayload };
+    }
+
+    case 'weather_toggle_pref': {
+      const parsed = WeatherQueryDataSchema.safeParse(data || {});
+      if (!parsed.success || !parsed.data.key) {
+        const valErr = new Error('Validatsiya xatosi: sozlama kaliti noto‘g‘ri');
+        valErr.status = 400;
+        throw valErr;
+      }
+      const userId = verifiedToken.userId;
+      const key = parsed.data.key;
+      const mode = parsed.data.mode || verifiedToken.payload?.mode || 'live';
+      const weatherRepository = require('../repositories/weatherRepository');
+      const curPrefs = await weatherRepository.getUserWeatherSettings(userId);
+
+      let patch = {};
+      if (key === 'clothing_tips_enabled') {
+        patch = { clothing_tips_enabled: !(curPrefs.clothing_tips_enabled !== false) };
+      } else if (key === 'weather_enabled') {
+        patch = { weather_enabled: !(curPrefs.weather_enabled !== false) };
+      } else if (key === 'pre_dismissal_mode') {
+        patch = { pre_dismissal_mode: curPrefs.pre_dismissal_mode === 'alerts_only' ? 'always' : 'alerts_only' };
+      }
+
+      const updatedPrefs = await weatherRepository.upsertUserWeatherSettings(userId, patch);
+      const weatherHandler = require('../handlers/weatherHandler');
+      const { widgetPayload } = await weatherHandler.buildUserWeatherContextAndPayload(userId, mode, {
+        groupName: verifiedToken.payload?.groupName || null,
+      });
+      return { status: 'ok', widgetData: widgetPayload, prefs: updatedPrefs };
+    }
+
     default:
       return {
         action: action || 'unknown',
@@ -679,6 +743,17 @@ router.post(['/query', '/widget/query'], async (req, res) => {
       userId: verified.userId,
     });
     return res.status(403).json({ ok: false, error: 'Action not allowed for this widget type' });
+  }
+
+  if ((action === 'weather_switch_mode' || action === 'weather_toggle_pref') && data !== undefined && data !== null) {
+    const parsedWeather = WeatherQueryDataSchema.safeParse(data);
+    if (!parsedWeather.success) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Validation failed',
+        details: (parsedWeather.error.issues || []).map(i => `${i.path.join('.')}: ${i.message}`),
+      });
+    }
   }
 
   if ((action === 'save_docx' || action === 'auto_heal_all') && data !== undefined && data !== null) {

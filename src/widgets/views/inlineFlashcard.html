@@ -81,7 +81,26 @@ function render(dataStr) {
   try {
     var d = typeof dataStr === 'string' ? JSON.parse(dataStr) : (dataStr || {});
     if (d.isFinished) {
-      document.querySelector('.card-box').innerHTML = '<div class="face front" style="position:relative;width:100%;visibility:visible;opacity:1;border-color:rgba(16,185,129,0.3)"><div class="tag" style="background:rgba(16,185,129,0.15);color:#34d399;border-color:rgba(16,185,129,0.3)">YAKUNLANDI</div><div class="q-text" style="color:#6ee7b7;font-weight:700">Barcha kartochkalar muvaffaqiyatli o‘zlashtirildi</div><div class="hint">Yangi blok tanlashingiz mumkin</div></div>';
+      var cb = document.querySelector('.card-box');
+      while (cb.firstChild) cb.removeChild(cb.firstChild);
+      var f = document.createElement('div');
+      f.className = 'face front';
+      f.style.cssText = 'position:relative;width:100%;visibility:visible;opacity:1;border-color:rgba(16,185,129,0.3)';
+      var tgEl = document.createElement('div');
+      tgEl.className = 'tag';
+      tgEl.style.cssText = 'background:rgba(16,185,129,0.15);color:#34d399;border-color:rgba(16,185,129,0.3)';
+      tgEl.textContent = 'YAKUNLANDI';
+      var qt = document.createElement('div');
+      qt.className = 'q-text';
+      qt.style.cssText = 'color:#6ee7b7;font-weight:700';
+      qt.textContent = 'Barcha kartochkalar muvaffaqiyatli o‘zlashtirildi';
+      var ht = document.createElement('div');
+      ht.className = 'hint';
+      ht.textContent = 'Yangi blok tanlashingiz mumkin';
+      f.appendChild(tgEl);
+      f.appendChild(qt);
+      f.appendChild(ht);
+      cb.appendChild(f);
       var actions = document.querySelector('.actions');
       if (actions) actions.style.display = 'none';
       document.getElementById('bar').style.width = '100%';
@@ -226,6 +245,9 @@ setInterval(checkData, 350);
 if (W.onEvent) {
   W.onEvent('chatDataChanged', function() { checkData(); });
   W.onEvent('publicDataChanged', function() { checkData(); });
+}
+if (typeof W.watchPublicData === 'function') {
+  try { W.watchPublicData(); } catch(e) {}
 }
 if (W.setResizeAnchor) {
   try { W.setResizeAnchor('top'); } catch(e) {}
