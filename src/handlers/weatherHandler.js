@@ -171,7 +171,7 @@ async function buildUserWeatherContextAndPayload(userId, mode = 'live', options 
   const nowTashkent = options.nowOverride
     ? edupageService.getTashkentNow(options.nowOverride)
     : edupageService.getTashkentNow();
-  const todayIso = holidayService.toTashkentIsoDate(nowTashkent);
+  const todayIso = `${nowTashkent.getFullYear()}-${String(nowTashkent.getMonth() + 1).padStart(2, '0')}-${String(nowTashkent.getDate()).padStart(2, '0')}`;
   const todayHol = await holidayService.getDateStatus(todayIso).catch(() => null);
   const isHolidayOff = Boolean(todayHol && todayHol.isDayOff && !todayHol.isSunday);
 

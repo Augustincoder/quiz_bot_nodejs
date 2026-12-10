@@ -536,8 +536,9 @@ async function getAllActiveScheduleSubscribers(forceRefresh = false) {
     }
   }
 
-  activeSubscribersCache = Array.from(subscriberMap.values());
-  activeSubscribersCacheExpiresAt = Date.now() + SUBSCRIBERS_CACHE_TTL_MS;
+  // Short 15s backoff cache when PG is unavailable/errored so rapid calls hit L1 without 3-min cache poisoning.
+  activeSubscribersCache = [];
+  activeSubscribersCacheExpiresAt = Date.now() + 15000;
   return activeSubscribersCache;
 }
 

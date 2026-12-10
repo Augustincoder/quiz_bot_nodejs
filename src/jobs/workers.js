@@ -6,6 +6,20 @@ const { escapeHtml, truncateText } = require('../core/utils');
 const logger = require('../core/logger');
 const dbService = require('../services/dbService');
 
+const JOB_MAX_AGE_MS = Object.freeze({
+  'pre-end-bell': 15 * 60 * 1000,       // 15 minutes
+  'weather-alert': 2 * 60 * 60 * 1000,  // 2 hours
+  'smart-briefing': 4 * 60 * 60 * 1000, // 4 hours
+  'holiday-greeting': 4 * 60 * 60 * 1000,
+  'note-reminder': 4 * 60 * 60 * 1000,
+});
+
+function isJobStale(job, maxAgeMs, now = Date.now()) {
+  if (!job || !Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return false;
+  if (!Number.isFinite(job.timestamp)) return false;
+  return (now - job.timestamp) > maxAgeMs;
+}
+
 // Two-phase delivery ledger + idempotency tracking for BullMQ at-least-once jobs (Bug 52).
 // Pre-send claim uses NX lock; confirmation sets permanent 24h ledger state ('sent').
 // Release on pre-send transient error allows BullMQ retry while protecting concurrent duplicate execution.
@@ -241,6 +255,10 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'holiday-greeting') {
+      if (isJobStale(job, JOB_MAX_AGE_MS['holiday-greeting'])) {
+        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
+        return;
+      }
       const { userId, message } = job.data || {};
       if (!userId || !message) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
@@ -251,6 +269,10 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'weather-alert') {
+      if (isJobStale(job, JOB_MAX_AGE_MS['weather-alert'])) {
+        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
+        return;
+      }
       const { userId, message, widgetPayload } = job.data || {};
       if (!userId || !message) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
@@ -261,6 +283,10 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'smart-briefing') {
+      if (isJobStale(job, JOB_MAX_AGE_MS['smart-briefing'])) {
+        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
+        return;
+      }
       const { userId, groupName, dayOfWeek, reasonHeader } = job.data || {};
       if (!userId || !groupName) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
@@ -271,6 +297,10 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'pre-end-bell') {
+      if (isJobStale(job, JOB_MAX_AGE_MS['pre-end-bell'])) {
+        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
+        return;
+      }
       const { userId, currentLesson, nextLesson, buildingChangeAlertEnabled } = job.data || {};
       if (!userId || !nextLesson) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
@@ -281,6 +311,10 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'note-reminder') {
+      if (isJobStale(job, JOB_MAX_AGE_MS['note-reminder'])) {
+        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
+        return;
+      }
       const { note, recipients, titleHeader } = job.data || {};
       if (!note) return;
       const scheduleWatcher = require('../services/scheduleWatcherService');
@@ -456,5 +490,7 @@ initWorkers.claimDeliverySlot = claimDeliverySlot;
 initWorkers.releaseDeliveryClaim = releaseDeliveryClaim;
 initWorkers.isUserSentInJob = isUserSentInJob;
 initWorkers.markUserSentInJob = markUserSentInJob;
+initWorkers.isJobStale = isJobStale;
+initWorkers.JOB_MAX_AGE_MS = JOB_MAX_AGE_MS;
 
 module.exports = initWorkers;

@@ -6,7 +6,7 @@ const path = require('path');
 const zlib = require('zlib');
 const { URL } = require('url');
 const logger = require('../core/logger');
-const { APP_URL } = require('../config/config');
+const { APP_URL, normalizePublicUrl } = require('../config/config');
 
 let featureFlagService = null;
 try {
@@ -454,7 +454,7 @@ function buildWidgetMessage(type, payload = {}, fallbackText = '', fallbackKeybo
     process.env.WEBAPP_URL ||
     process.env.APP_URL ||
     APP_URL;
-  const baseUrl = rawBaseUrl.replace(/\/+$/, '');
+  const baseUrl = normalizePublicUrl(rawBaseUrl);
   const widgetUrl = `${baseUrl}/widget/${token}`;
   const isUrlValid = isValidWebAppUrl(widgetUrl);
 

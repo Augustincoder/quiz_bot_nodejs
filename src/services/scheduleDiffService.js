@@ -394,6 +394,8 @@ async function dispatchGroupAlerts(groupName, diffs, usersList, currentHash = nu
           removeOnFail: 100,
         },
       }));
+      const { ensureQueueResumed } = require('../jobs/queues');
+      await ensureQueueResumed(queue, 'broadcastQueue');
       await queue.addBulk(jobs);
       queueDelivered = true;
       logger.info(`📢 Queued schedule change alert via BullMQ to ${matchingUsers.length} users of ${canonicalGroupName}`, {

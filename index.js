@@ -19,7 +19,7 @@ const Sentry = require("@sentry/node");
 const logger = require("./src/core/logger");
 const cron = require("node-cron");
 const redisConnection = require("./src/services/redisService");
-const { broadcastQueue, quizTimerQueue, sharedQueueConn } = require("./src/jobs/queues");
+const { broadcastQueue, quizTimerQueue, sharedQueueConn, ensureQueueResumed } = require("./src/jobs/queues");
 const initWorkers = require("./src/jobs/workers");
 const { loadAllTests, syncUserNames } = require("./src/core/loader");
 const scheduleService = require("./src/services/scheduleService");
@@ -711,6 +711,7 @@ async function queueSchedules(isTomorrow = false) {
             opts: { priority: 5, attempts: 3, backoff: { type: "exponential", delay: 5000 }, removeOnComplete: 100, removeOnFail: 500 },
           });
         }
+        await ensureQueueResumed(broadcastQueue, "broadcastQueue");
         for (let i = 0; i < greetJobs.length; i += 250) {
           await broadcastQueue.addBulk(greetJobs.slice(i, i + 250));
         }
@@ -718,6 +719,7 @@ async function queueSchedules(isTomorrow = false) {
       }
     }
 
+    await ensureQueueResumed(broadcastQueue, "broadcastQueue");
     const BATCH_SIZE = 250;
     for (let i = 0; i < scheduleRecipients.length; i += BATCH_SIZE) {
       const chunk = scheduleRecipients.slice(i, i + BATCH_SIZE).map((user) => ({
@@ -768,11 +770,6 @@ async function gracefulShutdown(signal) {
     if (_httpServer) {
       await new Promise(r => _httpServer.close(r)).catch(() => {});
     }
-
-    await Promise.allSettled([
-      broadcastQueue.pause(),
-      quizTimerQueue.pause(),
-    ]);
 
     await Promise.allSettled([
       _workers?.broadcastWorker?.close(),
@@ -862,6 +859,16 @@ async function main() {
   await broadcastQueue.resume();
   await quizTimerQueue.resume();
 
+  // Rolling-deploy self-heal: if an older container paused the shared Redis queue during SIGTERM,
+  // re-verify and resume shortly after boot so jobs never stall silently.
+  for (const delayMs of [15000, 60000]) {
+    const healTimer = setTimeout(() => {
+      ensureQueueResumed(broadcastQueue, "broadcastQueue").catch(() => {});
+      ensureQueueResumed(quizTimerQueue, "quizTimerQueue").catch(() => {});
+    }, delayMs);
+    if (healTimer.unref) healTimer.unref();
+  }
+
 
   // Timetable CDN background prewarm (Opt-in only via AUTO_PREWARM_CDN=true to prevent OOM on Render)
   const { TIMETABLE_STORAGE_CHANNEL_ID } = require('./src/config/config');
@@ -930,9 +937,9 @@ async function main() {
     timezone: "Asia/Tashkent",
   });
 
-  // 5. Smart Schedule v2.0 & Smart Weather: 5-minute interval scheduler
+  // 5. Smart Schedule v2.0 & Smart Weather: 5-minute interval scheduler (05:00 - 23:55 Asia/Tashkent)
   const weatherAlertDispatcher = require("./src/services/weatherAlertDispatcher");
-  const intervalCron = cron.schedule("*/5 5-22 * * *", () => {
+  const intervalCron = cron.schedule("*/5 5-23 * * *", () => {
     scheduleWatcher.runSmartScheduleIntervalTick(bot).catch((err) => {
       logger.error("Smart schedule interval tick error:", { error: err.message });
     });

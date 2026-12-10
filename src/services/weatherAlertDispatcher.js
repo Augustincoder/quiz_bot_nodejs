@@ -168,7 +168,7 @@ async function runWeatherIntervalTick(bot, options = {}) {
     const forecast = options?.forecastOverride || (await weatherService.getTashkentForecast());
     if (!forecast) return;
 
-    const { broadcastQueue } = require('../jobs/queues');
+    const { broadcastQueue, ensureQueueResumed } = require('../jobs/queues');
     const useQueue = Boolean(
       !options?.forecastOverride &&
       broadcastQueue &&
@@ -332,6 +332,7 @@ async function runWeatherIntervalTick(bot, options = {}) {
     }
 
     if (useQueue && queuedJobs.length > 0) {
+      await ensureQueueResumed(broadcastQueue, 'broadcastQueue');
       for (let i = 0; i < queuedJobs.length; i += 500) {
         await broadcastQueue.addBulk(queuedJobs.slice(i, i + 500));
       }

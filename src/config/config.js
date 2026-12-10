@@ -51,7 +51,18 @@ const TIMETABLE_STORAGE_CHANNEL_ID = env('TIMETABLE_STORAGE_CHANNEL_ID') ||
   env('CHANNEL_ID') ||
   env('STORAGE_CHANNEL_ID') ||
   env('TIMETABLE_CHANNEL_ID', '');
-const APP_URL = env('APP_URL') ||
+function normalizePublicUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
+const APP_URL = normalizePublicUrl(
+  env('APP_URL') ||
   env('WEBAPP_URL') ||
   env('SERVER_URL') ||
   env('BASE_URL') ||
@@ -59,7 +70,8 @@ const APP_URL = env('APP_URL') ||
   env('NF_PUBLIC_URL') ||
   env('RENDER_EXTERNAL_URL') ||
   env('RAILWAY_STATIC_URL') ||
-  'https://p01--quiz-bot-nodejs--hqhlj8nqhyp9.code.run';
+  'https://p01--quiz-bot-nodejs--hqhlj8nqhyp9.code.run'
+);
 
 if (!BOT_TOKEN) {
   throw new Error(
@@ -87,6 +99,7 @@ module.exports = {
   GEMINI_API_KEY,
   TIMETABLE_STORAGE_CHANNEL_ID,
   APP_URL,
+  normalizePublicUrl,
   BOT_USERNAME: env('BOT_USERNAME', ''),
   WEATHER_LAT: parseFloat(env('WEATHER_LAT', '41.3111')),
   WEATHER_LON: parseFloat(env('WEATHER_LON', '69.2797')),

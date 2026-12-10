@@ -95,7 +95,19 @@ async function sendDailyBriefingCard(bot, chatId, groupName, dayIdx, reasonHeade
   if (!bot || !chatId || !groupName) return false;
   try {
     const formatted = await scheduleService.fetchTodaySchedule(groupName, dayIdx);
-    if (!formatted || /darslar yo['’`ʻʼ]?q|dam olish kuni|topilmadi/i.test(formatted)) {
+    if (!formatted) {
+      logger.debug('sendDailyBriefingCard skipped: empty formatted schedule', { chatId, groupName, dayIdx });
+      return false;
+    }
+    if (formatted.startsWith('❌') && /xatolik/i.test(formatted)) {
+      logger.warn('sendDailyBriefingCard schedule fetch error', { chatId, groupName, dayIdx });
+      if (options?.throwOnTransient || options?.throwOnTransientError) {
+        throw new Error(`Schedule fetch error for ${groupName}`);
+      }
+      return false;
+    }
+    if (/darslar yo['’`ʻʼ]?q|dam olish kuni|topilmadi|kiritilmagan/i.test(formatted)) {
+      logger.debug('sendDailyBriefingCard skipped: no lessons or group not found', { chatId, groupName, dayIdx });
       return false;
     }
 
@@ -236,7 +248,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
   try {
     const db = getDbService();
     const redis = cronRedis;
-    const { broadcastQueue } = require('../jobs/queues');
+    const { broadcastQueue, ensureQueueResumed } = require('../jobs/queues');
     const useQueue = Boolean(
       broadcastQueue &&
       !broadcastQueue.isDummy &&
@@ -292,6 +304,12 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
     const subscribers = (await db.getAllActiveScheduleSubscribers()) || [];
 
     if (subscribers.length > 0) {
+      if (!edupageService.getCachedIndexedDatabaseSync()) {
+        await edupageService.getIndexedDatabase().catch(() => null);
+        if (!edupageService.getCachedIndexedDatabaseSync()) {
+          logger.warn('runSmartScheduleIntervalTick: EduPage indexed database unavailable');
+        }
+      }
       const groupTodayScheduleCache = new Map();
       const getCachedTodayLessons = (groupName) => {
         if (dayOfWeek === 6) return [];
@@ -588,6 +606,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
     }
 
     if (useQueue && queuedJobs.length > 0) {
+      await ensureQueueResumed(broadcastQueue, 'broadcastQueue');
       for (let i = 0; i < queuedJobs.length; i += 500) {
         await broadcastQueue.addBulk(queuedJobs.slice(i, i + 500));
       }
