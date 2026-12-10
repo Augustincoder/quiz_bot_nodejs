@@ -60,7 +60,10 @@ function register(bot) {
 
   // Broadcast
   bot.action('admin_broadcast',         adminGuard(broadcast.cbAdminBroadcast));
+  bot.action(/^admin_bc_aud_(all|with_group|without_group|group)$/, adminGuard(broadcast.cbAdminBroadcastAudience));
+  bot.action('admin_bc_rewrite',      adminGuard(broadcast.cbAdminBroadcastRewrite));
   bot.action('admin_broadcast_confirm', adminGuard(broadcast.cbBroadcastConfirm));
+  bot.action(/^admin_bc_refresh_[a-zA-Z0-9_-]+$/, adminGuard(broadcast.cbBroadcastRefresh));
 
   // Reply
   bot.action(/^reply_\d+$/, adminGuard(cbReplyStart));
@@ -81,6 +84,7 @@ function register(bot) {
 module.exports = {
   register,
   onBroadcastMessage: broadcast.onBroadcastMessage,
+  onBroadcastGroupInput: broadcast.onBroadcastGroupInput,
   onBroadcastConfirmInput: broadcast.onBroadcastConfirmInput,
   onAdminSearchInput: dashboardUsers.onAdminSearchInput,
   onReplyMessage: dashboardUsers.onReplyMessage,

@@ -69,6 +69,38 @@ function clearLocalWeatherDedupe() {
   localWeatherDedupe.clear();
 }
 
+function computePreClassWeatherTargetMin(prefs, { arrivalMin, isAfternoonShift }) {
+  let targetPreMin = -1;
+  let timingLabel = '';
+
+  if (prefs.pre_class_mode === 'shift_aware') {
+    targetPreMin = isAfternoonShift ? 11 * 60 + 30 : 6 * 60 + 30;
+    timingLabel = isAfternoonShift ? '2-smena (Avto: 11:30)' : '1-smena (Avto: 06:30)';
+  } else if (prefs.pre_class_mode === 'custom_time') {
+    const customStr = isAfternoonShift
+      ? (prefs.custom_afternoon_time || prefs.custom_morning_time || '11:30')
+      : (prefs.custom_morning_time || '06:30');
+    targetPreMin = timeToMinutes(customStr);
+    timingLabel = `Belgilangan vaqt (${customStr})`;
+  } else {
+    const offset = Number(prefs.pre_class_offset_min) || 90;
+    targetPreMin = arrivalMin - offset;
+    timingLabel = `1-darsdan ${offset} daqiqa oldin`;
+  }
+
+  return { targetPreMin, timingLabel };
+}
+
+function isWeatherCoincidingWithBriefing(currentMinFromMidnight, targetPreMin) {
+  if (!Number.isFinite(currentMinFromMidnight) || !Number.isFinite(targetPreMin) || targetPreMin < 0) {
+    return false;
+  }
+  return (
+    (currentMinFromMidnight >= targetPreMin && currentMinFromMidnight < targetPreMin + 10) ||
+    Math.abs(currentMinFromMidnight - targetPreMin) <= 5
+  );
+}
+
 async function sendWeatherAlertMessage(bot, chatId, htmlMessage, options = {}) {
   if (!bot || !chatId || !htmlMessage) return false;
   try {
@@ -202,7 +234,12 @@ async function runWeatherIntervalTick(bot, options = {}) {
       const todayLessons = getCachedLessons(groupName);
       if (!todayLessons || todayLessons.length === 0) continue;
 
-      const { firstLesson, lastLesson, isAfternoonShift } = edupageService.getFirstAndLastLessonOfDay(todayLessons);
+      // Smart remote suppression: distance-learning students with no physical rooms do not need commute/pre-dismissal weather alerts
+      if (edupageService.isDayRemoteOnly(todayLessons)) continue;
+
+      const physicalLessons = edupageService.getPhysicalLessonsOfDay(todayLessons);
+      const commuteLessons = physicalLessons.length > 0 ? physicalLessons : todayLessons;
+      const { firstLesson, lastLesson, isAfternoonShift } = edupageService.getFirstAndLastLessonOfDay(commuteLessons);
       if (!firstLesson || !lastLesson) continue;
 
       const pStart = edupageService.PERIOD_TIMINGS[firstLesson.period];
@@ -213,23 +250,10 @@ async function runWeatherIntervalTick(bot, options = {}) {
 
       // 1. Pre-Class Smart Weather Briefing
       if (prefs.pre_class_enabled !== false && prefs.pre_class_mode !== 'disabled') {
-        let targetPreMin = -1;
-        let timingLabel = '';
-
-        if (prefs.pre_class_mode === 'shift_aware') {
-          targetPreMin = isAfternoonShift ? 11 * 60 + 30 : 6 * 60 + 30;
-          timingLabel = isAfternoonShift ? '2-smena (Avto: 11:30)' : '1-smena (Avto: 06:30)';
-        } else if (prefs.pre_class_mode === 'custom_time') {
-          const customStr = isAfternoonShift
-            ? (prefs.custom_afternoon_time || prefs.custom_morning_time || '11:30')
-            : (prefs.custom_morning_time || '06:30');
-          targetPreMin = timeToMinutes(customStr);
-          timingLabel = `Belgilangan vaqt (${customStr})`;
-        } else {
-          const offset = Number(prefs.pre_class_offset_min) || 90;
-          targetPreMin = arrivalMin - offset;
-          timingLabel = `1-darsdan ${offset} daqiqa oldin`;
-        }
+        const { targetPreMin, timingLabel } = computePreClassWeatherTargetMin(prefs, {
+          arrivalMin,
+          isAfternoonShift,
+        });
 
         if (targetPreMin >= 0 && currentMinFromMidnight >= targetPreMin && currentMinFromMidnight < targetPreMin + 10) {
           const preLockKey = `weather_pre:${uid}:${todayIso}`;
@@ -265,7 +289,7 @@ async function runWeatherIntervalTick(bot, options = {}) {
             if (useQueue) {
               queuedJobs.push({
                 name: 'weather-alert',
-                data: { userId: uid, message: cardHtml, widgetPayload },
+                data: { userId: uid, message: cardHtml, widgetPayload, targetDateIso: todayIso, enqueuedAt: Date.now() },
                 opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
               });
             } else {
@@ -318,7 +342,7 @@ async function runWeatherIntervalTick(bot, options = {}) {
               if (useQueue) {
                 queuedJobs.push({
                   name: 'weather-alert',
-                  data: { userId: uid, message: cardHtml, widgetPayload },
+                  data: { userId: uid, message: cardHtml, widgetPayload, targetDateIso: todayIso, enqueuedAt: Date.now() },
                   opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
                 });
               } else {
@@ -352,4 +376,6 @@ module.exports = {
   sendWeatherAlertMessage,
   acquireWeatherLock,
   clearLocalWeatherDedupe,
+  computePreClassWeatherTargetMin,
+  isWeatherCoincidingWithBriefing,
 };

@@ -49,8 +49,8 @@ async function unbanUser(userId) {
   return res;
 }
 
-async function markUserBlocked(userId, isBlocked = true) {
-  const res = await userRepository.markUserBlocked(userId, isBlocked);
+async function markUserBlocked(userId, isBlocked = true, reason = null) {
+  const res = await userRepository.markUserBlocked(userId, isBlocked, reason);
   scheduleRepository.invalidateSubscribersCache();
   return res;
 }
@@ -92,6 +92,7 @@ module.exports = {
   getUsersPaginated: userRepository.getUsersPaginated,
   searchUsers: userRepository.searchUsers,
   getBroadcastRecipients: userRepository.getBroadcastRecipients,
+  getBroadcastAudienceCounts: userRepository.getBroadcastAudienceCounts,
   getAllUserNames: userRepository.getAllUserNames,
   getAllUsers: userRepository.getAllUsers,
   getUsersByClassName: userRepository.getUsersByClassName,
@@ -104,6 +105,10 @@ module.exports = {
   isUserBanned: userRepository.isUserBanned,
   markUserBlocked,
   isUserBlocked: userRepository.isUserBlocked,
+  initUserRepository: userRepository.init,
+  getUserBotStatus: userRepository.getUserBotStatus,
+  getUsersBotStatusMap: userRepository.getUsersBotStatusMap,
+  formatBotStatusMeta: userRepository.formatBotStatusMeta,
   getUserNotificationPreference: userRepository.getUserNotificationPreference,
   getUserNotificationPreferences: userRepository.getUserNotificationPreferences,
   setUserNotificationPreference: userRepository.setUserNotificationPreference,

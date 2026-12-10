@@ -5,6 +5,7 @@ const { ADMIN_ID, ADMIN_IDS, SUBJECTS } = require('../../config/config');
 const dbService = require('../../services/dbService');
 const featureFlagService = require('../../services/featureFlagService');
 const logger = require('../../core/logger');
+const { classifyTelegramBlockError } = require('../../core/telegramResilience');
 const {
   States,
   setState,
@@ -106,6 +107,7 @@ async function cbAdminUsersList(ctx) {
     const statsMap = await dbService.getUsersStatsSummaryByIds(
       chunk.map(u => u.telegram_id)
     );
+    const botStatusMap = await dbService.getUsersBotStatusMap(chunk);
     const betaSet = new Set((featureFlagService.getBetaUsers?.() || []).map(String));
 
     const lines = chunk.map((u, i) => {
@@ -126,14 +128,17 @@ async function cbAdminUsersList(ctx) {
       }
 
       const uid = Number.isSafeInteger(Number(u.telegram_id)) ? u.telegram_id : 0;
-      const statusBadge = isUnavailable ? '⚠️' : (isActive ? '🟢' : '⚫');
+      const botSt = botStatusMap.get(String(u.telegram_id)) || dbService.formatBotStatusMeta('active');
+      const statusBadge = isUnavailable
+        ? '⚠️'
+        : (botSt.state !== 'active' ? botSt.badge : (isActive ? '🟢' : '⚫'));
       const betaBadge = betaSet.has(String(u.telegram_id)) ? ' 🧪' : '';
       const statsLine = isUnavailable ? '⚠️ Statistika vaqtincha mavjud emas' : `📝 ${history.length} ta test`;
 
       return (
         `${statusBadge}${betaBadge} <b>${p * PER_PAGE + i + 1}.</b> ` +
         `<a href="tg://user?id=${uid}">${safeName}</a>${unameDisplay}\n` +
-        `   ${statsLine}`
+        `   ${statsLine} | 🤖 ${botSt.shortLabel}`
       );
     });
 
@@ -141,7 +146,7 @@ async function cbAdminUsersList(ctx) {
       `👥 <b>FOYDALANUVCHILAR RO'YXATI</b>\n` +
       `━━━━━━━━━━━━━━━━━━━━\n\n` +
       `📊 ${p * PER_PAGE + 1}–${Math.min((p + 1) * PER_PAGE, total)} / ${total}\n` +
-      `🟢 Faol (7 kun) | ⚫ Nofaol\n\n`;
+      `🟢 Test faol (7 kun) | ⚫ Nofaol | 🚫 Botni bloklagan | ⛔ Ban\n\n`;
 
     let body = lines.join('\n\n');
     const MAX_MSG = 4000;
@@ -224,14 +229,17 @@ async function onAdminSearchInput(ctx) {
       return showUserDetails(ctx, matches[0]);
     }
 
-    const lines = matches.slice(0, 10).map((u, i) => {
+    const topMatches = matches.slice(0, 10);
+    const botStatusMap = await dbService.getUsersBotStatusMap(topMatches);
+    const lines = topMatches.map((u, i) => {
       const safeName = escapeHtml(sanitizeForTelegram(u.full_name || 'Ismsiz'));
       const uname = u.username && u.username !== "yo'q"
         ? `@${sanitizeForTelegram(u.username)}`
         : '—';
+      const botSt = botStatusMap.get(String(u.telegram_id)) || dbService.formatBotStatusMeta('active');
       return (
         `<b>${i + 1}.</b> <a href="tg://user?id=${u.telegram_id}">${safeName}</a>\n` +
-        `   🆔 <code>${u.telegram_id}</code> | 📛 ${uname}`
+        `   🆔 <code>${u.telegram_id}</code> | 📛 ${uname} | 🤖 ${botSt.shortLabel}`
       );
     });
 
@@ -297,6 +305,11 @@ async function buildUserDetailsPayload(user) {
 
   const betaUsers = featureFlagService.getBetaUsers?.() || [];
   const isBeta = betaUsers.includes(String(user.telegram_id));
+  const botStatus = await dbService.getUserBotStatus(user.telegram_id, user);
+  const botStatusLabel =
+    botStatus.state === 'banned' && botStatus.isBotBlocked
+      ? '⛔ Ban qilingan • 🚫 Botni bloklagan'
+      : botStatus.label;
 
   const statsSection = isStatsUnavailable
     ? `⚠️ <b>STATISTIKA VAQTINCHA MAVJUD EMAS</b>\n<i>Ma'lumotlar bazasi bilan aloqa tiklanganda ko'rinadi.</i>`
@@ -314,8 +327,9 @@ async function buildUserDetailsPayload(user) {
     `📧 Username: ${uname}\n` +
     `🎓 Guruh: ${escapeHtml(user.class_name || '—')}\n` +
     `🧪 Beta tester: <b>${isBeta ? '✅ Ha' : '❌ Yo\'q'}</b>\n` +
+    `🤖 Bot bilan holati: <b>${botStatusLabel}</b>\n` +
     `📅 Oxirgi faollik: ${lastActivity}\n` +
-    `${isStatsUnavailable ? '⚠️ DB uzilgan' : (isActive ? '🟢 Faol' : '⚫ Nofaol')}\n\n` +
+    `${isStatsUnavailable ? '⚠️ DB uzilgan' : (isActive ? '🟢 Test faol' : '⚫ Test nofaol')}\n\n` +
     statsSection;
 
   const kb = Markup.inlineKeyboard([
@@ -419,12 +433,14 @@ async function cbAdminUserStats(ctx) {
     const safeName = escapeHtml(user?.full_name || 'Talaba');
     const userClass = escapeHtml(user?.class_name || '—');
     const uname = user?.username ? `@${escapeHtml(user.username)}` : 'yo\'q';
+    const botStatus = await dbService.getUserBotStatus(userId, user);
 
     let text = `📊 <b>${safeName} — BATAFSIL TEST STATISTIKASI</b>\n` +
       `━━━━━━━━━━━━━━━━━━━━\n\n` +
       `🆔 ID: <code>${userId}</code>\n` +
       `📧 Username: ${uname}\n` +
-      `🎓 Guruh: <b>${userClass}</b>\n\n` +
+      `🎓 Guruh: <b>${userClass}</b>\n` +
+      `🤖 Bot holati: <b>${botStatus.label}</b>\n\n` +
       `🔢 Jami topshirilgan testlar: <b>${history.length} ta</b>\n` +
       `✅ Jami to'g'ri javoblar: <b>${stats.total_correct || 0} ta</b>\n` +
       `❌ Jami xatolar: <b>${stats.total_wrong || 0} ta</b>\n\n`;
@@ -680,6 +696,10 @@ async function onReplyMessage(ctx) {
     );
   } catch (err) {
     logger.error('onReplyMessage', { targetUserId, err: err.message });
+    const blockReason = classifyTelegramBlockError(err);
+    if (blockReason) {
+      dbService.markUserBlocked(targetUserId, true, blockReason).catch(() => {});
+    }
     await ctx.telegram.editMessageText(
       ctx.chat.id, sending.message_id, undefined,
       `❌ <b>Xatolik!</b>\n\nFoydalanuvchiga xabar yuborib bo\'lmadi.\n` +

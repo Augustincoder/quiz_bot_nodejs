@@ -344,6 +344,90 @@ function findUpcomingCourseOccurrences(fullGroupTimetable, subjectName, targetLe
   return results.slice(0, maxResults);
 }
 
+const REMOTE_ROOM_RE = /\b(?:online|onlayn|masofaviy|masofa|zoom|lms|moodle|teams|dist|distant|elektron|e-learning)\b/i;
+
+/**
+ * Returns true if the room string represents a real physical classroom/building/venue.
+ * Empty, '?', '-', '—', 'N/A', "Noma'lum", and online/remote markers return false.
+ * @param {string} roomStr
+ */
+function isPhysicalRoom(roomStr) {
+  if (typeof roomStr !== 'string') return false;
+  const clean = roomStr.trim();
+  if (!clean || clean === '?' || clean === '-' || clean === '—' || /^n\/?a$/i.test(clean) || /^noma['’`ʻʼ]?lum$/i.test(clean)) {
+    return false;
+  }
+  if (REMOTE_ROOM_RE.test(clean)) return false;
+  return true;
+}
+
+/**
+ * Determines whether a lesson is remote/online (no physical classroom).
+ * Preserves compatibility with minimal mock lesson objects that omit both `room` and `classroom`.
+ * @param {object} lesson
+ */
+function isLessonRemote(lesson) {
+  if (!lesson || typeof lesson !== 'object') return false;
+  if ('room' in lesson || 'classroom' in lesson) {
+    const rawRoom = lesson.room !== undefined ? lesson.room : lesson.classroom;
+    return !isPhysicalRoom(String(rawRoom || ''));
+  }
+  return /\(\s*(?:online|onlayn|zoom|lms|masofaviy)\s*\)/i.test(String(lesson.subject || ''));
+}
+
+function flattenDayLessons(dayLessons) {
+  if (!dayLessons) return [];
+  if (Array.isArray(dayLessons)) return dayLessons.filter(Boolean);
+  if (typeof dayLessons === 'object') {
+    const list = [];
+    const pKeys = Object.keys(dayLessons).map(Number).sort((a, b) => a - b);
+    for (const p of pKeys) {
+      const items = dayLessons[p];
+      if (Array.isArray(items)) {
+        list.push(...items.filter(Boolean).map(l => ({ ...l, period: l.period || p })));
+      } else if (items) {
+        list.push({ ...items, period: items.period || p });
+      }
+    }
+    return list;
+  }
+  return [];
+}
+
+/**
+ * Returns only lessons that have a physical room on a given day.
+ * @param {Array|object} dayLessons
+ */
+function getPhysicalLessonsOfDay(dayLessons) {
+  return flattenDayLessons(dayLessons).filter(l => !isLessonRemote(l));
+}
+
+/**
+ * Returns true if the day has lessons and ALL of them are remote/online (no physical rooms).
+ * @param {Array|object} dayLessons
+ */
+function isDayRemoteOnly(dayLessons) {
+  const list = flattenDayLessons(dayLessons);
+  if (list.length === 0) return false;
+  return getPhysicalLessonsOfDay(list).length === 0;
+}
+
+/**
+ * Returns true if an entire weekly schedule (days 0..5) has lessons and zero physical rooms.
+ * @param {object} weeklySchedule
+ */
+function isGroupRemoteOnlySchedule(weeklySchedule) {
+  if (!weeklySchedule || typeof weeklySchedule !== 'object') return false;
+  let totalLessons = 0;
+  let physicalLessons = 0;
+  for (let d = 0; d < 6; d++) {
+    const list = flattenDayLessons(weeklySchedule[d]);
+    totalLessons += list.length;
+    physicalLessons += list.filter(l => !isLessonRemote(l)).length;
+  }
+  return totalLessons > 0 && physicalLessons === 0;
+}
+
 module.exports = {
   PERIOD_TIMINGS,
   getTashkentNow,
@@ -355,4 +439,9 @@ module.exports = {
   getFirstAndLastLessonOfDay,
   detectCurrentActiveLesson,
   findUpcomingCourseOccurrences,
+  isPhysicalRoom,
+  isLessonRemote,
+  getPhysicalLessonsOfDay,
+  isDayRemoteOnly,
+  isGroupRemoteOnlySchedule,
 };

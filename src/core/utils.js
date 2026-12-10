@@ -170,6 +170,7 @@ const getState = (ctx) => (ctx.session?.state || null);
 // ─── State Constants ─────────────────────────────────────────
 const States = {
   ADMIN_BROADCAST:         'admin:broadcast',
+  ADMIN_BROADCAST_GROUP:   'admin:broadcast_group',
   ADMIN_BROADCAST_CONFIRM: 'admin:broadcast_confirm',
   ADMIN_REPLY:             'admin:reply',
   ADMIN_SEARCH_USER:       'admin:search_user',
@@ -217,7 +218,8 @@ const STATE_LABELS = {
   [States.CREATE_SHELF_FOLDER]:'Javon: Papka yaratish',
   [States.USER_CONTACT]:       'Adminga murojaat',
   [States.DONATE_SCREENSHOT]:  'Donat: Chek yuborish',
-  [States.ADMIN_BROADCAST]:    'Admin: Broadcast',
+  [States.ADMIN_BROADCAST]:       'Admin: Broadcast',
+  [States.ADMIN_BROADCAST_GROUP]: 'Admin: Broadcast guruh tanlash',
   [States.ADMIN_REPLY]:           'Admin: Javob yozish',
   [States.ADMIN_HOLIDAY_ADD]:     "Admin: Bayram/Ta'til qo'shish",
   [States.ADMIN_HOLIDAY_GREETING]:'Admin: Bayram tabrigi matni',

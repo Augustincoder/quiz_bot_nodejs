@@ -458,4 +458,8 @@ module.exports = {
   getGroupUniqueSubjectsSorted,
   getAllUpcomingLessonsForGroup,
   getNextUpcomingLessonForGroup,
+  isGroupRemoteOnly: require('./edupageService').isGroupRemoteOnly,
+  isDayRemoteOnly: require('./edupageService').isDayRemoteOnly,
+  isLessonRemote: require('./edupageService').isLessonRemote,
+  getPhysicalLessonsOfDay: require('./edupageService').getPhysicalLessonsOfDay,
 };

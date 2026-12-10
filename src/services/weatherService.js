@@ -596,6 +596,47 @@ function formatPreClassWeatherCard(analysis, options = {}) {
   return lines.join('\n');
 }
 
+function formatCompactWeatherFooter(analysis, options = {}) {
+  const {
+    firstLesson = null,
+    lastLesson = null,
+    clothingTipsEnabled = true,
+  } = options;
+
+  const city = escapeHtml(config.WEATHER_CITY_NAME || 'Toshkent');
+  const arr = analysis.atArrival || analysis.current;
+  const dis = analysis.atDismissal || arr;
+  const cond = arr.condition || interpretWmoCode(arr.weatherCode);
+  const startT = escapeHtml(firstLesson?.startTime || '08:00');
+  const endT = escapeHtml(lastLesson?.endTime || '12:20');
+  const maxPrecip = Math.max(arr.precipProb || 0, dis.precipProb || 0);
+
+  const lines = [
+    '━━━━━━━━━━━━━━━━━━━━',
+    `${cond.emoji} <b>Ob-havo (${city}):</b> <b>${arr.temp}°C</b> (his: ${arr.feelsLike}°C) — ${escapeHtml(cond.label)}`,
+    `🕒 Kirish (${startT}): <b>${arr.temp}°C</b> ➔ Chiqish (${endT}): <b>${dis.temp}°C</b> • 💧 ${maxPrecip}%`,
+  ];
+
+  const hazards = analysis.preClassHazards || analysis.hazards || [];
+  if (hazards.length > 0) {
+    const top = hazards[0];
+    lines.push(`⚠️ <b>${escapeHtml(top.title)}</b>`);
+  } else if (clothingTipsEnabled) {
+    const advice = getSmartClothingAdvice(
+      arr,
+      Math.min(analysis.dayMin, dis.temp),
+      hazards,
+      analysis.dropAnalysis?.expectedDropByDismissal || 0
+    );
+    const firstTip = String(advice || '').split('\n').find(Boolean);
+    if (firstTip) {
+      lines.push(escapeHtml(firstTip));
+    }
+  }
+
+  return lines.join('\n');
+}
+
 function formatPreDismissalWeatherCard(analysis, options = {}) {
   const {
     groupName = '',
@@ -975,6 +1016,7 @@ module.exports = {
   analyzeCommuteWeather,
   getSmartClothingAdvice,
   formatPreClassWeatherCard,
+  formatCompactWeatherFooter,
   formatPreDismissalWeatherCard,
   formatLiveWeatherCard,
   snapTo5MinuteInterval,

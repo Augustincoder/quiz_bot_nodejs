@@ -275,6 +275,25 @@ async function getEmptyRoomsText(className, dayIdx, periodNum, offsetDays = 0, b
   }
 }
 
+/**
+ * Synchronously checks whether a group's entire weekly schedule is remote-only (no physical rooms).
+ * @param {string} className
+ * @returns {boolean}
+ */
+function isGroupRemoteOnly(className) {
+  if (!className) return false;
+  try {
+    const db = timetableIndexer.getCachedIndexedDatabaseSync();
+    if (!db) return false;
+    const classId = timetableIndexer.findClassId(db, className);
+    if (!classId) return false;
+    const schedule = db.schedulesByClassId.get(classId);
+    return smartScheduleHelper.isGroupRemoteOnlySchedule(schedule);
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   // Presentation & formatting
   DAY_NAMES,
@@ -284,6 +303,7 @@ module.exports = {
   parseSchedule,
   formatTimetableText,
   getGroupBuildings,
+  isGroupRemoteOnly,
 
   // Normalizer methods & caches
   normalizeGroupName: groupNormalizer.normalizeGroupName,
@@ -335,4 +355,9 @@ module.exports = {
   getFirstAndLastLessonOfDay: smartScheduleHelper.getFirstAndLastLessonOfDay,
   detectCurrentActiveLesson: smartScheduleHelper.detectCurrentActiveLesson,
   findUpcomingCourseOccurrences: smartScheduleHelper.findUpcomingCourseOccurrences,
+  isPhysicalRoom: smartScheduleHelper.isPhysicalRoom,
+  isLessonRemote: smartScheduleHelper.isLessonRemote,
+  getPhysicalLessonsOfDay: smartScheduleHelper.getPhysicalLessonsOfDay,
+  isDayRemoteOnly: smartScheduleHelper.isDayRemoteOnly,
+  isGroupRemoteOnlySchedule: smartScheduleHelper.isGroupRemoteOnlySchedule,
 };

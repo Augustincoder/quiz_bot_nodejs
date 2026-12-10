@@ -4,7 +4,7 @@ const logger = require('../core/logger');
 const edupageService = require('./edupageService');
 const scheduleService = require('./scheduleService');
 const { normalizeGroupName } = require('./edupageService');
-const { escapeHtml, truncateText, TTLMap } = require('../core/utils');
+const { escapeHtml, truncateText, TTLMap, timeToMinutes } = require('../core/utils');
 const { acquireDistributedLock, releaseDistributedLock } = require('../core/mutex');
 const holidayService = require('./holidayService');
 const featureFlagService = require('./featureFlagService');
@@ -111,10 +111,23 @@ async function sendDailyBriefingCard(bot, chatId, groupName, dayIdx, reasonHeade
       return false;
     }
 
-    const fullMessage = `${reasonHeader}\n\n🎓 <b>Guruh: ${escapeHtml(groupName)}</b>\n\n${formatted}`;
-    await bot.telegram.sendMessage(chatId, truncateText(fullMessage, 4000), {
-      parse_mode: 'HTML',
-    });
+    let fullMessage = `${reasonHeader}\n\n🎓 <b>Guruh: ${escapeHtml(groupName)}</b>\n\n${formatted}`;
+    const footer = options?.weatherFooterHtml ? String(options.weatherFooterHtml).trim() : '';
+    if (footer) {
+      const maxHeadLen = Math.max(400, 3980 - footer.length);
+      fullMessage = `${truncateText(fullMessage, maxHeadLen)}\n\n${footer}`;
+    } else {
+      fullMessage = truncateText(fullMessage, 4000);
+    }
+
+    const sendOpts = { parse_mode: 'HTML' };
+    if (options?.weatherDetailsButton) {
+      sendOpts.reply_markup = {
+        inline_keyboard: [[{ text: '🌦 Ob-havo batafsil', callback_data: 'w_brief_details' }]],
+      };
+    }
+
+    await bot.telegram.sendMessage(chatId, fullMessage, sendOpts);
     return true;
   } catch (err) {
     await handleDispatcherSendError(err, chatId, options, 'sendDailyBriefingCard');
@@ -328,6 +341,23 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
         return groupTomorrowScheduleCache.get(groupName);
       };
 
+      let weatherPrefsMapCache = null;
+      let sharedForecastCache = undefined;
+      const getWeatherPrefsMapLazy = async () => {
+        if (!weatherPrefsMapCache) {
+          const weatherRepository = require('../repositories/weatherRepository');
+          weatherPrefsMapCache = await weatherRepository.getAllWeatherSettingsMap();
+        }
+        return weatherPrefsMapCache;
+      };
+      const getForecastLazy = async () => {
+        if (sharedForecastCache === undefined) {
+          const weatherService = require('./weatherService');
+          sharedForecastCache = options?.forecastOverride || (await weatherService.getTashkentForecast());
+        }
+        return sharedForecastCache;
+      };
+
       for (const user of subscribers) {
         const uid = user.telegram_id;
         const groupName = user.group_name;
@@ -353,7 +383,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
               if (useQueue) {
                 queuedJobs.push({
                   name: 'holiday-greeting',
-                  data: { userId: uid, message: greetingHtml },
+                  data: { userId: uid, message: greetingHtml, targetDateIso: todayIso, enqueuedAt: Date.now() },
                   opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
                 });
               } else {
@@ -404,16 +434,98 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
             if (holidayFeatureOn && todayStatus && todayStatus.isObservance) {
               briefingReason = `${holidayService.formatObservanceBanner(todayStatus)}\n\n${briefingReason}`;
             }
+
+            let weatherFooterHtml = null;
+            let weatherDetailsButton = false;
+            try {
+              if (!edupageService.isDayRemoteOnly(todayLessons)) {
+                const weatherOn = await featureFlagService.isFeatureEnabled('FEATURE_SMART_WEATHER', uid);
+                const mergeOn = weatherOn && await featureFlagService.isFeatureEnabled('FEATURE_WEATHER_SCHEDULE_MERGE', uid);
+                if (mergeOn) {
+                  const weatherRepository = require('../repositories/weatherRepository');
+                  const weatherService = require('./weatherService');
+                  const weatherAlertDispatcher = require('./weatherAlertDispatcher');
+                  const wPrefsMap = await getWeatherPrefsMapLazy();
+                  const wPrefs = wPrefsMap.get(Number(uid)) || weatherRepository.DEFAULT_WEATHER_SETTINGS;
+
+                  if (wPrefs.weather_enabled !== false && wPrefs.pre_class_enabled !== false && wPrefs.pre_class_mode !== 'disabled') {
+                    const physicalLessons = edupageService.getPhysicalLessonsOfDay(todayLessons);
+                    const commuteLessons = physicalLessons.length > 0 ? physicalLessons : todayLessons;
+                    const { firstLesson: wFirst, lastLesson: wLast, isAfternoonShift: wAfternoon } =
+                      edupageService.getFirstAndLastLessonOfDay(commuteLessons);
+
+                    if (wFirst && wLast) {
+                      const wpStart = edupageService.PERIOD_TIMINGS[wFirst.period];
+                      const wpEnd = edupageService.PERIOD_TIMINGS[wLast.period];
+                      const arrivalMin = timeToMinutes(wFirst.startTime || (wpStart ? wpStart.start : '08:00'));
+                      const dismissalMin = timeToMinutes(wLast.endTime || (wpEnd ? wpEnd.end : '12:20'));
+
+                      if (arrivalMin >= 0 && dismissalMin >= 0) {
+                        const { targetPreMin } = weatherAlertDispatcher.computePreClassWeatherTargetMin(wPrefs, {
+                          arrivalMin,
+                          isAfternoonShift: wAfternoon,
+                        });
+                        if (weatherAlertDispatcher.isWeatherCoincidingWithBriefing(currentMinFromMidnight, targetPreMin)) {
+                          const forecast = await getForecastLazy();
+                          if (forecast) {
+                            const analysis = weatherService.analyzeCommuteWeather(forecast, {
+                              dateIso: todayIso,
+                              arrivalMin,
+                              dismissalMin,
+                              nowMin: currentMinFromMidnight,
+                              tempDropThresholdC: wPrefs.temp_drop_threshold_c,
+                            });
+                            weatherFooterHtml = weatherService.formatCompactWeatherFooter(analysis, {
+                              firstLesson: wFirst,
+                              lastLesson: wLast,
+                              clothingTipsEnabled: wPrefs.clothing_tips_enabled !== false,
+                            });
+                            weatherDetailsButton = Boolean(weatherFooterHtml);
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            } catch (mergeErr) {
+              logger.warn('Weather-schedule merge failed, falling back to timetable only', { userId: uid, error: mergeErr.message });
+              errorReporter.report(mergeErr, { source: 'smartScheduleDispatcher.weatherMerge', featureKey: 'FEATURE_WEATHER_SCHEDULE_MERGE' }).catch(() => {});
+              weatherFooterHtml = null;
+              weatherDetailsButton = false;
+            }
+
             const lockKey = `sched_sent:${uid}:${todayIso}:morning`;
             if (await acquireNotificationLock(lockKey, 64800)) {
+              if (weatherFooterHtml) {
+                const weatherAlertDispatcher = require('./weatherAlertDispatcher');
+                const preLockKey = `weather_pre:${uid}:${todayIso}`;
+                const acquiredPreLock = await weatherAlertDispatcher.acquireWeatherLock(preLockKey, 64800);
+                if (!acquiredPreLock) {
+                  weatherFooterHtml = null;
+                  weatherDetailsButton = false;
+                }
+              }
+
               if (useQueue) {
                 queuedJobs.push({
                   name: 'smart-briefing',
-                  data: { userId: uid, groupName, dayOfWeek, reasonHeader: briefingReason },
+                  data: {
+                    userId: uid,
+                    groupName,
+                    dayOfWeek,
+                    targetDateIso: todayIso,
+                    enqueuedAt: Date.now(),
+                    reasonHeader: briefingReason,
+                    ...(weatherFooterHtml ? { weatherFooterHtml, weatherDetailsButton } : {}),
+                  },
                   opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
                 });
               } else {
-                const sent = await sendDailyBriefingCard(bot, uid, groupName, dayOfWeek, briefingReason);
+                const sent = await sendDailyBriefingCard(bot, uid, groupName, dayOfWeek, briefingReason, {
+                  weatherFooterHtml,
+                  weatherDetailsButton,
+                });
                 if (sent) {
                   await new Promise(r => setTimeout(r, 40));
                 }
@@ -437,7 +549,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
               if (useQueue) {
                 queuedJobs.push({
                   name: 'holiday-greeting',
-                  data: { userId: uid, message: eveHtml },
+                  data: { userId: uid, message: eveHtml, targetDateIso: tomorrowIso, enqueuedAt: Date.now() },
                   opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
                 });
               } else {
@@ -472,7 +584,14 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
                 if (useQueue) {
                   queuedJobs.push({
                     name: 'smart-briefing',
-                    data: { userId: uid, groupName, dayOfWeek: tomorrowDayOfWeek, reasonHeader: eveningReason },
+                    data: {
+                      userId: uid,
+                      groupName,
+                      dayOfWeek: tomorrowDayOfWeek,
+                      targetDateIso: tomorrowIso,
+                      enqueuedAt: Date.now(),
+                      reasonHeader: eveningReason,
+                    },
                     opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
                   });
                 } else {
@@ -486,7 +605,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
           }
         }
 
-        if (!isTodayHolidayOff && dayOfWeek < 6 && user.pre_class_5min_bell !== false && todayLessons && todayLessons.length >= 2) {
+        if (!isTodayHolidayOff && dayOfWeek < 6 && user.pre_class_5min_bell !== false && todayLessons && todayLessons.length >= 2 && !edupageService.isDayRemoteOnly(todayLessons)) {
           const lessonsByPeriod = new Map();
           for (const l of todayLessons) {
             if (!l || !l.period) continue;
@@ -511,6 +630,10 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
               const curr = currLessons[0];
               const next = nextLessons[0];
 
+              if (edupageService.isLessonRemote(next)) {
+                continue;
+              }
+
               if (edupageService.isSameDoublePair(curr, next)) {
                 continue;
               }
@@ -524,6 +647,8 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
                       userId: uid,
                       currentLesson: curr,
                       nextLesson: next,
+                      targetDateIso: todayIso,
+                      enqueuedAt: Date.now(),
                       buildingChangeAlertEnabled: user.building_change_alert !== false,
                     },
                     opts: { attempts: 3, backoff: { type: 'exponential', delay: 1000 } },
@@ -566,7 +691,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
               const recipients = await resolveNoteRecipients(note, subscribers);
               queuedJobs.push({
                 name: 'note-reminder',
-                data: { note, recipients, titleHeader },
+                data: { note, recipients, titleHeader, targetDateIso: note.target_date || todayIso, enqueuedAt: Date.now() },
                 opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
               });
             } else {
@@ -595,7 +720,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
             const recipients = await resolveNoteRecipients(note, subscribers);
             queuedJobs.push({
               name: 'note-reminder',
-              data: { note, recipients, titleHeader },
+              data: { note, recipients, titleHeader, targetDateIso: note.target_date || tomorrowIso, enqueuedAt: Date.now() },
               opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
             });
           } else {

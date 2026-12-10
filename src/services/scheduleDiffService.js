@@ -385,7 +385,7 @@ async function dispatchGroupAlerts(groupName, diffs, usersList, currentHash = nu
     try {
       const jobs = matchingUsers.map(u => ({
         name: 'schedule-change-alert',
-        data: { userId: u.telegram_id, message },
+        data: { userId: u.telegram_id, message, enqueuedAt: Date.now() },
         opts: {
           priority: 1,
           attempts: 3,

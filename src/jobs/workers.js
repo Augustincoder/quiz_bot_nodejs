@@ -5,20 +5,9 @@ const redisConnection = require('../services/redisService');
 const { escapeHtml, truncateText } = require('../core/utils');
 const logger = require('../core/logger');
 const dbService = require('../services/dbService');
-
-const JOB_MAX_AGE_MS = Object.freeze({
-  'pre-end-bell': 15 * 60 * 1000,       // 15 minutes
-  'weather-alert': 2 * 60 * 60 * 1000,  // 2 hours
-  'smart-briefing': 4 * 60 * 60 * 1000, // 4 hours
-  'holiday-greeting': 4 * 60 * 60 * 1000,
-  'note-reminder': 4 * 60 * 60 * 1000,
-});
-
-function isJobStale(job, maxAgeMs, now = Date.now()) {
-  if (!job || !Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return false;
-  if (!Number.isFinite(job.timestamp)) return false;
-  return (now - job.timestamp) > maxAgeMs;
-}
+const { classifyTelegramBlockError } = require('../core/telegramResilience');
+const broadcastProgressService = require('../services/broadcastProgressService');
+const { JOB_MAX_AGE_MS, isJobStale, evaluateJobFreshness } = require('./jobFreshness');
 
 // Two-phase delivery ledger + idempotency tracking for BullMQ at-least-once jobs (Bug 52).
 // Pre-send claim uses NX lock; confirmation sets permanent 24h ledger state ('sent').
@@ -104,6 +93,18 @@ function initWorkers(bot, scheduleService) {
 
   const broadcastWorkerConn = redisConnection.createWorkerConnection();
   const broadcastWorker = new Worker('broadcastQueue', async (job) => {
+    const freshness = evaluateJobFreshness(job);
+    if (freshness.stale) {
+      logger.warn('Dropping stale BullMQ job before delivery', {
+        jobId: job.id,
+        name: job.name || 'legacy-schedule',
+        reason: freshness.reason,
+        ageSec: freshness.ageSec,
+        targetDateIso: freshness.targetDateIso,
+      });
+      return;
+    }
+
     const sendBroadcastPayload = async (uid, payload) => {
       const { message, hasMedia, sourceChatId, sourceMessageId, isAlbum, albumPayload, albumCaption } = payload;
       try {
@@ -139,22 +140,20 @@ function initWorkers(bot, scheduleService) {
         const claim = await claimDeliverySlot(job.id, uid);
         if (!claim.claimed) {
           logger.info('User delivery already claimed or sent in ledger, skipping duplicate', { jobId: job.id, userId: uid, state: claim.state });
-          return;
+          return 'duplicate';
         }
       }
       try {
         await sendBroadcastPayload(uid, payload);
         if (job.id) await markUserSentInJob(job.id, uid);
+        return 'sent';
       } catch (err) {
-        const isBlocked = err?.message?.includes('blocked') ||
-          err?.message?.includes('deactivated') ||
-          err?.message?.includes('chat not found') ||
-          err?.response?.error_code === 403;
-        if (isBlocked) {
-          logger.info('User blocked bot during broadcast, marking blocked', { userId: uid });
-          dbService.markUserBlocked(uid, true).catch(() => {});
+        const blockReason = classifyTelegramBlockError(err);
+        if (blockReason) {
+          logger.debug('User blocked bot during broadcast, marking blocked', { userId: uid, reason: blockReason });
+          dbService.markUserBlocked(uid, true, blockReason).catch(() => {});
           if (job.id) await markUserSentInJob(job.id, uid);
-          return;
+          return 'blocked';
         }
         const retrySec = err?.response?.parameters?.retry_after || err?.parameters?.retry_after;
         if (retrySec && retrySec <= 30) {
@@ -163,14 +162,14 @@ function initWorkers(bot, scheduleService) {
           try {
             await sendBroadcastPayload(uid, payload);
             if (job.id) await markUserSentInJob(job.id, uid);
+            return 'sent';
           } catch (retryErr) {
-            const retryBlocked = retryErr?.message?.includes('blocked') ||
-              retryErr?.message?.includes('deactivated') ||
-              retryErr?.message?.includes('chat not found') ||
-              retryErr?.response?.error_code === 403;
-            if (retryBlocked) {
-              dbService.markUserBlocked(uid, true).catch(() => {});
+            const retryBlockReason = classifyTelegramBlockError(retryErr);
+            if (retryBlockReason) {
+              logger.debug('User blocked bot during broadcast retry, marking blocked', { userId: uid, reason: retryBlockReason });
+              dbService.markUserBlocked(uid, true, retryBlockReason).catch(() => {});
               if (job.id) await markUserSentInJob(job.id, uid);
+              return 'blocked';
             } else {
               if (job.id) await releaseDeliveryClaim(job.id, uid);
               logger.error('Broadcast retry failed after backoff, re-throwing for BullMQ', { userId: uid, error: retryErr.message });
@@ -188,7 +187,20 @@ function initWorkers(bot, scheduleService) {
     if (job.name === 'send-broadcast-item') {
       const uid = job.data?.targetUserId || job.data?.userId;
       if (!uid) return;
-      await deliverBroadcastTarget(uid, job.data);
+      const broadcastId = job.data?.broadcastId;
+      try {
+        const outcome = await deliverBroadcastTarget(uid, job.data);
+        if (broadcastId && (outcome === 'sent' || outcome === 'blocked')) {
+          await broadcastProgressService.recordBroadcastOutcome(bot.telegram, broadcastId, outcome).catch(() => {});
+        }
+      } catch (err) {
+        const maxAttempts = Number(job.opts?.attempts) || 1;
+        const isFinalAttempt = (Number(job.attemptsMade) || 0) + 1 >= maxAttempts;
+        if (broadcastId && isFinalAttempt) {
+          await broadcastProgressService.recordBroadcastOutcome(bot.telegram, broadcastId, 'failed').catch(() => {});
+        }
+        throw err;
+      }
       return;
     }
 
@@ -213,14 +225,10 @@ function initWorkers(bot, scheduleService) {
           await bot.telegram.sendMessage(uid, message, { parse_mode: 'HTML' });
           if (job.id) await markUserSentInJob(job.id, uid);
         } catch (err) {
-          const isBlocked = err?.message?.includes('blocked') ||
-            err?.message?.includes('deactivated') ||
-            err?.message?.includes('chat not found') ||
-            err?.response?.error_code === 403;
-
-          if (isBlocked) {
-            logger.info('User blocked bot or deactivated during alert, marking blocked', { userId: uid });
-            dbService.markUserBlocked(uid, true).catch(() => {});
+          const blockReason = classifyTelegramBlockError(err);
+          if (blockReason) {
+            logger.debug('User blocked bot or deactivated during alert, marking blocked', { userId: uid, reason: blockReason });
+            dbService.markUserBlocked(uid, true, blockReason).catch(() => {});
             if (job.id) await markUserSentInJob(job.id, uid);
             continue; // Terminal state, continue to next user without failing whole batch
           }
@@ -232,13 +240,10 @@ function initWorkers(bot, scheduleService) {
               await bot.telegram.sendMessage(uid, message, { parse_mode: 'HTML' });
               if (job.id) await markUserSentInJob(job.id, uid);
             } catch (retryErr) {
-              const retryBlocked = retryErr?.message?.includes('blocked') ||
-                retryErr?.message?.includes('deactivated') ||
-                retryErr?.message?.includes('chat not found') ||
-                retryErr?.response?.error_code === 403;
-              if (retryBlocked) {
-                logger.info('User blocked bot during rate limit retry, marking blocked', { userId: uid });
-                dbService.markUserBlocked(uid, true).catch(() => {});
+              const retryBlockReason = classifyTelegramBlockError(retryErr);
+              if (retryBlockReason) {
+                logger.debug('User blocked bot during rate limit retry, marking blocked', { userId: uid, reason: retryBlockReason });
+                dbService.markUserBlocked(uid, true, retryBlockReason).catch(() => {});
                 if (job.id) await markUserSentInJob(job.id, uid);
               } else {
                 logger.error('Alert retry failed after backoff, re-throwing for BullMQ', { userId: uid, error: retryErr.message });
@@ -255,10 +260,6 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'holiday-greeting') {
-      if (isJobStale(job, JOB_MAX_AGE_MS['holiday-greeting'])) {
-        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
-        return;
-      }
       const { userId, message } = job.data || {};
       if (!userId || !message) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
@@ -269,10 +270,6 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'weather-alert') {
-      if (isJobStale(job, JOB_MAX_AGE_MS['weather-alert'])) {
-        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
-        return;
-      }
       const { userId, message, widgetPayload } = job.data || {};
       if (!userId || !message) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
@@ -283,24 +280,20 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'smart-briefing') {
-      if (isJobStale(job, JOB_MAX_AGE_MS['smart-briefing'])) {
-        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
-        return;
-      }
-      const { userId, groupName, dayOfWeek, reasonHeader } = job.data || {};
+      const { userId, groupName, dayOfWeek, reasonHeader, weatherFooterHtml, weatherDetailsButton } = job.data || {};
       if (!userId || !groupName) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
       const scheduleWatcher = require('../services/scheduleWatcherService');
-      await scheduleWatcher.sendDailyBriefingCard(bot, userId, groupName, dayOfWeek, reasonHeader, { throwOnTransient: true });
+      await scheduleWatcher.sendDailyBriefingCard(bot, userId, groupName, dayOfWeek, reasonHeader, {
+        throwOnTransient: true,
+        weatherFooterHtml,
+        weatherDetailsButton,
+      });
       if (job.id) await markUserSentInJob(job.id, userId);
       return;
     }
 
     if (job.name === 'pre-end-bell') {
-      if (isJobStale(job, JOB_MAX_AGE_MS['pre-end-bell'])) {
-        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
-        return;
-      }
       const { userId, currentLesson, nextLesson, buildingChangeAlertEnabled } = job.data || {};
       if (!userId || !nextLesson) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
@@ -311,10 +304,6 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'note-reminder') {
-      if (isJobStale(job, JOB_MAX_AGE_MS['note-reminder'])) {
-        logger.warn('Dropping stale scheduled BullMQ job', { jobId: job.id, name: job.name, ageSec: Math.round((Date.now() - job.timestamp) / 1000) });
-        return;
-      }
       const { note, recipients, titleHeader } = job.data || {};
       if (!note) return;
       const scheduleWatcher = require('../services/scheduleWatcherService');
@@ -415,14 +404,10 @@ function initWorkers(bot, scheduleService) {
         await bot.telegram.sendMessage(userId, msg, { parse_mode: 'HTML' });
         if (job.id) await markUserSentInJob(job.id, userId);
       } catch (err) {
-        const isBlocked = err?.message?.includes('blocked') ||
-          err?.message?.includes('deactivated') ||
-          err?.message?.includes('chat not found') ||
-          err?.response?.error_code === 403;
-
-        if (isBlocked) {
-          logger.info('Broadcast user blocked bot or deactivated, marking blocked', { userId });
-          dbService.markUserBlocked(userId, true).catch(() => {});
+        const blockReason = classifyTelegramBlockError(err);
+        if (blockReason) {
+          logger.debug('Broadcast user blocked bot or deactivated, marking blocked', { userId, reason: blockReason });
+          dbService.markUserBlocked(userId, true, blockReason).catch(() => {});
           if (job.id) await markUserSentInJob(job.id, userId);
           return; // Terminal state, do not retry
         }
@@ -491,6 +476,7 @@ initWorkers.releaseDeliveryClaim = releaseDeliveryClaim;
 initWorkers.isUserSentInJob = isUserSentInJob;
 initWorkers.markUserSentInJob = markUserSentInJob;
 initWorkers.isJobStale = isJobStale;
+initWorkers.evaluateJobFreshness = evaluateJobFreshness;
 initWorkers.JOB_MAX_AGE_MS = JOB_MAX_AGE_MS;
 
 module.exports = initWorkers;

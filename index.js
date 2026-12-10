@@ -19,7 +19,7 @@ const Sentry = require("@sentry/node");
 const logger = require("./src/core/logger");
 const cron = require("node-cron");
 const redisConnection = require("./src/services/redisService");
-const { broadcastQueue, quizTimerQueue, sharedQueueConn, ensureQueueResumed } = require("./src/jobs/queues");
+const { broadcastQueue, quizTimerQueue, sharedQueueConn, ensureQueueResumed, purgeStaleQueuedJobs } = require("./src/jobs/queues");
 const initWorkers = require("./src/jobs/workers");
 const { loadAllTests, syncUserNames } = require("./src/core/loader");
 const scheduleService = require("./src/services/scheduleService");
@@ -32,6 +32,11 @@ const dbService = require("./src/services/dbService");
 const { getState, States, isAdmin, clearState, resetUserFlows, getTashkentDayOfWeek, isMainMenuButton, setCachedBotUsername } = require("./src/core/utils");
 const { rateLimiterMiddleware } = require("./src/core/rateLimiter");
 const { initSocket } = require("./src/socket");
+const {
+  createTelegramHttpsAgent,
+  wrapTelegramWithRetry,
+  isTransientTelegramNetworkError,
+} = require("./src/core/telegramResilience");
 
 // ─── Sentry Initialization ──────────────────────────────────
 // Note: nodeProfilingIntegration omitted to prevent native C++ symbol table leaks in 512MB RAM container
@@ -69,16 +74,11 @@ process.on("uncaughtException", async (err) => {
 });
 
 // ─── Bot & Workers Setup ─────────────────────────────────────
-const https = require("https");
-const telegramAgent = new https.Agent({
-  keepAlive: true,
-  keepAliveMsecs: 10000,
-  maxSockets: 50,
-  timeout: 30000,
-});
+const telegramAgent = createTelegramHttpsAgent({ keepAlive: true });
 const bot = new Telegraf(BOT_TOKEN, {
   telegram: { agent: telegramAgent, webhookReply: false },
 });
+wrapTelegramWithRetry(bot.telegram);
 scheduleWatcher.setBotInstance(bot);
 let _workers = null;
 let _cronJobs = [];
@@ -244,8 +244,8 @@ bot.use(async (ctx, next) => {
       }
     }
 
-    if (isStart) {
-      dbService.markUserBlocked(userId, false).catch(() => {});
+    if (isStart || require("./src/repositories/userRepository").localBlockedUsers.has(String(userId))) {
+      dbService.markUserBlocked(userId, false, 'active').catch(() => {});
     }
 
     const isBanned = await dbService.isUserBanned(userId, isStart);
@@ -314,6 +314,21 @@ bot.catch((err, ctx) => {
   ];
 
   if (benignErrors.some(be => errMsg.includes(be))) return;
+
+  if (isTransientTelegramNetworkError(err)) {
+    logger.warn(`Telegram transient network error after retries [${ctx?.updateType}]: ${errMsg}`, {
+      code: err?.code || err?.cause?.code,
+      updateType: ctx?.updateType,
+      fromId: ctx?.from?.id,
+      chatId: ctx?.chat?.id,
+    });
+    if (ctx?.callbackQuery) {
+      ctx.answerCbQuery("⚠️ Tarmoqda vaqtinchalik uzilish. Qaytadan urinib ko'ring.", { show_alert: false }).catch(() => {});
+    } else if (ctx?.chat?.type === "private") {
+      ctx.reply("⚠️ Tarmoqda vaqtinchalik uzilish yuz berdi. Qaytadan urinib ko'ring.").catch(() => {});
+    }
+    return;
+  }
 
   if (process.env.SENTRY_DSN) {
     Sentry.withScope((scope) => {
@@ -563,6 +578,7 @@ bot.on("message", async (ctx, next) => {
     [States.ADM_WAITING_TIMETABLE_UPLOAD]: () => handlers.admin.onTimetableUploadMessage(ctx),
     [States.ADMIN_SEARCH_USER]: () => handlers.admin.onAdminSearchInput(ctx),
     [States.ADMIN_BROADCAST]: () => handlers.admin.onBroadcastMessage(ctx),
+    [States.ADMIN_BROADCAST_GROUP]: () => handlers.admin.onBroadcastGroupInput(ctx),
     [States.ADMIN_BROADCAST_CONFIRM]: () => handlers.admin.onBroadcastConfirmInput(ctx),
     [States.ADMIN_REPLY]: () => handlers.admin.onReplyMessage(ctx),
     [States.ADMIN_WARNING]: () => handlers.contact.onAdminWarningInput && handlers.contact.onAdminWarningInput(ctx),
@@ -591,6 +607,22 @@ bot.on("message", async (ctx, next) => {
 
 bot.on("poll_answer", async (ctx) => {
   await handlers.quiz.handlePollAnswer(ctx.pollAnswer, ctx.telegram);
+});
+
+bot.on("my_chat_member", async (ctx) => {
+  try {
+    const member = ctx.myChatMember;
+    if (!member || member.chat?.type !== "private" || !member.from?.id) return;
+    const uid = member.from.id;
+    const nextStatus = member.new_chat_member?.status;
+    if (nextStatus === "kicked") {
+      await dbService.markUserBlocked(uid, true, "blocked");
+    } else if (nextStatus === "member") {
+      await dbService.markUserBlocked(uid, false, "active");
+    }
+  } catch (err) {
+    logger.debug("my_chat_member handler error:", { error: err.message });
+  }
 });
 
 // ═══ SCHEDULE BROADCAST ENGINE ═══════════════════════════════
@@ -707,7 +739,7 @@ async function queueSchedules(isTomorrow = false) {
             : holidayService.formatHolidayGreetingMessage(targetStatus, { groupName: u.class_name, nextStudyDay });
           greetJobs.push({
             name: "holiday-greeting",
-            data: { userId: u.telegram_id, message },
+            data: { userId: u.telegram_id, message, targetDateIso, enqueuedAt: Date.now() },
             opts: { priority: 5, attempts: 3, backoff: { type: "exponential", delay: 5000 }, removeOnComplete: 100, removeOnFail: 500 },
           });
         }
@@ -730,6 +762,7 @@ async function queueSchedules(isTomorrow = false) {
           dayOfWeek,
           isTomorrow,
           targetDateIso,
+          enqueuedAt: Date.now(),
         },
         opts: {
           priority: 5, // Priority 5 for routine scheduled broadcast (Priority 1 is for urgent change alerts)
@@ -819,6 +852,7 @@ async function main() {
 
   await loadAllTests();
   await syncUserNames();
+  await dbService.initUserRepository().catch(() => {});
 
   // Initialize Feature Flag Governance & pre-load states from Redis
   try {
@@ -855,6 +889,7 @@ async function main() {
     logger.warn("EduPage dars jadvalini yuklash fonda davom etadi:", { error: err.message });
   }
 
+  await purgeStaleQueuedJobs(broadcastQueue, "broadcastQueue").catch(() => {});
   _workers = initWorkers(bot, scheduleService);
   await broadcastQueue.resume();
   await quizTimerQueue.resume();
@@ -939,13 +974,17 @@ async function main() {
 
   // 5. Smart Schedule v2.0 & Smart Weather: 5-minute interval scheduler (05:00 - 23:55 Asia/Tashkent)
   const weatherAlertDispatcher = require("./src/services/weatherAlertDispatcher");
-  const intervalCron = cron.schedule("*/5 5-23 * * *", () => {
-    scheduleWatcher.runSmartScheduleIntervalTick(bot).catch((err) => {
+  const intervalCron = cron.schedule("*/5 5-23 * * *", async () => {
+    try {
+      await scheduleWatcher.runSmartScheduleIntervalTick(bot);
+    } catch (err) {
       logger.error("Smart schedule interval tick error:", { error: err.message });
-    });
-    weatherAlertDispatcher.runWeatherIntervalTick(bot).catch((err) => {
+    }
+    try {
+      await weatherAlertDispatcher.runWeatherIntervalTick(bot);
+    } catch (err) {
       logger.error("Smart weather interval tick error:", { error: err.message });
-    });
+    }
   }, {
     timezone: "Asia/Tashkent",
   });

@@ -32,6 +32,45 @@ const localBlockedUsers = new TTLMap(7 * 24 * 60 * 60 * 1000, 2000);
 // In-memory per-user update serialization queue to prevent lost updates on concurrent completions
 const userStatsQueues = new Map();
 
+let _botStatusColumnsAvailable = true;
+let _userRepoInitialized = false;
+
+const BLOCKED_STATUS_REASONS = new Set(['blocked', 'deactivated', 'chat_not_found']);
+
+async function init() {
+  if (_userRepoInitialized) return true;
+  if (isPostgresAvailable()) {
+    try {
+      await pgQuery(`
+        ALTER TABLE public.users ADD COLUMN IF NOT EXISTS bot_blocked BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE public.users ADD COLUMN IF NOT EXISTS bot_status TEXT NOT NULL DEFAULT 'active';
+        ALTER TABLE public.users ADD COLUMN IF NOT EXISTS bot_status_updated_at TIMESTAMPTZ;
+        CREATE INDEX IF NOT EXISTS idx_users_bot_blocked ON public.users (bot_blocked) WHERE bot_blocked = TRUE;
+      `);
+      _botStatusColumnsAvailable = true;
+    } catch (err) {
+      logger.debug('userRepository.init DDL skipped', { error: err.message });
+    }
+  }
+  _userRepoInitialized = true;
+  return true;
+}
+
+function formatBotStatusMeta(state) {
+  switch (state) {
+    case 'banned':
+      return { state: 'banned', label: '⛔ Ban qilingan (Admin)', shortLabel: '⛔ Ban', badge: '⛔' };
+    case 'blocked':
+      return { state: 'blocked', label: '🚫 Botni bloklagan', shortLabel: '🚫 Bloklagan', badge: '🚫' };
+    case 'deactivated':
+      return { state: 'deactivated', label: '💀 Akkaunt o‘chirilgan', shortLabel: '💀 O‘chirilgan', badge: '💀' };
+    case 'chat_not_found':
+      return { state: 'chat_not_found', label: '❓ Chat topilmadi', shortLabel: '❓ Chat yo‘q', badge: '❓' };
+    default:
+      return { state: 'active', label: '✅ Faol (bot bilan aloqada)', shortLabel: '✅ Faol', badge: '✅' };
+  }
+}
+
 function sweepUserCaches() {
   try {
     localUserClasses.sweep();
@@ -772,17 +811,84 @@ async function searchUsers(query, limit = 20) {
   return [];
 }
 
-async function getBroadcastRecipients() {
+async function getBroadcastRecipients(filter = null) {
+  const mode = filter?.mode || 'all';
   if (isPostgresAvailable()) {
     try {
+      if (mode === 'with_group') {
+        const res = await pgQuery(
+          "SELECT telegram_id FROM users WHERE is_banned IS NOT TRUE AND class_name IS NOT NULL AND BTRIM(class_name) <> ''"
+        );
+        clearDbError();
+        return res.rows.map(r => r.telegram_id);
+      }
+      if (mode === 'without_group') {
+        const res = await pgQuery(
+          "SELECT telegram_id FROM users WHERE is_banned IS NOT TRUE AND (class_name IS NULL OR BTRIM(class_name) = '')"
+        );
+        clearDbError();
+        return res.rows.map(r => r.telegram_id);
+      }
+      if (mode === 'group') {
+        const rawGroup = String(filter?.groupName || '').trim();
+        if (!rawGroup) return [];
+        const edupageService = require('../services/edupageService');
+        const canonical = edupageService.getCanonicalGroupName(rawGroup) || rawGroup;
+        const normCanon = edupageService.normalizeGroupName(canonical);
+        const normRaw = edupageService.normalizeGroupName(rawGroup);
+
+        const res = await pgQuery(
+          "SELECT telegram_id, class_name FROM users WHERE is_banned IS NOT TRUE AND class_name IS NOT NULL AND BTRIM(class_name) <> ''"
+        );
+        clearDbError();
+        const matchedIds = new Set();
+        for (const r of res.rows) {
+          if (!r?.telegram_id || !r.class_name) continue;
+          const uNorm = edupageService.normalizeGroupName(r.class_name);
+          const uCanon = edupageService.getCanonicalGroupName(r.class_name);
+          const uCanonNorm = uCanon ? edupageService.normalizeGroupName(uCanon) : '';
+          if (
+            (normCanon && (uNorm === normCanon || uCanonNorm === normCanon)) ||
+            (normRaw && (uNorm === normRaw || uCanonNorm === normRaw))
+          ) {
+            matchedIds.add(r.telegram_id);
+          }
+        }
+        return Array.from(matchedIds);
+      }
+
       const res = await pgQuery('SELECT telegram_id FROM users WHERE is_banned IS NOT TRUE');
       clearDbError();
       return res.rows.map(r => r.telegram_id);
     } catch (pgErr) {
-      logger.error('getBroadcastRecipients pg error:', { error: pgErr.message });
+      logger.error('getBroadcastRecipients pg error:', { mode, error: pgErr.message });
     }
   }
   return [];
+}
+
+async function getBroadcastAudienceCounts() {
+  if (isPostgresAvailable()) {
+    try {
+      const res = await pgQuery(`
+        SELECT
+          COUNT(*) FILTER (WHERE is_banned IS NOT TRUE) AS total_all,
+          COUNT(*) FILTER (WHERE is_banned IS NOT TRUE AND class_name IS NOT NULL AND BTRIM(class_name) <> '') AS with_group,
+          COUNT(*) FILTER (WHERE is_banned IS NOT TRUE AND (class_name IS NULL OR BTRIM(class_name) = '')) AS without_group
+        FROM users
+      `);
+      clearDbError();
+      const row = res.rows[0] || {};
+      return {
+        totalAll: parseInt(row.total_all || 0, 10),
+        withGroup: parseInt(row.with_group || 0, 10),
+        withoutGroup: parseInt(row.without_group || 0, 10),
+      };
+    } catch (pgErr) {
+      logger.error('getBroadcastAudienceCounts pg error:', { error: pgErr.message });
+    }
+  }
+  return { totalAll: 0, withGroup: 0, withoutGroup: 0 };
 }
 
 async function getAllUserNames() {
@@ -1017,7 +1123,6 @@ async function isUserBanned(userId, forceRefresh = false) {
             await redis.set(`user_banned:${uid}`, '1', 'EX', 300).catch(() => {});
           } else {
             await redis.del(`user_banned:${uid}`).catch(() => {});
-            await redis.del(`user_blocked:${uid}`).catch(() => {});
           }
         }
         return isBanned;
@@ -1032,10 +1137,14 @@ async function isUserBanned(userId, forceRefresh = false) {
   }
 }
 
-async function markUserBlocked(userId, isBlocked = true) {
+async function markUserBlocked(userId, isBlocked = true, reason = null) {
   const uid = String(userId);
+  const statusVal = isBlocked
+    ? (BLOCKED_STATUS_REASONS.has(reason) ? reason : 'blocked')
+    : 'active';
+
   if (isBlocked) {
-    localBlockedUsers.set(uid, true);
+    localBlockedUsers.set(uid, statusVal);
   } else {
     localBlockedUsers.delete(uid);
   }
@@ -1043,15 +1152,38 @@ async function markUserBlocked(userId, isBlocked = true) {
   try {
     if (redis) {
       if (isBlocked) {
-        await redis.set(`user_blocked:${uid}`, '1', 'EX', 86400 * 7).catch(() => {});
+        await redis.set(`user_blocked:${uid}`, statusVal, 'EX', 86400 * 21).catch(() => {});
       } else {
         await redis.del(`user_blocked:${uid}`).catch(() => {});
       }
     }
-    logger.debug('Updated user blocked status', { userId: uid, isBlocked });
+
+    if (isPostgresAvailable() && _botStatusColumnsAvailable) {
+      try {
+        await pgQuery(
+          'UPDATE users SET bot_blocked = $1, bot_status = $2, bot_status_updated_at = NOW() WHERE telegram_id = $3',
+          [Boolean(isBlocked), statusVal, uid]
+        );
+        clearDbError();
+      } catch (pgErr) {
+        if (pgErr?.code === '42703') {
+          _botStatusColumnsAvailable = false;
+        } else {
+          logger.debug('markUserBlocked pg update skipped', { userId: uid, error: pgErr.message });
+        }
+      }
+    }
+    logger.debug('Updated user blocked status', { userId: uid, isBlocked, statusVal });
   } catch (err) {
     logger.warn('markUserBlocked error:', { userId: uid, error: err.message });
   }
+}
+
+function normalizeBlockedValue(val) {
+  if (!val) return null;
+  if (val === true || val === '1' || val === 'true') return 'blocked';
+  if (BLOCKED_STATUS_REASONS.has(val)) return val;
+  return null;
 }
 
 async function isUserBlocked(userId) {
@@ -1059,13 +1191,87 @@ async function isUserBlocked(userId) {
   try {
     if (redis) {
       const cached = await redis.get(`user_blocked:${uid}`);
-      if (cached !== null) return cached === '1';
+      if (cached !== null) return Boolean(normalizeBlockedValue(cached));
     }
-    if (localBlockedUsers.has(uid)) return true;
+    if (localBlockedUsers.has(uid)) {
+      return Boolean(normalizeBlockedValue(localBlockedUsers.get(uid)));
+    }
     return false;
   } catch {
-    return localBlockedUsers.has(uid);
+    return Boolean(normalizeBlockedValue(localBlockedUsers.get(uid)));
   }
+}
+
+function resolveBotStatusFromSources(userRow, redisVal, localVal) {
+  const blockedState =
+    normalizeBlockedValue(localVal) ||
+    normalizeBlockedValue(redisVal) ||
+    normalizeBlockedValue(userRow?.bot_status) ||
+    (userRow?.bot_blocked === true ? 'blocked' : null);
+
+  if (userRow?.is_banned === true) {
+    return {
+      ...formatBotStatusMeta('banned'),
+      isBotBlocked: Boolean(blockedState),
+      blockedReason: blockedState,
+    };
+  }
+
+  const meta = formatBotStatusMeta(blockedState || 'active');
+  return {
+    ...meta,
+    isBotBlocked: Boolean(blockedState),
+    blockedReason: blockedState,
+  };
+}
+
+async function getUserBotStatus(userId, userRow = null) {
+  const uid = String(userId);
+  const localVal = localBlockedUsers.has(uid) ? localBlockedUsers.get(uid) : null;
+  let redisVal = null;
+  if (redis) {
+    try {
+      redisVal = await redis.get(`user_blocked:${uid}`);
+    } catch {}
+  }
+
+  let row = userRow;
+  if (!row && isPostgresAvailable()) {
+    try {
+      const res = await pgQuery('SELECT * FROM users WHERE telegram_id = $1 LIMIT 1', [uid]);
+      clearDbError();
+      row = res.rows[0] || null;
+    } catch {}
+  }
+
+  return resolveBotStatusFromSources(row, redisVal, localVal);
+}
+
+async function getUsersBotStatusMap(users = []) {
+  const resultMap = new Map();
+  if (!Array.isArray(users) || users.length === 0) return resultMap;
+
+  const ids = users.map((u) => String(typeof u === 'object' ? u.telegram_id : u));
+  let redisVals = new Array(ids.length).fill(null);
+
+  if (redis && typeof redis.mget === 'function') {
+    try {
+      const keys = ids.map((id) => `user_blocked:${id}`);
+      const fetched = await redis.mget(keys);
+      if (Array.isArray(fetched)) redisVals = fetched;
+    } catch {}
+  } else if (redis && typeof redis.get === 'function') {
+    redisVals = await Promise.all(ids.map((id) => redis.get(`user_blocked:${id}`).catch(() => null)));
+  }
+
+  users.forEach((u, idx) => {
+    const uid = ids[idx];
+    const row = typeof u === 'object' ? u : null;
+    const localVal = localBlockedUsers.has(uid) ? localBlockedUsers.get(uid) : null;
+    resultMap.set(uid, resolveBotStatusFromSources(row, redisVals[idx], localVal));
+  });
+
+  return resultMap;
 }
 
 async function getUserNotificationPreference(userId) {
@@ -1133,6 +1339,7 @@ module.exports = {
   getUsersPaginated,
   searchUsers,
   getBroadcastRecipients,
+  getBroadcastAudienceCounts,
   getAllUserNames,
   getAllUsers,
   getUsersByClassName,
@@ -1145,6 +1352,10 @@ module.exports = {
   isUserBanned,
   markUserBlocked,
   isUserBlocked,
+  init,
+  formatBotStatusMeta,
+  getUserBotStatus,
+  getUsersBotStatusMap,
   getUserNotificationPreference,
   getUserNotificationPreferences,
   setUserNotificationPreference,

@@ -254,6 +254,7 @@ async function sendWeatherWidgetOrFallback(telegram, chatId, userId, widgetPaylo
     editIfCallback = false,
     forceTextOnly = false,
     baseUrl = null,
+    preserveOriginMessage = false,
   } = options;
 
   const kbMarkup = fallbackKb?.reply_markup || fallbackKb || { inline_keyboard: [] };
@@ -288,7 +289,7 @@ async function sendWeatherWidgetOrFallback(telegram, chatId, userId, widgetPaylo
         });
 
         if (widgetRes && widgetRes.message_id) {
-          if (ctx?.callbackQuery?.message) {
+          if (!preserveOriginMessage && ctx?.callbackQuery?.message) {
             await ctx.deleteMessage().catch(() => {});
           }
           return { sent: true, mode: 'native_widget', messageId: widgetRes.message_id };
@@ -329,7 +330,7 @@ async function sendWeatherWidgetOrFallback(telegram, chatId, userId, widgetPaylo
   }
 
   const sendOpts = { parse_mode: 'HTML', reply_markup: outMarkup };
-  if (editIfCallback && ctx?.callbackQuery) {
+  if (!preserveOriginMessage && editIfCallback && ctx?.callbackQuery) {
     await safeEdit(ctx, outText, sendOpts);
   } else if (ctx && typeof ctx.reply === 'function') {
     await ctx.reply(outText, sendOpts);
@@ -443,10 +444,13 @@ async function cmdWeatherLive(ctx) {
     const userId = ctx.from?.id;
     const chatId = ctx.chat?.id || userId;
     const isPrivate = !ctx.chat?.type || ctx.chat.type === 'private';
-    const { widgetPayload, fallbackText } = await buildUserWeatherContextAndPayload(userId, 'live');
+    const { widgetPayload, fallbackText, className } = await buildUserWeatherContextAndPayload(userId, 'live');
+    const remoteNote = className && edupageService.isGroupRemoteOnly(className)
+      ? '\n\n💻 <i>Guruhingiz masofaviy (xonalar ko‘rsatilmagan) sifatida aniqlandi — avtomatik ob-havo va dars tugashi oldi ogohlantirishlari o‘chirilgan. Jonli ob-havoni istalgan vaqtda tekshirishingiz mumkin.</i>'
+      : '';
     const kb = buildLiveWeatherKeyboard();
 
-    await sendWeatherWidgetOrFallback(ctx.telegram, chatId, userId, widgetPayload, fallbackText, kb, {
+    await sendWeatherWidgetOrFallback(ctx.telegram, chatId, userId, widgetPayload, `${fallbackText}${remoteNote}`, kb, {
       ctx,
       isPrivate,
       editIfCallback: Boolean(ctx.callbackQuery),
@@ -467,6 +471,11 @@ async function renderWeatherSettings(ctx, alertText = null) {
 
   try {
     const prefs = await weatherRepository.getUserWeatherSettings(userId);
+    const rawClass = await dbService.getUserClass(userId).catch(() => null);
+    const className = rawClass ? (edupageService.getCanonicalGroupName(rawClass) || rawClass) : null;
+    const remoteNotice = className && edupageService.isGroupRemoteOnly(className)
+      ? `\n\n💻 <i>Guruhingiz (${escapeHtml(className)}) masofaviy (xonalar ko‘rsatilmagan) sifatida aniqlandi — avtomatik ob-havo va dars tugashi oldi ogohlantirishlari o‘chirilgan. Jonli ob-havoni istalgan vaqtda tekshirishingiz mumkin.</i>`
+      : '';
     const preModeLabel =
       prefs.pre_class_mode === 'custom_time'
         ? `🎯 Maxsus vaqt (1-smena: ${prefs.custom_morning_time} | 2-smena: ${prefs.custom_afternoon_time})`
@@ -487,8 +496,9 @@ async function renderWeatherSettings(ctx, alertText = null) {
       `🏁 <b>Dars tugashidan oldingi xabar:</b> ${prefs.pre_dismissal_enabled ? `Oxirgi darsdan <b>${prefs.pre_dismissal_offset_min} daq</b> oldin` : '❌ O‘chirilgan'}\n` +
       `🔔 <b>Chiqish rejimi:</b> ${endModeLabel}\n` +
       `📉 <b>Keskin sovish chegarasi:</b> <b>≥${prefs.temp_drop_threshold_c}°C</b> pasayish\n` +
-      `🧣 <b>Kiyim va soyabon tavsiyasi:</b> ${prefs.clothing_tips_enabled ? '✅ Yoqilgan' : '❌ O‘chirilgan'}\n\n` +
-      `👇 <i>O‘zingizga mos parametrlarni tanlang:</i>`;
+      `🧣 <b>Kiyim va soyabon tavsiyasi:</b> ${prefs.clothing_tips_enabled ? '✅ Yoqilgan' : '❌ O‘chirilgan'}` +
+      remoteNotice +
+      `\n\n👇 <i>O‘zingizga mos parametrlarni tanlang:</i>`;
 
     const kb = buildWeatherSettingsKeyboard(prefs);
     if (ctx.callbackQuery) {
@@ -599,6 +609,34 @@ async function cmdTestWeatherTick(ctx) {
   await previewWeatherCard({ ...ctx, callbackQuery: null }, 'end');
 }
 
+async function cbWeatherBriefingDetails(ctx) {
+  if (!(await ensureWeatherFeatureEnabled(ctx))) return;
+  await safeAnswerCb(ctx, '🌤 To‘liq ob-havo yuklanmoqda...');
+  try {
+    const userId = ctx.from?.id;
+    const chatId = ctx.chat?.id || userId;
+    const isPrivate = !ctx.chat?.type || ctx.chat.type === 'private';
+    const { widgetPayload, fallbackText } = await buildUserWeatherContextAndPayload(userId, 'pre');
+    const kb = Markup.inlineKeyboard([
+      [
+        Markup.button.callback('⚙️ Sozlamalar', 'weather_settings'),
+        Markup.button.callback('🌤 Jonli ob-havo', 'weather_live'),
+      ],
+    ]);
+
+    await sendWeatherWidgetOrFallback(ctx.telegram, chatId, userId, widgetPayload, fallbackText, kb, {
+      ctx,
+      isPrivate,
+      editIfCallback: false,
+      preserveOriginMessage: true,
+    });
+  } catch (err) {
+    logger.warn('cbWeatherBriefingDetails error', { error: err.message });
+    errorReporter.report(err, { source: 'weatherHandler.briefDetails', featureKey: 'FEATURE_WEATHER_SCHEDULE_MERGE' }).catch(() => {});
+    await ctx.reply('⚠️ To‘liq ob-havo ma’lumotini yuklab bo‘lmadi.').catch(() => {});
+  }
+}
+
 function register(bot) {
   bot.command(['obhavo', 'weather', 'obhavo_widget', 'weather_widget'], cmdWeatherLive);
   bot.command(['obhavo_sozlama', 'weather_settings'], (ctx) => renderWeatherSettings(ctx));
@@ -608,6 +646,7 @@ function register(bot) {
   bot.action('weather_settings', (ctx) => renderWeatherSettings(ctx));
   bot.action('w_preview_pre', (ctx) => previewWeatherCard(ctx, 'pre'));
   bot.action('w_preview_end', (ctx) => previewWeatherCard(ctx, 'end'));
+  bot.action('w_brief_details', cbWeatherBriefingDetails);
 
   bot.action('w_toggle_master', async (ctx) => {
     if (!(await ensureWeatherFeatureEnabled(ctx))) return;
@@ -732,6 +771,7 @@ module.exports = {
   buildWeatherSettingsKeyboard,
   buildLiveWeatherKeyboard,
   previewWeatherCard,
+  cbWeatherBriefingDetails,
   buildUserWeatherContextAndPayload,
   sendWeatherWidgetOrFallback,
   handleWeatherWidgetQuery,
