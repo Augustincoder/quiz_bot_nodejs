@@ -324,11 +324,46 @@ const safeAnswerCb = async (ctx, text, opts) => {
   try { return await ctx.answerCbQuery(text, opts); } catch {}
 };
 
+const sanitizeUtf8 = (text) => {
+  if (!text || typeof text !== 'string') return text || '';
+  if (typeof text.toWellFormed === 'function') {
+    return text.toWellFormed();
+  }
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        out += text[i] + text[i + 1];
+        i++;
+      } else {
+        out += '\uFFFD';
+      }
+    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+      out += '\uFFFD';
+    } else {
+      out += text[i];
+    }
+  }
+  return out;
+};
+
 const truncateText = (text, max = 4000) => {
   if (!text || typeof text !== 'string') return text || '';
-  if (text.length <= max) return text;
+  const cleanText = sanitizeUtf8(text);
+  if (cleanText.length <= max) return cleanText;
 
-  let sliced = text.slice(0, max - 45);
+  let cutIdx = Math.max(0, max - 45);
+  // Never slice in the middle of a UTF-16 surrogate pair (e.g. emojis)
+  if (cutIdx > 0) {
+    const prevCode = cleanText.charCodeAt(cutIdx - 1);
+    if (prevCode >= 0xD800 && prevCode <= 0xDBFF) {
+      cutIdx--;
+    }
+  }
+
+  let sliced = cleanText.slice(0, cutIdx);
   // Avoid truncating inside an HTML tag <...
   const lastOpenBracket = sliced.lastIndexOf('<');
   const lastCloseBracket = sliced.lastIndexOf('>');
@@ -367,16 +402,17 @@ const truncateText = (text, max = 4000) => {
     sliced += `</${tag}>`;
   }
 
-  return sliced + '\n\n<i>...(matn qisqartirildi)</i>';
+  return sanitizeUtf8(sliced) + '\n\n<i>...(matn qisqartirildi)</i>';
 };
 
 function splitMessage(text, maxLength = 4000) {
   if (!text || typeof text !== 'string') return [text || ''];
-  if (text.length <= maxLength) return [text];
+  const cleanText = sanitizeUtf8(text);
+  if (cleanText.length <= maxLength) return [cleanText];
 
   const chunks = [];
   let current = '';
-  const lines = text.split('\n');
+  const lines = cleanText.split('\n');
 
   for (const line of lines) {
     if ((current ? current + '\n' + line : line).length > maxLength) {
@@ -385,8 +421,16 @@ function splitMessage(text, maxLength = 4000) {
         current = '';
       }
       if (line.length > maxLength) {
-        for (let i = 0; i < line.length; i += maxLength) {
-          chunks.push(line.slice(i, i + maxLength));
+        for (let i = 0; i < line.length;) {
+          let end = Math.min(i + maxLength, line.length);
+          if (end < line.length && end - 1 > i) {
+            const code = line.charCodeAt(end - 1);
+            if (code >= 0xD800 && code <= 0xDBFF) {
+              end--;
+            }
+          }
+          chunks.push(line.slice(i, end));
+          i = end;
         }
       } else {
         current = line;
@@ -929,7 +973,7 @@ module.exports = {
   getUserName, parseDocxQuestions, parseTextQuestions,
   parseAdaptiveQuestions: (...args) => require('./smartQuestionParser').parseAdaptiveQuestions(...args),
   escapeHtml, escapeTelegramHtml, decodeHtmlEntities, sanitizeForTelegram,
-  truncateText, splitMessage,
+  sanitizeUtf8, truncateText, splitMessage,
   downloadFile, isAdmin, adminGuard, buildUserContext,
   getTashkentDate, getTashkentDayOfWeek,
   getCachedBotUsername, setCachedBotUsername,

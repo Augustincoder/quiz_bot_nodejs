@@ -2,7 +2,7 @@
 
 const { Worker } = require('bullmq');
 const redisConnection = require('../services/redisService');
-const { escapeHtml, truncateText } = require('../core/utils');
+const { escapeHtml, truncateText, sanitizeUtf8 } = require('../core/utils');
 const logger = require('../core/logger');
 const dbService = require('../services/dbService');
 const { classifyTelegramBlockError } = require('../core/telegramResilience');
@@ -206,6 +206,7 @@ function initWorkers(bot, scheduleService) {
 
     if (job.name === 'schedule-change-alert') {
       const { userId, message, users, recipients } = job.data;
+      const safeMessage = sanitizeUtf8(message);
       const targetUsers = Array.isArray(users)
         ? users
         : Array.isArray(recipients)
@@ -222,7 +223,7 @@ function initWorkers(bot, scheduleService) {
         }
 
         try {
-          await bot.telegram.sendMessage(uid, message, { parse_mode: 'HTML' });
+          await bot.telegram.sendMessage(uid, safeMessage, { parse_mode: 'HTML' });
           if (job.id) await markUserSentInJob(job.id, uid);
         } catch (err) {
           const blockReason = classifyTelegramBlockError(err);
@@ -237,7 +238,7 @@ function initWorkers(bot, scheduleService) {
             logger.warn(`Alert rate limit hit. Waiting ${retrySec}s`, { userId: uid });
             await new Promise(r => setTimeout(r, (retrySec + 1) * 1000));
             try {
-              await bot.telegram.sendMessage(uid, message, { parse_mode: 'HTML' });
+              await bot.telegram.sendMessage(uid, safeMessage, { parse_mode: 'HTML' });
               if (job.id) await markUserSentInJob(job.id, uid);
             } catch (retryErr) {
               const retryBlockReason = classifyTelegramBlockError(retryErr);
@@ -398,6 +399,8 @@ function initWorkers(bot, scheduleService) {
       let msg = `${greeting}\n\n🎓 <b>Guruh: ${escapeHtml(className)}</b>\n\n${scheduleText}`;
       if (msg.length > 4000) {
         msg = truncateText(msg, 3950);
+      } else {
+        msg = sanitizeUtf8(msg);
       }
 
       try {
