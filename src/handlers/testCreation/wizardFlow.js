@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("crypto");
 const { Markup } = require("telegraf");
 const dbService = require("../../services/dbService");
 const logger = require("../../core/logger");
@@ -87,6 +88,7 @@ async function cbCreateTest(ctx) {
 async function cbCtNew(ctx) {
   await ctx.answerCbQuery("📍 1-qadamga o'tildi").catch(() => {});
   setState(ctx, States.CREATE_SUBJECT);
+  await updateData(ctx, { draftId: crypto.randomBytes(4).toString("hex") });
   await safeEdit(
     ctx,
     "📍 <b>[1/3] Bosqich: Fan tanlash</b>\n\n━━━━━━━━━━━━━━━━\nYangi fan nomini kiriting.\n\n💡 <i>Masalan: Ona tili, Tarix 1-qism, Kardiologiya</i>\n\n⚠️ Uzunligi: 2–50 belgi.",
@@ -185,7 +187,7 @@ async function cbCtExist(ctx) {
     return ctx.answerCbQuery("❌ Fan topilmadi", { show_alert: true });
 
   await ctx.answerCbQuery(`✅ ${subjectName} tanlandi`).catch(() => {});
-  await updateData(ctx, { subject: subjectName, subject_id: subjectId });
+  await updateData(ctx, { draftId: crypto.randomBytes(4).toString("hex"), subject: subjectName, subject_id: subjectId });
 
   await promptBlockNameOrAutoDocx(ctx, subjectName);
 }
@@ -463,148 +465,155 @@ async function showCreationStatusMenu(ctx) {
 
 async function cbFinishCreation(ctx) {
   const data = await getData(ctx);
-  const questions = data.questions || [];
-  if (!questions.length)
+  const { MAX_DOCX_QUESTIONS, enforceQuestionLimit } = require("../../validators/testValidators");
+  const rawQuestions = data.questions || [];
+  if (!rawQuestions.length)
     return ctx
       .answerCbQuery("❌ Kamida 1 ta savol qo'shishingiz kerak!", {
         show_alert: true,
       })
       .catch(() => {});
+  const questions = enforceQuestionLimit(rawQuestions, MAX_DOCX_QUESTIONS).questions;
 
-  await ctx.answerCbQuery("✅ Test muvaffaqiyatli saqlandi!").catch(() => {});
+  // BUG-009: NEVER report success before database commit completes!
+  await ctx.answerCbQuery("⏳ Saqlanmoqda...").catch(() => {});
 
-  const CHUNK_SIZE = 25;
-  let testIds = [];
+  const mutex = require("../../core/mutex");
+  const unlockSave = await mutex.lock(`save_draft:${ctx.from.id}`);
+  try {
+    const CHUNK_SIZE = 25;
+    let testIds = [];
 
-  const subject = data.subject || "🤖 AI Smart Quiz";
-  const baseBlockName = data.block_name || "1-Blok";
+    const subject = data.subject || "🤖 AI Smart Quiz";
+    const baseBlockName = data.block_name || "1-Blok";
 
-  if (data.editing_test_id) {
-    await dbService.updateUserTestQuestions(
-      data.editing_test_id,
-      ctx.from.id,
-      questions,
-    );
-    testIds.push(data.editing_test_id);
-  } else {
-    let startPart = data.start_part || 1;
-    if (!data.start_part && subject && ctx.from?.id && !data.editing_test_id) {
-      try {
-        const existingTests = await dbService.getUserCreatedTests(ctx.from.id, false);
-        const subjectTests = (existingTests || []).filter((t) => t.subject === subject);
-        let maxPart = 0;
-        for (const t of subjectTests) {
-          const name = t.block_name || "";
-          const match = name.match(/(?:^|\D)(\d+)\s*-?\s*qism/i);
-          if (match) {
-            const num = parseInt(match[1], 10);
-            if (num > maxPart) maxPart = num;
-          }
-        }
-        if (maxPart > 0) startPart = maxPart + 1;
-        else if (subjectTests.length > 0) startPart = subjectTests.length + 1;
-      } catch {}
-    }
-
-    let resolvedSubjectId = data.subject_id;
-    if (!resolvedSubjectId && subject) {
-      try {
-        const s = await dbService.getOrCreateSubject(ctx.from.id, subject);
-        if (s?.id) {
-          resolvedSubjectId = s.id;
-          data.subject_id = resolvedSubjectId;
-        }
-      } catch {}
-    }
-
-    const SINGLE_BLOCK_MAX = data.is_auto_docx ? 25 : 50;
-    if (questions.length <= SINGLE_BLOCK_MAX && !data.is_auto_docx) {
-      const tId = await dbService.saveUserTest(
+    if (data.editing_test_id) {
+      const updated = await dbService.updateUserTestQuestions(
+        data.editing_test_id,
         ctx.from.id,
-        subject,
-        baseBlockName,
         questions,
-        resolvedSubjectId,
       );
-      if (tId) testIds.push(tId);
-    } else {
-      const chunks = [];
-      for (let i = 0; i < questions.length; i += CHUNK_SIZE) {
-        chunks.push(questions.slice(i, i + CHUNK_SIZE));
+      if (updated === true) {
+        testIds.push(data.editing_test_id);
       }
-      const blocksToSave = chunks.map((chunk, i) => ({
-        blockName: `${baseBlockName} (${startPart + i}-qism)`,
-        questions: chunk,
-      }));
-      const ids = await dbService.saveUserTestsBatch(
-        ctx.from.id,
-        subject,
-        blocksToSave,
-        resolvedSubjectId,
-      );
-      if (ids && ids.length) {
-        testIds.push(...ids.filter(Boolean));
+    } else {
+      let startPart = data.start_part || 1;
+      if (!data.start_part && subject && ctx.from?.id && !data.editing_test_id) {
+        try {
+          const existingTests = await dbService.getUserCreatedTests(ctx.from.id, false);
+          const subjectTests = (existingTests || []).filter((t) => t.subject === subject);
+          let maxPart = 0;
+          for (const t of subjectTests) {
+            const name = t.block_name || "";
+            const match = name.match(/(?:^|\D)(\d+)\s*-?\s*qism/i);
+            if (match) {
+              const num = parseInt(match[1], 10);
+              if (num > maxPart) maxPart = num;
+            }
+          }
+          if (maxPart > 0) startPart = maxPart + 1;
+          else if (subjectTests.length > 0) startPart = subjectTests.length + 1;
+        } catch {}
+      }
+
+      let resolvedSubjectId = data.subject_id;
+      if (!resolvedSubjectId && subject) {
+        try {
+          const s = await dbService.getOrCreateSubject(ctx.from.id, subject);
+          if (s?.id) {
+            resolvedSubjectId = s.id;
+            data.subject_id = resolvedSubjectId;
+          }
+        } catch {}
+      }
+
+      const SINGLE_BLOCK_MAX = data.is_auto_docx ? 25 : 50;
+      if (questions.length <= SINGLE_BLOCK_MAX && !data.is_auto_docx) {
+        const tId = await dbService.saveUserTest(
+          ctx.from.id,
+          subject,
+          baseBlockName,
+          questions,
+          resolvedSubjectId,
+        );
+        if (tId) testIds.push(tId);
       } else {
-        for (let i = 0; i < chunks.length; i++) {
-          const chunkName = `${baseBlockName} (${startPart + i}-qism)`;
-          const tId = await dbService.saveUserTest(
-            ctx.from.id,
+        const chunks = [];
+        for (let i = 0; i < questions.length; i += CHUNK_SIZE) {
+          chunks.push(questions.slice(i, i + CHUNK_SIZE));
+        }
+        const blocksToSave = chunks.map((chunk, i) => ({
+          blockName: `${baseBlockName} (${startPart + i}-qism)`,
+          questions: chunk,
+        }));
+        // BUG-009: Strictly require full atomic batch commit — no partial individual-insert fallback
+        const ids = await dbService.saveUserTestsBatch(
+          ctx.from.id,
+          subject,
+          blocksToSave,
+          resolvedSubjectId,
+        );
+        if (Array.isArray(ids) && ids.filter(Boolean).length === blocksToSave.length) {
+          testIds.push(...ids.filter(Boolean));
+        } else {
+          logger.error("cbFinishCreation: atomic batch save failed or incomplete", {
+            userId: ctx.from.id,
             subject,
-            chunkName,
-            chunks[i],
-            resolvedSubjectId,
-          );
-          if (tId) testIds.push(tId);
+            expected: blocksToSave.length,
+            actual: Array.isArray(ids) ? ids.filter(Boolean).length : 0,
+          });
         }
       }
     }
-  }
 
-  testIds = testIds.filter(Boolean);
-  if (!testIds.length) {
-    logger.error("cbFinishCreation: failed to save test to DB", { userId: ctx.from.id, subject });
-    return ctx.reply("❌ Testni saqlashda xatolik yuz berdi. Iltimos, qaytadan urinib ko'ring.", {
-      ...Markup.inlineKeyboard([
-        [Markup.button.callback("🔄 Qaytadan saqlash", "finish_test_creation")],
-        [Markup.button.callback("🔙 Savatga qaytish", "back_to_dashboard")],
+    testIds = testIds.filter(Boolean);
+    if (!testIds.length) {
+      logger.error("cbFinishCreation: failed to save test to DB", { userId: ctx.from.id, subject });
+      return ctx.reply("❌ Testni saqlashda xatolik yuz berdi. Savolingiz qoralama (draft) sifatida saqlanib qoldi — qaytadan urinib ko'ring.", {
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback("🔄 Qaytadan saqlash", "finish_test_creation")],
+          [Markup.button.callback("🔙 Savatga qaytish", "back_to_dashboard")],
+        ]),
+      });
+    }
+
+    const botUsername = ctx.botInfo?.username || await getCachedBotUsername(ctx.telegram, ctx);
+    const firstTestId = testIds[0];
+    const shareSubjectId = data.subject_id || firstTestId;
+
+    const testShareUrl = buildShareLink(botUsername, 't', firstTestId);
+    const subjShareUrl = buildShareLink(botUsername, 's', shareSubjectId);
+    const groupSubjShareUrl = buildShareLink(botUsername, 's', shareSubjectId, true);
+
+    const chunkMsg =
+      testIds.length > 1
+        ? `\n\n⚠️ <b>Avto-bo'lish:</b> Savollar ko'pligi uchun tizim ularni avtomatik <b>${testIds.length} ta blokga</b> ajratdi va fanga joyladi.`
+        : `\n\n🔗 <b>Faqat shu blok:</b>\n<code>${testShareUrl}</code>`;
+
+    await safeEdit(
+      ctx,
+      `🎉 <b>Muvaffaqiyatli saqlandi!</b>\n\n📚 Fan: <b>${escapeHtml(subject)}</b>\n📝 Asosiy Blok: <b>${escapeHtml(baseBlockName)}</b>\n🔢 Jami Savollar: <b>${questions.length} ta</b>${chunkMsg}\n\n🔗 <b>Butun fanni o'ynash (Marafon):</b>\n<code>${subjShareUrl}</code>`,
+      Markup.inlineKeyboard([
+        [
+          Markup.button.callback(
+            "➕ Shu fanga yana blok qo'shish",
+            `ct_exist_${shareSubjectId}`,
+          ),
+        ],
+        [
+          Markup.button.url(
+            "↗️ Guruhda o'ynash",
+            groupSubjShareUrl,
+          ),
+        ],
+        [Markup.button.callback("📂 Mening Testlarim", "my_tests")],
+        [Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")],
       ]),
-    });
+    );
+    clearState(ctx);
+  } finally {
+    unlockSave();
   }
-
-  const botUsername = ctx.botInfo?.username || await getCachedBotUsername(ctx.telegram, ctx);
-  const firstTestId = testIds[0];
-  const shareSubjectId = data.subject_id || firstTestId;
-
-  const testShareUrl = buildShareLink(botUsername, 't', firstTestId);
-  const subjShareUrl = buildShareLink(botUsername, 's', shareSubjectId);
-  const groupSubjShareUrl = buildShareLink(botUsername, 's', shareSubjectId, true);
-
-  const chunkMsg =
-    testIds.length > 1
-      ? `\n\n⚠️ <b>Avto-bo'lish:</b> Savollar ko'pligi uchun tizim ularni avtomatik <b>${testIds.length} ta blokga</b> ajratdi va fanga joyladi.`
-      : `\n\n🔗 <b>Faqat shu blok:</b>\n<code>${testShareUrl}</code>`;
-
-  await safeEdit(
-    ctx,
-    `🎉 <b>Muvaffaqiyatli saqlandi!</b>\n\n📚 Fan: <b>${escapeHtml(subject)}</b>\n📝 Asosiy Blok: <b>${escapeHtml(baseBlockName)}</b>\n🔢 Jami Savollar: <b>${questions.length} ta</b>${chunkMsg}\n\n🔗 <b>Butun fanni o'ynash (Marafon):</b>\n<code>${subjShareUrl}</code>`,
-    Markup.inlineKeyboard([
-      [
-        Markup.button.callback(
-          "➕ Shu fanga yana blok qo'shish",
-          `ct_exist_${shareSubjectId}`,
-        ),
-      ],
-      [
-        Markup.button.url(
-          "↗️ Guruhda o'ynash",
-          groupSubjShareUrl,
-        ),
-      ],
-      [Markup.button.callback("📂 Mening Testlarim", "my_tests")],
-      [Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")],
-    ]),
-  );
-  clearState(ctx);
 }
 
 async function cbCancelCreation(ctx) {

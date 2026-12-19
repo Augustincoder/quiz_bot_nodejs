@@ -5,6 +5,7 @@
  * Handles official tests, subjects, UGC (user generated) tests, blocks, and user shelf.
  */
 
+const crypto = require('crypto');
 function getPg() {
   return require('../lib/postgres');
 }
@@ -125,11 +126,25 @@ async function getOrCreateSubject(creatorId, subjectName) {
           [uid, 'Foydalanuvchi']
         ).catch(() => {});
 
-        const ins = await pgQuery(
-          'INSERT INTO subjects (name, creator_id) VALUES ($1, $2) RETURNING *',
-          [rawName, uid]
-        );
-        const created = ins.rows[0];
+        let created = null;
+        try {
+          const ins = await pgQuery(
+            'INSERT INTO subjects (name, creator_id) VALUES ($1, $2) RETURNING *',
+            [rawName, uid]
+          );
+          created = ins.rows[0] || null;
+        } catch (insErr) {
+          // DB-03: Handle unique constraint race by re-selecting the concurrently created row
+          if (insErr && insErr.code === '23505') {
+            const raceExisting = await pgQuery(
+              'SELECT * FROM subjects WHERE creator_id = $1 AND LOWER(name) = LOWER($2) LIMIT 1',
+              [uid, rawName]
+            );
+            created = raceExisting.rows[0] || null;
+          } else {
+            throw insErr;
+          }
+        }
         if (created && redis) {
           await redis.set(cacheKey, JSON.stringify(created), 'EX', 3600).catch(() => {});
           await redis.set(`cache:subject:${created.id}`, JSON.stringify(created), 'EX', 3600).catch(() => {});
@@ -138,13 +153,73 @@ async function getOrCreateSubject(creatorId, subjectName) {
         return created;
       } catch (pgErr) {
         logger.error('getOrCreateSubject pg error:', { error: pgErr.message });
+        recordDbError(pgErr);
+        return null;
       }
     }
 
-    return { id: 1, name: rawName, creator_id: uid };
+    // DB-01: Never return a fake { id: 1 } when PostgreSQL is unavailable
+    logger.warn('getOrCreateSubject aborted: PostgreSQL unavailable', { creatorId: uid, subjectName: rawName });
+    recordDbError(new Error('PostgreSQL unavailable'));
+    return null;
   } catch (err) {
     logger.error('getOrCreateSubject error:', { creatorId: uid, subjectName: rawName, error: err.message });
-    return { id: null, name: rawName, creator_id: uid };
+    recordDbError(err);
+    return null;
+  }
+}
+
+/**
+ * DB-04: Atomically allocates the next official test_id for a subject under a PostgreSQL
+ * transaction-scoped advisory lock, eliminating `max + 1` race conditions.
+ */
+async function saveOfficialTestAutoId(subject, questions) {
+  if (!subject || !Array.isArray(questions)) {
+    return { ok: false, testId: null };
+  }
+  if (!isPostgresAvailable()) {
+    recordDbError(new Error('PostgreSQL unavailable'));
+    return { ok: false, testId: null };
+  }
+
+  try {
+    const allocatedId = await withTransaction(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`official_test_id:${subject}`]);
+      const maxRes = await client.query(
+        'SELECT COALESCE(MAX(test_id), 0) + 1 AS next_id FROM official_tests WHERE subject = $1',
+        [subject]
+      );
+      const nextId = parseInt(maxRes.rows[0]?.next_id, 10) || 1;
+      const insRes = await client.query(
+        `INSERT INTO official_tests (subject, test_id, questions)
+         VALUES ($1, $2, $3)
+         RETURNING test_id`,
+        [subject, nextId, JSON.stringify(questions)]
+      );
+      return parseInt(insRes.rows[0]?.test_id, 10) || nextId;
+    });
+    clearDbError();
+
+    try {
+      const botModule = require('../core/bot');
+      if (!botModule.memoryDb) botModule.memoryDb = {};
+      if (!botModule.memoryDb[subject]) botModule.memoryDb[subject] = {};
+      botModule.memoryDb[subject][allocatedId] = {
+        test_id: allocatedId,
+        range: `1-${questions.length}`,
+        questions,
+      };
+      const { invalidateBlocksCache } = require('../keyboards/keyboards');
+      invalidateBlocksCache(subject);
+    } catch (memErr) {
+      logger.warn('Failed to hot-update memoryDb on saveOfficialTestAutoId:', { error: memErr.message });
+    }
+
+    return { ok: true, testId: allocatedId };
+  } catch (e) {
+    logger.error('saveOfficialTestAutoId error (PostgreSQL):', { subject, error: e.message });
+    recordDbError(e);
+    return { ok: false, testId: null };
   }
 }
 
@@ -569,8 +644,15 @@ async function deleteUserTest(testId, creatorId) {
 
     if (isPostgresAvailable()) {
       try {
-        await pgQuery('DELETE FROM user_tests WHERE id = $1 AND creator_id = $2', [tid, String(creatorId)]);
+        const res = await pgQuery(
+          'DELETE FROM user_tests WHERE id = $1 AND creator_id = $2 RETURNING id',
+          [tid, String(creatorId)]
+        );
         clearDbError();
+        // DB-06: Verify an actual row was deleted
+        if (!res || (res.rowCount === 0 && (!res.rows || res.rows.length === 0))) {
+          return false;
+        }
         userTestL1Cache.delete(tid);
         userSubjectsL1Cache.delete(String(creatorId));
         await redis.del(`cache:user_test:${tid}`).catch(() => {});
@@ -598,8 +680,15 @@ async function updateUserTestQuestions(testId, creatorId, newQuestions) {
 
     if (isPostgresAvailable()) {
       try {
-        await pgQuery('UPDATE user_tests SET questions = $1 WHERE id = $2 AND creator_id = $3', [JSON.stringify(newQuestions), tid, String(creatorId)]);
+        const res = await pgQuery(
+          'UPDATE user_tests SET questions = $1 WHERE id = $2 AND creator_id = $3 RETURNING id',
+          [JSON.stringify(newQuestions), tid, String(creatorId)]
+        );
         clearDbError();
+        // DB-06: Verify an actual row was updated
+        if (!res || (res.rowCount === 0 && (!res.rows || res.rows.length === 0))) {
+          return false;
+        }
         userTestL1Cache.delete(tid);
         userSubjectsL1Cache.delete(String(creatorId));
         await redis.del(`cache:user_test:${tid}`).catch(() => {});
@@ -621,6 +710,30 @@ async function updateUserTestQuestions(testId, creatorId, newQuestions) {
 }
 
 async function getUserShelf(userId) {
+  const uid = String(userId);
+  // DB-05: Prefer normalized public.shelf_items table when available and populated
+  if (isPostgresAvailable()) {
+    try {
+      const res = await pgQuery(
+        'SELECT folder_name, payload FROM public.shelf_items WHERE user_id = $1 ORDER BY updated_at ASC',
+        [uid]
+      );
+      if (Array.isArray(res?.rows) && res.rows.length > 0) {
+        const reconstructed = {};
+        for (const row of res.rows) {
+          const folder = row.folder_name || 'Asosiy';
+          if (!reconstructed[folder]) reconstructed[folder] = [];
+          const item = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+          if (item) reconstructed[folder].push(item);
+        }
+        return reconstructed;
+      }
+    } catch (normErr) {
+      if (normErr?.code !== '42P01') {
+        logger.debug('shelf_items read fallback to user_stats:', { error: normErr.message });
+      }
+    }
+  }
   const stats = await userRepository.getUserStats(userId);
   const shelf = stats.shelf || {};
   if (stats?._unavailable || stats?._fetchFailed) {
@@ -643,6 +756,34 @@ async function updateUserShelf(userId, shelf) {
           ON CONFLICT (user_id)
           DO UPDATE SET shelf = EXCLUDED.shelf
         `, [uid, JSON.stringify(shelf)]);
+
+        // DB-05: Synchronize normalized public.shelf_items table (handles deletions & updates)
+        try {
+          await pgQuery('DELETE FROM public.shelf_items WHERE user_id = $1', [uid]);
+          for (const [folderName, items] of Object.entries(shelf || {})) {
+            if (!Array.isArray(items)) continue;
+            for (const item of items) {
+              if (!item) continue;
+              const itemKey = item.shelfItemKey || buildShelfItemKey(item);
+              await pgQuery(`
+                INSERT INTO public.shelf_items (id, user_id, folder_name, item_key, payload, updated_at)
+                VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+                ON CONFLICT (user_id, folder_name, item_key)
+                DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+              `, [
+                item.shelfItemId || crypto.randomUUID(),
+                uid,
+                folderName,
+                itemKey,
+                JSON.stringify(item),
+              ]);
+            }
+          }
+        } catch (normErr) {
+          if (normErr?.code !== '42P01') {
+            logger.debug('shelf_items sync skipped:', { error: normErr.message });
+          }
+        }
         clearDbError();
         await redis.del(`cache:user_stats:${uid}`).catch(() => {});
         return true;
@@ -662,6 +803,12 @@ async function updateUserShelf(userId, shelf) {
       userRepository.userStatsQueues.delete(uid);
     }
   }
+}
+
+function buildShelfItemKey(testInfo = {}) {
+  const isUgcFlag = Boolean(testInfo.isUgc);
+  const subjectScope = testInfo.subjectId != null ? String(testInfo.subjectId) : String(testInfo.subject || '');
+  return `${isUgcFlag ? 'ugc' : 'official'}:${subjectScope}:${String(testInfo.testId)}`;
 }
 
 async function saveTestToShelf(userId, folderName, testInfo) {
@@ -695,7 +842,19 @@ async function saveTestToShelf(userId, folderName, testInfo) {
 
       if (!shelf[folderName]) shelf[folderName] = [];
 
-      const existingIdx = shelf[folderName].findIndex(t => String(t.testId) === String(testInfo.testId));
+      // DB-18: Composite unique key prevents tests with identical testId from different subjects colliding
+      const isUgcFlag = Boolean(testInfo.isUgc);
+      const subjectScope = testInfo.subjectId != null ? String(testInfo.subjectId) : String(testInfo.subject || '');
+      const shelfItemKey = buildShelfItemKey(testInfo);
+      const existingIdx = shelf[folderName].findIndex((t) => {
+        if (!t) return false;
+        if (t.shelfItemKey) return t.shelfItemKey === shelfItemKey;
+        return (
+          String(t.testId) === String(testInfo.testId) &&
+          Boolean(t.isUgc) === isUgcFlag &&
+          String(t.subjectId != null ? t.subjectId : (t.subject || '')) === subjectScope
+        );
+      });
       const compactQuestions = Array.isArray(testInfo.questions) && testInfo.questions.length > 0
         ? testInfo.questions.map(q => ({
             question: q.question,
@@ -708,6 +867,8 @@ async function saveTestToShelf(userId, folderName, testInfo) {
       if (existingIdx !== -1) {
         shelf[folderName][existingIdx] = {
           ...shelf[folderName][existingIdx],
+          shelfItemKey,
+          shelfItemId: shelf[folderName][existingIdx].shelfItemId || crypto.randomUUID(),
           testName: testInfo.testName || shelf[folderName][existingIdx].testName,
           subject: testInfo.subject || shelf[folderName][existingIdx].subject,
           subjectId: testInfo.subjectId || shelf[folderName][existingIdx].subjectId || null,
@@ -719,32 +880,62 @@ async function saveTestToShelf(userId, folderName, testInfo) {
         };
       } else {
         shelf[folderName].push({
+          shelfItemId: crypto.randomUUID(),
+          shelfItemKey,
           testId: testInfo.testId,
           testName: testInfo.testName,
           subject: testInfo.subject,
           subjectId: testInfo.subjectId || null,
           creatorId: testInfo.creatorId || null,
-          isUgc: Boolean(testInfo.isUgc),
+          isUgc: isUgcFlag,
           questions: compactQuestions,
           saved_at: new Date().toISOString(),
           progress: testInfo.progress || null,
         });
       }
 
-      if (isPostgresAvailable()) {
-        try {
-          await pgQuery(`
-            INSERT INTO user_stats (user_id, shelf)
-            VALUES ($1, $2)
-            ON CONFLICT (user_id)
-            DO UPDATE SET shelf = EXCLUDED.shelf
-          `, [uid, JSON.stringify(shelf)]);
-          clearDbError();
-        } catch (pgErr) {
-          logger.error('saveTestToShelf pg error:', { error: pgErr.message });
-          recordDbError(pgErr);
-          return 'error';
+      // BUG-003: Only return 'saved' after durable PostgreSQL commit
+      if (!isPostgresAvailable()) {
+        logger.error('saveTestToShelf aborted: PostgreSQL unavailable', { userId: uid });
+        recordDbError(new Error('PostgreSQL unavailable'));
+        return 'error';
+      }
+
+      try {
+        await pgQuery(`
+          INSERT INTO user_stats (user_id, shelf)
+          VALUES ($1, $2)
+          ON CONFLICT (user_id)
+          DO UPDATE SET shelf = EXCLUDED.shelf
+        `, [uid, JSON.stringify(shelf)]);
+
+        // DB-05: Best-effort dual-write to normalized public.shelf_items table (migration 001)
+        const savedItem = shelf[folderName].find((t) => t && t.shelfItemKey === shelfItemKey);
+        if (savedItem) {
+          try {
+            await pgQuery(`
+              INSERT INTO public.shelf_items (id, user_id, folder_name, item_key, payload, updated_at)
+              VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+              ON CONFLICT (user_id, folder_name, item_key)
+              DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+            `, [
+              savedItem.shelfItemId || crypto.randomUUID(),
+              uid,
+              folderName,
+              shelfItemKey,
+              JSON.stringify(savedItem),
+            ]);
+          } catch (normErr) {
+            if (normErr?.code !== '42P01') {
+              logger.debug('shelf_items dual-write skipped:', { error: normErr.message });
+            }
+          }
         }
+        clearDbError();
+      } catch (pgErr) {
+        logger.error('saveTestToShelf pg error:', { error: pgErr.message });
+        recordDbError(pgErr);
+        return 'error';
       }
 
       stats.shelf = shelf;
@@ -784,6 +975,7 @@ async function saveToShelf(userId, testInfo) {
 module.exports = {
   loadAllOfficialTests,
   saveOfficialTest,
+  saveOfficialTestAutoId,
   getOrCreateSubject,
   getSubjectById,
   getUserSubjects,
@@ -799,6 +991,7 @@ module.exports = {
   getUserShelf,
   updateUserShelf,
   saveTestToShelf,
+  buildShelfItemKey,
   saveToShelf,
   subjectL1Cache,
   userTestL1Cache,

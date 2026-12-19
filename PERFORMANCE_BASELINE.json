@@ -1,0 +1,41 @@
+{
+  "recordedAt": "2026-12-19",
+  "nodeVersion": "v22.23.5",
+  "rustVersion": "1.100.1",
+  "napiAbi": "napi8",
+  "startupMemory": {
+    "rssBytes": 46157824,
+    "heapUsedBytes": 3981376,
+    "externalBytes": 1373441,
+    "arrayBuffersBytes": 10511
+  },
+  "eventLoopDelay": {
+    "p50Ms": 20.25,
+    "p95Ms": 20.28,
+    "p99Ms": 20.41,
+    "note": "Measured via node:perf_hooks monitorEventLoopDelay({ resolution: 20 }) on idle process"
+  },
+  "timetableIndexing": {
+    "classesCount": 1398,
+    "jsIndexMs": 193.8,
+    "rustFileIndexMs": 346.9,
+    "rustGzipBufferIndexMs": 331.1,
+    "batchSha256Hash1398GroupsMs": 152.2
+  },
+  "rustRenderer": {
+    "dimensions": "2250x1378",
+    "darkMs": 31.7,
+    "darkSizeKb": 592.1,
+    "lightMs": 23.2,
+    "lightSizeKb": 600.1,
+    "vibrantMs": 22.5,
+    "vibrantSizeKb": 586.6,
+    "stress50x": {
+      "avgMs": 25.34,
+      "maxMs": 32.14,
+      "rssBeforeMb": 86.8,
+      "rssAfterMb": 85.6,
+      "rssDeltaMb": -1.2
+    }
+  }
+}

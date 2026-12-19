@@ -185,7 +185,8 @@ console.log('  ✅ [PASS] BUG-09: Shelf UGC attributes retention verified.\n');
 console.log('10. Testing BUG-10: Preparing session cancel button & auto-clear on new test');
 const quizGameSrc = fs.readFileSync(path.join(__dirname, '../src/handlers/quizGame.js'), 'utf8');
 assert(
-  quizGameSrc.includes('{ text: "❌ Bekor qilish", callback_data: "force_finish" }'),
+  quizGameSrc.includes('{ text: "❌ Bekor qilish", callback_data: "force_finish" }') ||
+  quizGameSrc.includes('force_finish:${attemptId}'),
   'initAndStartTest must include a cancel button (force_finish)'
 );
 const startHandlerSrc = fs.readFileSync(path.join(__dirname, '../src/handlers/startHandler.js'), 'utf8');
@@ -297,12 +298,12 @@ console.log('  ✅ [PASS] BUG-15: Kahoot socket security, player disconnection, 
 // -------------------------------------------------------------
 console.log('16. Testing BUG-16: Session middleware _lastSyncedSessionStr merger');
 assert(
-  utilsSrc.includes('ctx._lastSyncedSessionStr = serialized'),
+  utilsSrc.includes('ctx._lastSyncedSessionStr = serialized') || utilsSrc.includes('ctx._lastSyncedSessionStr = JSON.stringify(session)'),
   'updateData must track _lastSyncedSessionStr'
 );
 assert(
-  indexSrc.includes('ctx._lastSyncedSessionStr || originalSessionStr'),
-  'index.js session middleware must use _lastSyncedSessionStr as baseline'
+  indexSrc.includes('ctx._lastSyncedSessionStr || originalSessionStr') || indexSrc.includes('SessionRepository.mutate'),
+  'index.js session middleware must use _lastSyncedSessionStr baseline or SessionRepository.mutate'
 );
 console.log('  ✅ [PASS] BUG-16: Session merger prevents resurrecting deleted keys.\n');
 

@@ -331,7 +331,7 @@ function buildIndexedDatabase(raw, defaultNum) {
             set = new Set();
             occupiedBySlot.set(key, set);
           }
-          for (const rid of roomIds) set.add(rid);
+          for (const rid of roomIds) set.add(String(rid));
         }
       }
     }
@@ -344,7 +344,7 @@ function buildIndexedDatabase(raw, defaultNum) {
       const key = `${d}:${p}`;
       const occupied = occupiedBySlot.get(key);
       const empty = roomEntries
-        .filter(([id]) => !occupied || !occupied.has(id))
+        .filter(([id]) => !occupied || !occupied.has(String(id)))
         .map(([, name]) => name.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
       emptyRoomsMatrix.set(key, empty);
     }
@@ -357,9 +357,8 @@ function buildIndexedDatabase(raw, defaultNum) {
     indexingTimeMs: Date.now() - t0,
   });
 
-  if (global.gc) {
-    try { global.gc(); } catch {}
-  }
+  const ResourceController = require('../../infrastructure/resource-budget/ResourceController');
+  ResourceController.maybeTriggerMemoryPressureGc({ reason: 'timetableIndexer.buildIndexedDatabase' });
 
   return {
     raw: null,
@@ -488,6 +487,13 @@ async function buildIndexedDatabaseAsync(rawOrPath, defaultNum, options = {}) {
     syncCanonicalGroupsFromDatabase(result);
     return result;
   } catch (err) {
+    // PERF-005: Avoid blocking main thread in production when a last-known-good snapshot exists
+    if (process.env.NODE_ENV === 'production' && l1IndexedDatabase && !options.allowSyncFallback) {
+      logger.warn('buildIndexedDatabaseAsync worker failed in production; keeping last-known-good L1 snapshot', {
+        error: err.message,
+      });
+      return l1IndexedDatabase;
+    }
     logger.warn('buildIndexedDatabaseAsync worker failed, falling back to synchronous indexing', {
       error: err.message,
     });
@@ -553,8 +559,26 @@ async function resolveDefaultNum() {
     }
   } catch (err) {
     logger.debug('resolveDefaultNum network probe failed, falling back to cached value', { error: err.message });
+    // SCH-001: Do NOT cache fallback version for 30 minutes on network failure
+    if (!cachedDefaultNum) {
+      cachedDefaultNumTime = 0;
+    }
+  }
+  if (!cachedDefaultNum) {
+    cachedDefaultNumTime = 0;
   }
   return cachedDefaultNum || FALLBACK_DEFAULT_NUM;
+}
+
+// SCH-009: Manual admin upload priority window (default 6h) prevents remote poll from immediately overwriting it
+let manualUploadPriorityUntil = 0;
+
+function setManualUploadOverride(ttlMs = 6 * 60 * 60 * 1000) {
+  manualUploadPriorityUntil = Date.now() + Math.max(0, Number(ttlMs) || 0);
+}
+
+function isManualUploadOverrideActive(now = Date.now()) {
+  return now < manualUploadPriorityUntil;
 }
 
 async function fetchRawTimetable(defaultNum) {
@@ -567,13 +591,16 @@ async function fetchRawTimetableBuffer(defaultNum) {
   return httpPostBuffer('/timetable/server/regulartt.js?__func=regularttGetData', payload, 20000);
 }
 
-async function getOrFetchIndexedData(forceRefresh = false) {
+async function getOrFetchIndexedData(forceRefresh = false, options = {}) {
   const now = Date.now();
 
   if (!forceRefresh && l1IndexedDatabase) {
-    if (now - l1CacheTime >= L1_CACHE_TTL && !isEduPageCircuitOpen()) {
+    if (now - l1CacheTime >= L1_CACHE_TTL && !isEduPageCircuitOpen() && !(isManualUploadOverrideActive(now) && !options?.forceRemote)) {
       revalidateInBackground();
     }
+    return l1IndexedDatabase;
+  }
+  if (isManualUploadOverrideActive(now) && !options?.forceRemote && l1IndexedDatabase) {
     return l1IndexedDatabase;
   }
 
@@ -950,6 +977,8 @@ module.exports = {
   hasClassLessonsOnDay,
   manuallyIngestTimetable,
   getEduPageDiagnosticStatus,
+  setManualUploadOverride,
+  isManualUploadOverrideActive,
   getLastRawTimetableHash: () => lastRawTimetableHash,
   resetRawTimetableHash: () => { lastRawTimetableHash = null; },
 };

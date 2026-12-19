@@ -22,18 +22,42 @@ const activeAiGenUsers = new TTLMap(2 * 60 * 1000, 1000);
 
 const AI_WARNING_TEXT = `\n\n⚠️ <b>Eslatma:</b> <i>Bu javoblar tezkor AI modellarida tayyorlanmoqda va xatolar ehtimolligi bor. Rasmiy imtihonga tayyorlanayotganlar yoki Pro modellar uchun adminga murojaat qiling:</i> @AvazovM`;
 
-// Matn va savollar soni nisbatini tekshirish (1 savol = 8 so'z)
+// Matn va savollar soni nisbatini tekshirish (1 savol = 8 so'z) + AI-08 qat'iy schema
 function validateAiRequest(text, requestedCount) {
-  if (!requestedCount || requestedCount === "auto") return { valid: true };
+  if (
+    requestedCount === undefined ||
+    requestedCount === null ||
+    requestedCount === "" ||
+    requestedCount === "auto"
+  ) {
+    return { valid: true };
+  }
 
-  const count = parseInt(requestedCount, 10);
-  if (!Number.isInteger(count) || count < 1 || count > 50) return { valid: true };
+  const rawCountStr = String(requestedCount).trim();
+  if (!/^\d+$/.test(rawCountStr)) {
+    return {
+      valid: false,
+      reason: "invalid_count",
+      message: "⚠️ Savollar soni noto'g'ri tanlangan (1 dan 50 gacha butun son bo'lishi kerak).",
+    };
+  }
+
+  const count = parseInt(rawCountStr, 10);
+  if (!Number.isInteger(count) || count < 1 || count > 50) {
+    return {
+      valid: false,
+      reason: "invalid_count",
+      message: "⚠️ Savollar soni noto'g'ri tanlangan (1 dan 50 gacha butun son bo'lishi kerak).",
+    };
+  }
+
   const wordCount = String(text || "").trim().split(/\s+/).filter(Boolean).length;
   const minWordsRequired = count * 8;
 
   if (wordCount < minWordsRequired) {
     return {
       valid: false,
+      reason: "text_too_short",
       message: `⚠️ <b>Matn juda qisqa!</b>\n\nSiz ${count} ta savol so'radingiz, lekin matnda atigi ${wordCount} ta so'z bor. Sifatli test chiqishi uchun kamida ${minWordsRequired} ta so'z bo'lishi kerak.\n\nIltimos, uzunroq matn yuboring yoki kamroq savol so'rang.`,
     };
   }
@@ -161,6 +185,7 @@ async function onAiTextInput(ctx) {
   });
   try {
     const aiService = require("../../services/aiService");
+    const wasTruncated = String(text || "").length > (aiService.MAX_AI_INPUT_CHARS || 15000);
     const generatedQuestions = await aiService.generateQuizFromText(
       text,
       data.ai_count,
@@ -168,7 +193,7 @@ async function onAiTextInput(ctx) {
     if (generatedQuestions && generatedQuestions.length > 0) {
       await aiRateLimiter.recordUserUsage(userId).catch(() => {});
     }
-    await processAiResult(ctx, msg.message_id, generatedQuestions);
+    await processAiResult(ctx, msg.message_id, generatedQuestions, { wasTruncated, maxChars: aiService.MAX_AI_INPUT_CHARS || 15000 });
   } catch (e) {
     logger.error("onAiTextInput error:", { userId, error: e.message });
     await processAiResult(ctx, msg.message_id, null);
@@ -199,11 +224,12 @@ async function onAiQuestionsInput(ctx) {
   });
   try {
     const aiService = require("../../services/aiService");
+    const wasTruncated = String(text || "").length > (aiService.MAX_AI_INPUT_CHARS || 15000);
     const generatedQuestions = await aiService.generateOptionsForQuestions(text);
     if (generatedQuestions && generatedQuestions.length > 0) {
       await aiRateLimiter.recordUserUsage(userId).catch(() => {});
     }
-    await processAiResult(ctx, msg.message_id, generatedQuestions);
+    await processAiResult(ctx, msg.message_id, generatedQuestions, { wasTruncated, maxChars: aiService.MAX_AI_INPUT_CHARS || 15000 });
   } catch (e) {
     logger.error("onAiQuestionsInput error:", { userId, error: e.message });
     await processAiResult(ctx, msg.message_id, null);
@@ -274,7 +300,7 @@ async function onAiImageInput(ctx) {
   }
 }
 
-async function processAiResult(ctx, msgId, generatedQuestions) {
+async function processAiResult(ctx, msgId, generatedQuestions, meta = {}) {
   if (!generatedQuestions || !generatedQuestions.length) {
     return ctx.telegram.editMessageText(
       ctx.chat.id,
@@ -301,12 +327,15 @@ async function processAiResult(ctx, msgId, generatedQuestions) {
   const finishText = data.is_editing
     ? "🔙 Tahrirlash paneliga (Yakunlash)"
     : "🔙 Asosiy Panelga (Yakunlash)";
+  const truncWarn = meta?.wasTruncated
+    ? `\n\n⚠️ <i>Matn ${meta.maxChars || 15000} belgidan uzun bo'lgani uchun faqat dastlabki qismi tahlil qilindi.</i>`
+    : "";
 
   await ctx.telegram.editMessageText(
     ctx.chat.id,
     msgId,
     undefined,
-    `✅ <b>Savollar qo'shildi!</b>\n📊 Jami: <b>${questions.length} ta</b>\n\n<i>Yana yuborishingiz yoki yakunlash uchun Ortga qaytishingiz mumkin.</i>`,
+    `✅ <b>Savollar qo'shildi!</b>\n📊 Jami: <b>${questions.length} ta</b>${truncWarn}\n\n<i>Yana yuborishingiz yoki yakunlash uchun Ortga qaytishingiz mumkin.</i>`,
     {
       parse_mode: "HTML",
       ...Markup.inlineKeyboard([

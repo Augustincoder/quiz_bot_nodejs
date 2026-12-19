@@ -19,6 +19,7 @@ const {
   UZ_DAY_NAMES,
   getBuiltInHolidaysForYear,
 } = require('../data/uzbekistanHolidays');
+const { evaluateAcademicDayStatus } = require('../domain/schedule/AcademicCalendar');
 
 const REDIS_KEY_CUSTOM_HOLIDAYS = 'holidays:custom_entries';
 const LOCAL_JSON_PATH = path.join(__dirname, '../../data/custom_holidays.json');
@@ -458,14 +459,19 @@ function evaluateDateStatus(isoDate, customEntries = []) {
     };
   }
 
-  // 6. Active admin observance or built-in observance (working/study day)
+  // 6. Active admin observance or built-in observance
+  // SCH-008: If an observance lands on Sunday, keep it as a day off via AcademicCalendar
   const adminObservance = activeCustoms.find((e) => e.type === 'observance');
   if (adminObservance || (builtIn && builtIn.type === 'observance')) {
     const obsEntry = adminObservance || builtIn;
+    const academicStatus = evaluateAcademicDayStatus(cleanIso, {
+      isDayOff: false,
+      isWorkdayOverride: false,
+    });
     return {
       dateIso: cleanIso,
       dayOfWeek,
-      isDayOff: false,
+      isDayOff: academicStatus.isDayOff,
       isHoliday: false,
       isOverriddenWorkday: false,
       isSunday,

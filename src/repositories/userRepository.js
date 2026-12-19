@@ -23,6 +23,15 @@ const STATS_FETCH_STATUS = Object.freeze({
   UNAVAILABLE: 'Unavailable',
 });
 
+const STATS_PERSIST_OUTCOME = Object.freeze({
+  COMMITTED: 'COMMITTED',
+  PENDING: 'PENDING',
+  FAILED: 'FAILED',
+  DUPLICATE: 'DUPLICATE',
+});
+
+const STATS_OUTBOX_KEY = 'stats:retry_outbox';
+
 // Bounded in-memory caches (24-hour TTL, max 5,000 users)
 const localUserClasses = new TTLMap(24 * 60 * 60 * 1000, 5000);
 const localUserThemes = new TTLMap(24 * 60 * 60 * 1000, 5000);
@@ -117,22 +126,29 @@ async function getUserStatsResult(userId) {
   const uid = String(userId);
   const cacheKey = `cache:user_stats:${uid}`;
   try {
-    const cached = await redis.get(cacheKey);
-    if (cached) {
-      const parsed = JSON.parse(cached);
-      if (parsed && !parsed._unavailable && !parsed._fetchFailed) {
-        return {
-          status: STATS_FETCH_STATUS.SUCCESS,
-          data: {
-            ...parsed,
-            history: Array.isArray(parsed.history) ? parsed.history : [],
-            shelf: parsed.shelf || {},
-            _status: STATS_FETCH_STATUS.SUCCESS,
-            _notFound: false,
-            _unavailable: false,
-            _fetchFailed: false,
-          },
-        };
+    // DB-11: Isolate Redis read error so PostgreSQL fallback always runs
+    if (redis && typeof redis.get === 'function') {
+      try {
+        const cached = await redis.get(cacheKey);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (parsed && !parsed._unavailable && !parsed._fetchFailed) {
+            return {
+              status: STATS_FETCH_STATUS.SUCCESS,
+              data: {
+                ...parsed,
+                history: Array.isArray(parsed.history) ? parsed.history : [],
+                shelf: parsed.shelf || {},
+                _status: STATS_FETCH_STATUS.SUCCESS,
+                _notFound: false,
+                _unavailable: false,
+                _fetchFailed: false,
+              },
+            };
+          }
+        }
+      } catch (redisErr) {
+        logger.warn('getUserStats Redis read failed, falling back to PG', { userId: uid, error: redisErr.message });
       }
     }
 
@@ -150,7 +166,9 @@ async function getUserStatsResult(userId) {
           }
           if (!Array.isArray(data.history)) data.history = [];
           if (!data.shelf) data.shelf = {};
-          await redis.set(cacheKey, JSON.stringify(data), 'EX', 86400).catch(() => {});
+          if (redis && typeof redis.set === 'function') {
+            await redis.set(cacheKey, JSON.stringify(data), 'EX', 86400).catch(() => {});
+          }
           return {
             status: STATS_FETCH_STATUS.SUCCESS,
             data: {
@@ -220,10 +238,26 @@ async function getUsersStatsSummaryByIds(userIds) {
   if (missingIds.length > 0) {
     if (isPostgresAvailable()) {
       try {
-        const res = await pgQuery(
-          'SELECT user_id, tests_completed, total_correct, total_wrong, history FROM user_stats WHERE user_id = ANY($1)',
-          [missingIds]
-        );
+        // DB-12: Fetch only latest history entry for summary views to minimize RAM & wire payload
+        let res;
+        try {
+          res = await pgQuery(
+            `SELECT user_id, tests_completed, total_correct, total_wrong,
+               CASE
+                 WHEN history IS NOT NULL AND history::text != '' AND history::text != 'null'
+                      AND jsonb_typeof(history::jsonb) = 'array' AND jsonb_array_length(history::jsonb) > 0
+                 THEN jsonb_build_array(history::jsonb->0)
+                 ELSE '[]'::jsonb
+               END AS history
+             FROM user_stats WHERE user_id = ANY($1)`,
+            [missingIds]
+          );
+        } catch {
+          res = await pgQuery(
+            'SELECT user_id, tests_completed, total_correct, total_wrong, history FROM user_stats WHERE user_id = ANY($1)',
+            [missingIds]
+          );
+        }
         clearDbError();
         for (const row of res.rows) {
           let history = row.history;
@@ -294,6 +328,9 @@ async function updateUserStats(userId, correct, wrong, subjectKey, testId, mista
       date: new Date().toISOString().slice(0, 16).replace('T', ' '),
       timestamp: Date.now(),
       subject: subjectKey,
+      subjectKey: options.subjectKey ?? (typeof subjectKey === 'string' ? subjectKey : null),
+      subjectId: options.subjectId ?? null,
+      sourceType: options.sourceType || null,
       test_id: testId,
       correct: incCorrect,
       wrong: incWrong,
@@ -366,7 +403,14 @@ async function updateUserStats(userId, correct, wrong, subjectKey, testId, mista
           clearDbError();
 
           if (txResult?.duplicate) {
-            return { updated: false, duplicate: true, status: STATS_FETCH_STATUS.SUCCESS };
+            return {
+              updated: false,
+              persisted: true,
+              duplicate: true,
+              outcome: STATS_PERSIST_OUTCOME.DUPLICATE,
+              eventId,
+              status: STATS_FETCH_STATUS.SUCCESS,
+            };
           }
           if (txResult?.row) {
             const row = txResult.row;
@@ -385,28 +429,80 @@ async function updateUserStats(userId, correct, wrong, subjectKey, testId, mista
           }
         } catch (pgErr) {
           logger.error('updateUserStats pg error:', { userId: uid, error: pgErr.message });
-          // Invalidate cache if PG failed after Redis read so DB remains source of truth
-          await redis.del(`cache:user_stats:${uid}`).catch(() => {});
+          recordDbError(pgErr);
+          if (redis && typeof redis.del === 'function') {
+            await redis.del(`cache:user_stats:${uid}`).catch(() => {});
+          }
         }
       }
 
+      // BUG-002: NEVER return SUCCESS from a Redis-only ephemeral write!
       if (!updatedCleanStats) {
-        stats.tests_completed = (stats.tests_completed || 0) + 1;
-        stats.total_correct = (stats.total_correct || 0) + incCorrect;
-        stats.total_wrong = (stats.total_wrong || 0) + incWrong;
-        if (!Array.isArray(stats.history)) stats.history = [];
-        stats.history.unshift(entry);
-        stats.history = stats.history.slice(0, 15);
-        updatedCleanStats = stripInternalStatsFlags({ ...stats, user_id: uid });
+        if (redis && typeof redis.del === 'function') {
+          await redis.del(`cache:user_stats:${uid}`).catch(() => {});
+        }
+        const canQueueOutbox = redis && !redis.isDummy && typeof redis.rpush === 'function';
+        if (canQueueOutbox) {
+          try {
+            await redis.rpush(
+              STATS_OUTBOX_KEY,
+              JSON.stringify({
+                eventId,
+                userId: uid,
+                correct: incCorrect,
+                wrong: incWrong,
+                subjectKey,
+                testId,
+                mistakes,
+                options: { ...options, eventId },
+                enqueuedAt: Date.now(),
+              })
+            );
+            return {
+              updated: false,
+              persisted: false,
+              outcome: STATS_PERSIST_OUTCOME.PENDING,
+              eventId,
+              status: 'Pending',
+            };
+          } catch (queueErr) {
+            logger.error('updateUserStats outbox enqueue failed:', { userId: uid, error: queueErr.message });
+          }
+        }
+        return {
+          updated: false,
+          persisted: false,
+          outcome: STATS_PERSIST_OUTCOME.FAILED,
+          eventId,
+          status: 'Failed',
+        };
       }
 
-      await redis.set(`cache:user_stats:${uid}`, JSON.stringify(updatedCleanStats), 'EX', 300).catch(() => {});
-      if (incCorrect > 0) {
-        await redis.del('cache:leaderboard:top10').catch(() => {});
+      if (redis && typeof redis.set === 'function') {
+        await redis.set(`cache:user_stats:${uid}`, JSON.stringify(updatedCleanStats), 'EX', 300).catch(() => {});
       }
-      return { updated: true, eventId, status: STATS_FETCH_STATUS.SUCCESS };
+      if (redis && typeof redis.del === 'function') {
+        await redis.del(`cache:user_stats_summary:${uid}`).catch(() => {});
+        if (incCorrect > 0) {
+          await redis.del('cache:leaderboard:top10').catch(() => {});
+        }
+      }
+      return {
+        updated: true,
+        persisted: true,
+        outcome: STATS_PERSIST_OUTCOME.COMMITTED,
+        eventId,
+        status: STATS_FETCH_STATUS.SUCCESS,
+      };
     } catch (e) {
       logger.error('Stats saqlashda xato:', { userId: uid, error: e.message });
+      return {
+        updated: false,
+        persisted: false,
+        outcome: STATS_PERSIST_OUTCOME.FAILED,
+        eventId,
+        status: 'Failed',
+      };
     }
   })();
 
@@ -418,6 +514,49 @@ async function updateUserStats(userId, correct, wrong, subjectKey, testId, mista
       userStatsQueues.delete(uid);
     }
   }
+}
+
+async function flushPendingStatsOutbox(limit = 50) {
+  if (!isPostgresAvailable() || !redis || redis.isDummy || typeof redis.lpop !== 'function') {
+    return { flushed: 0, requeued: 0 };
+  }
+  let flushed = 0;
+  let requeued = 0;
+  const maxItems = Math.max(1, Math.min(200, Number(limit) || 50));
+  for (let i = 0; i < maxItems; i++) {
+    let raw;
+    try {
+      raw = await redis.lpop(STATS_OUTBOX_KEY);
+    } catch {
+      break;
+    }
+    if (!raw) break;
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    const res = await updateUserStats(
+      payload.userId,
+      payload.correct,
+      payload.wrong,
+      payload.subjectKey,
+      payload.testId,
+      payload.mistakes,
+      { ...(payload.options || {}), eventId: payload.eventId }
+    );
+    if (res?.outcome === STATS_PERSIST_OUTCOME.COMMITTED || res?.outcome === STATS_PERSIST_OUTCOME.DUPLICATE) {
+      flushed++;
+    } else {
+      requeued++;
+      if (typeof redis.rpush === 'function') {
+        await redis.rpush(STATS_OUTBOX_KEY, raw).catch(() => {});
+      }
+      break;
+    }
+  }
+  return { flushed, requeued };
 }
 
 function nextHistoryFallback(entry, stats) {
@@ -490,12 +629,29 @@ async function getAllUserStats(options = {}) {
 
   if (isPostgresAvailable()) {
     try {
-      const limitVal = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : null;
+      // DB-13: Cursor pagination + bounded default limit (500, max 2000) unless explicitly opted out
+      const allowUnbounded = options.allowUnbounded === true;
+      const limitVal = allowUnbounded
+        ? null
+        : Math.min(2000, Math.max(1, Number.isInteger(options.limit) && options.limit > 0 ? options.limit : 500));
       const offsetVal = Number.isInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
-      const sql = limitVal
-        ? `SELECT ${selectFields} FROM user_stats ORDER BY user_id ASC LIMIT $1 OFFSET $2`
-        : `SELECT ${selectFields} FROM user_stats`;
-      const params = limitVal ? [limitVal, offsetVal] : [];
+      const afterUserId = options.afterUserId != null ? String(options.afterUserId) : null;
+
+      let sql = `SELECT ${selectFields} FROM user_stats`;
+      const params = [];
+      if (afterUserId) {
+        params.push(afterUserId);
+        sql += ` WHERE user_id > $${params.length}`;
+      }
+      sql += ' ORDER BY user_id ASC';
+      if (limitVal) {
+        params.push(limitVal);
+        sql += ` LIMIT $${params.length}`;
+        if (!afterUserId && offsetVal > 0) {
+          params.push(offsetVal);
+          sql += ` OFFSET $${params.length}`;
+        }
+      }
       const res = await pgQuery(sql, params);
       clearDbError();
       return res.rows;
@@ -568,6 +724,18 @@ async function getAggregatedAdminStats() {
 
       let bySubject = null;
       let todayTestsCount = 0;
+      let gotTodayFromEvents = false;
+      // DB-17: Prefer authoritative user_test_events count over capped 15-item history array
+      try {
+        const evtRes = await pgQuery(
+          'SELECT COUNT(*) AS today_cnt FROM public.user_test_events WHERE created_at >= to_timestamp($1 / 1000.0)',
+          [todayStart]
+        );
+        if (evtRes.rows && evtRes.rows[0]) {
+          todayTestsCount = parseInt(evtRes.rows[0].today_cnt || 0, 10);
+          gotTodayFromEvents = true;
+        }
+      } catch {}
       try {
         const subjSql = `
           SELECT 
@@ -588,15 +756,17 @@ async function getAggregatedAdminStats() {
         `;
         const subjRes = await pgQuery(subjSql, [todayStart]);
         bySubject = {};
+        let historyTodaySum = 0;
         for (const r of subjRes.rows) {
           const s = r.subject;
-          todayTestsCount += parseInt(r.today_cnt || 0, 10);
+          historyTodaySum += parseInt(r.today_cnt || 0, 10);
           bySubject[s] = {
             count: parseInt(r.cnt || 0, 10),
             correct: parseInt(r.corr || 0, 10),
             wrong: parseInt(r.wrng || 0, 10),
           };
         }
+        if (!gotTodayFromEvents) todayTestsCount = historyTodaySum;
       } catch (subjErr) {
         logger.debug('bySubject SQL aggregation fallback:', { error: subjErr.message });
       }
@@ -942,9 +1112,39 @@ async function updateUserClass(telegramId, className) {
   const uid = String(telegramId);
   const edupageService = require('../services/edupageService');
   const canonical = className ? (edupageService.getCanonicalGroupName(className) || className.trim()) : null;
-  localUserClasses.set(uid, canonical);
 
-  if (redis) {
+  // DB-07 & DB-08: DB-first write inside a single transaction; return false on failure without mutating cache
+  if (!isPostgresAvailable()) {
+    logger.warn('updateUserClass aborted: PostgreSQL unavailable', { userId: uid });
+    return false;
+  }
+
+  try {
+    await withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO users (telegram_id, full_name, class_name)
+         VALUES ($2, 'Foydalanuvchi', $1)
+         ON CONFLICT (telegram_id) DO UPDATE SET class_name = EXCLUDED.class_name
+         RETURNING telegram_id`,
+        [canonical, uid]
+      );
+      const tidNum = parseInt(uid, 10);
+      if (!isNaN(tidNum)) {
+        await client.query(
+          'UPDATE user_schedule_settings SET group_name = $1 WHERE telegram_id = $2',
+          [canonical, tidNum]
+        );
+      }
+    });
+    clearDbError();
+  } catch (pgErr) {
+    logger.error('updateUserClass pg transaction error:', { userId: uid, error: pgErr.message });
+    recordDbError(pgErr);
+    return false;
+  }
+
+  localUserClasses.set(uid, canonical);
+  if (redis && typeof redis.set === 'function') {
     try {
       if (canonical) {
         await redis.set(`user_class:${uid}`, canonical, 'EX', 86400 * 30);
@@ -952,20 +1152,7 @@ async function updateUserClass(telegramId, className) {
         await redis.del(`user_class:${uid}`);
       }
     } catch (e) {
-      logger.debug('Redis updateUserClass write skipped', { error: e.message });
-    }
-  }
-
-  if (isPostgresAvailable()) {
-    try {
-      await pgQuery('UPDATE users SET class_name = $1 WHERE telegram_id = $2', [canonical, uid]);
-      const tidNum = parseInt(uid, 10);
-      if (!isNaN(tidNum)) {
-        await pgQuery('UPDATE user_schedule_settings SET group_name = $1 WHERE telegram_id = $2', [canonical, tidNum]);
-      }
-      clearDbError();
-    } catch (pgErr) {
-      logger.error('updateUserClass pg error:', { error: pgErr.message });
+      logger.debug('Redis updateUserClass cache sync skipped', { error: e.message });
     }
   }
 
@@ -1324,6 +1511,8 @@ async function setUserNotificationPreference(userId, preference) {
 
 module.exports = {
   STATS_FETCH_STATUS,
+  STATS_PERSIST_OUTCOME,
+  flushPendingStatsOutbox,
   getUserStatsResult,
   getUserStats,
   getUsersStatsSummaryByIds,

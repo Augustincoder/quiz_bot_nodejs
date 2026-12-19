@@ -1,7 +1,9 @@
 "use strict";
 
+const crypto = require("crypto");
 const { Markup } = require("telegraf");
 const dbService = require("../../services/dbService");
+const SessionRepository = require("../../infrastructure/redis/SessionRepository");
 const {
   States,
   setState,
@@ -16,6 +18,16 @@ const {
 
 // In-memory queue to debounce and coalesce multi-chunk pastes (>4096 chars split by Telegram)
 const userTextChunks = new Map();
+
+function clearUserTextChunks(userId) {
+  if (!userId) return;
+  const entry = userTextChunks.get(userId) || userTextChunks.get(String(userId));
+  if (entry?.timer) {
+    clearTimeout(entry.timer);
+  }
+  userTextChunks.delete(userId);
+  userTextChunks.delete(String(userId));
+}
 
 async function showEditDashboard(ctx) {
   await updateData(ctx, {
@@ -67,6 +79,7 @@ async function cbEditTest(ctx) {
   }
 
   await updateData(ctx, {
+    draftId: crypto.randomBytes(4).toString("hex"),
     editing_test_id: testId,
     subject: testData.subject,
     subject_id: testData.subject_id || null,
@@ -127,12 +140,6 @@ async function processBatchedTextQuestions(ctx, fullText) {
     const format_added = (data.format_added || 0) + newQs.length;
     await updateData(ctx, { questions, format_added });
 
-    const redisConnection = require("../../services/redisService");
-    const uid = ctx.from?.id || ctx.chat?.id;
-    if (uid && ctx.session) {
-      await redisConnection.set(`tg_session:${uid}`, JSON.stringify(ctx.session), "EX", 86400).catch(() => {});
-    }
-
     const buttons = [
       [
         Markup.button.callback(
@@ -164,12 +171,6 @@ async function processBatchedTextQuestions(ctx, fullText) {
       },
     );
   } else if (newInvalids.length > 0) {
-    const redisConnection = require("../../services/redisService");
-    const uid = ctx.from?.id || ctx.chat?.id;
-    if (uid && ctx.session) {
-      await redisConnection.set(`tg_session:${uid}`, JSON.stringify(ctx.session), "EX", 86400).catch(() => {});
-    }
-
     await ctx.reply(
       `⚠️ <b>${newInvalids.length} ta savolda format xatosi aniqlandi!</b>\nSavollar saqlanmadi (masalan, to'g'ri javob oldida # belgisi yo'q yoki variantlar yetarli emas).`,
       {
@@ -282,7 +283,15 @@ async function onQuestionMessage(ctx) {
 
     let chunkState = userTextChunks.get(userId);
     if (!chunkState) {
-      chunkState = { text: '', timer: null, ctx, lastMsgLen: 0 };
+      chunkState = {
+        userId,
+        chatId: ctx.chat?.id,
+        draftId: data.draftId || null,
+        text: '',
+        timer: null,
+        ctx,
+        lastMsgLen: 0,
+      };
       userTextChunks.set(userId, chunkState);
     }
     const msgLen = ctx.message?.text ? ctx.message.text.length : 0;
@@ -295,10 +304,19 @@ async function onQuestionMessage(ctx) {
 
     if (chunkState.timer) clearTimeout(chunkState.timer);
 
+    const expectedDraftId = chunkState.draftId;
+    const capturedText = chunkState.text;
+    const capturedCtx = chunkState.ctx;
     chunkState.timer = setTimeout(async () => {
       userTextChunks.delete(userId);
-      await processBatchedTextQuestions(chunkState.ctx, chunkState.text);
+      // CON-004: Re-read current session and discard if user navigated away or started a new draft
+      const latest = await SessionRepository.get(userId).catch(() => null);
+      if (latest && (latest.state !== States.CREATE_QUESTIONS || (expectedDraftId && latest.data?.draftId && latest.data.draftId !== expectedDraftId))) {
+        return;
+      }
+      await processBatchedTextQuestions(capturedCtx, capturedText);
     }, 400);
+    if (chunkState.timer.unref) chunkState.timer.unref();
     return;
   } else if (fmt === "quiz") {
     const poll = ctx.message.poll;
@@ -348,7 +366,9 @@ async function cbPreviewGrid(ctx, targetPage = null) {
     editing_question_index: undefined,
     fixing_error_index: undefined,
   });
-  const page = targetPage !== null
+  // BUG-012: Telegraf passes `next` function as 2nd arg; only accept non-negative integer
+  const hasExplicitPage = typeof targetPage === "number" && Number.isInteger(targetPage) && targetPage >= 0;
+  const page = hasExplicitPage
     ? targetPage
     : (parseInt(parseSuffix(ctx.callbackQuery?.data, "preview_grid_"), 10) || 0);
   const data = await getData(ctx);
@@ -527,6 +547,7 @@ module.exports = {
   cbBackToEditDash,
   cbEditAddQ,
   userTextChunks,
+  clearUserTextChunks,
   processBatchedTextQuestions,
   onQuestionMessage,
   cbPreviewGrid,

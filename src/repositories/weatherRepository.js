@@ -220,65 +220,74 @@ async function upsertUserWeatherSettings(telegramId, patch = {}) {
   const existing = await getUserWeatherSettings(uid);
   const merged = normalizeWeatherPrefs(uid, { ...existing, ...patch });
 
+  if (_memoryOnlyMode) {
+    weatherPrefsCache.set(String(uid), merged);
+    if (_allPrefsMap instanceof Map) {
+      _allPrefsMap.set(uid, merged);
+    }
+    return merged;
+  }
+
+  // DB-10: DB-first write — never update L1/Redis caches if PostgreSQL commit fails
+  const pg = getPg();
+  if (!pg || typeof pg.isPostgresAvailable !== 'function' || !pg.isPostgresAvailable()) {
+    logger.warn('weatherRepository.upsert aborted: PostgreSQL unavailable', { userId: uid });
+    return false;
+  }
+
+  try {
+    await pg.query(
+      `
+      INSERT INTO public.user_weather_settings (
+        telegram_id, weather_enabled, pre_class_enabled, pre_class_mode,
+        pre_class_offset_min, custom_morning_time, custom_afternoon_time,
+        pre_dismissal_enabled, pre_dismissal_offset_min, pre_dismissal_mode,
+        temp_drop_threshold_c, severe_alerts_enabled, clothing_tips_enabled, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW())
+      ON CONFLICT (telegram_id) DO UPDATE SET
+        weather_enabled = EXCLUDED.weather_enabled,
+        pre_class_enabled = EXCLUDED.pre_class_enabled,
+        pre_class_mode = EXCLUDED.pre_class_mode,
+        pre_class_offset_min = EXCLUDED.pre_class_offset_min,
+        custom_morning_time = EXCLUDED.custom_morning_time,
+        custom_afternoon_time = EXCLUDED.custom_afternoon_time,
+        pre_dismissal_enabled = EXCLUDED.pre_dismissal_enabled,
+        pre_dismissal_offset_min = EXCLUDED.pre_dismissal_offset_min,
+        pre_dismissal_mode = EXCLUDED.pre_dismissal_mode,
+        temp_drop_threshold_c = EXCLUDED.temp_drop_threshold_c,
+        severe_alerts_enabled = EXCLUDED.severe_alerts_enabled,
+        clothing_tips_enabled = EXCLUDED.clothing_tips_enabled,
+        updated_at = NOW()
+      `,
+      [
+        merged.telegram_id,
+        merged.weather_enabled,
+        merged.pre_class_enabled,
+        merged.pre_class_mode,
+        merged.pre_class_offset_min,
+        merged.custom_morning_time,
+        merged.custom_afternoon_time,
+        merged.pre_dismissal_enabled,
+        merged.pre_dismissal_offset_min,
+        merged.pre_dismissal_mode,
+        merged.temp_drop_threshold_c,
+        merged.severe_alerts_enabled,
+        merged.clothing_tips_enabled,
+      ]
+    );
+  } catch (pgErr) {
+    logger.error('weatherRepository.upsert PG error:', { error: pgErr.message });
+    return false;
+  }
+
   weatherPrefsCache.set(String(uid), merged);
   if (_allPrefsMap instanceof Map) {
     _allPrefsMap.set(uid, merged);
   }
 
-  if (_memoryOnlyMode) {
-    return merged;
-  }
-
   const redis = getRedisClient();
   if (redis && typeof redis.set === 'function') {
     redis.set(`weather:prefs:${uid}`, JSON.stringify(merged), 'EX', REDIS_PREFS_TTL_SEC).catch(() => {});
-  }
-
-  const pg = getPg();
-  if (pg && typeof pg.isPostgresAvailable === 'function' && pg.isPostgresAvailable()) {
-    try {
-      await pg.query(
-        `
-        INSERT INTO public.user_weather_settings (
-          telegram_id, weather_enabled, pre_class_enabled, pre_class_mode,
-          pre_class_offset_min, custom_morning_time, custom_afternoon_time,
-          pre_dismissal_enabled, pre_dismissal_offset_min, pre_dismissal_mode,
-          temp_drop_threshold_c, severe_alerts_enabled, clothing_tips_enabled, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW())
-        ON CONFLICT (telegram_id) DO UPDATE SET
-          weather_enabled = EXCLUDED.weather_enabled,
-          pre_class_enabled = EXCLUDED.pre_class_enabled,
-          pre_class_mode = EXCLUDED.pre_class_mode,
-          pre_class_offset_min = EXCLUDED.pre_class_offset_min,
-          custom_morning_time = EXCLUDED.custom_morning_time,
-          custom_afternoon_time = EXCLUDED.custom_afternoon_time,
-          pre_dismissal_enabled = EXCLUDED.pre_dismissal_enabled,
-          pre_dismissal_offset_min = EXCLUDED.pre_dismissal_offset_min,
-          pre_dismissal_mode = EXCLUDED.pre_dismissal_mode,
-          temp_drop_threshold_c = EXCLUDED.temp_drop_threshold_c,
-          severe_alerts_enabled = EXCLUDED.severe_alerts_enabled,
-          clothing_tips_enabled = EXCLUDED.clothing_tips_enabled,
-          updated_at = NOW()
-        `,
-        [
-          merged.telegram_id,
-          merged.weather_enabled,
-          merged.pre_class_enabled,
-          merged.pre_class_mode,
-          merged.pre_class_offset_min,
-          merged.custom_morning_time,
-          merged.custom_afternoon_time,
-          merged.pre_dismissal_enabled,
-          merged.pre_dismissal_offset_min,
-          merged.pre_dismissal_mode,
-          merged.temp_drop_threshold_c,
-          merged.severe_alerts_enabled,
-          merged.clothing_tips_enabled,
-        ]
-      );
-    } catch (pgErr) {
-      logger.warn('weatherRepository.upsert PG fallback', { error: pgErr.message });
-    }
   }
 
   return merged;

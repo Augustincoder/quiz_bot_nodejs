@@ -158,6 +158,50 @@ async function upsertTimetableCache({ groupName, groupNormalized, theme, fileId,
     existing.schedule_hash === row.schedule_hash &&
     (existing.channel_message_id === row.channel_message_id || (!row.channel_message_id && existing.channel_message_id));
 
+  if (isNoOp) {
+    return true;
+  }
+
+  // DB-09: Write to PostgreSQL FIRST with atomic ON CONFLICT upsert before updating caches
+  if (isPostgresAvailable()) {
+    try {
+      try {
+        await pgQuery(`
+          INSERT INTO timetable_cache (group_name, group_normalized, theme, file_id, channel_message_id, schedule_hash, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, NOW())
+          ON CONFLICT (group_normalized, theme)
+          DO UPDATE SET
+            group_name = EXCLUDED.group_name,
+            file_id = EXCLUDED.file_id,
+            channel_message_id = EXCLUDED.channel_message_id,
+            schedule_hash = EXCLUDED.schedule_hash,
+            updated_at = NOW()
+        `, [row.group_name, row.group_normalized, row.theme, row.file_id, row.channel_message_id, row.schedule_hash]);
+      } catch (conflictErr) {
+        if (conflictErr && conflictErr.code === '42P10') {
+          // Legacy DB without unique constraint on (group_normalized, theme)
+          const updateRes = await pgQuery(`
+            UPDATE timetable_cache
+            SET group_name = $1, file_id = $4, channel_message_id = $5, schedule_hash = $6, updated_at = NOW()
+            WHERE group_normalized = $2 AND theme = $3
+          `, [row.group_name, row.group_normalized, row.theme, row.file_id, row.channel_message_id, row.schedule_hash]);
+          if (updateRes.rowCount === 0) {
+            await pgQuery(`
+              INSERT INTO timetable_cache (group_name, group_normalized, theme, file_id, channel_message_id, schedule_hash, updated_at)
+              VALUES ($1, $2, $3, $4, $5, $6, NOW())
+            `, [row.group_name, row.group_normalized, row.theme, row.file_id, row.channel_message_id, row.schedule_hash]);
+          }
+        } else {
+          throw conflictErr;
+        }
+      }
+      clearDbError();
+    } catch (pgErr) {
+      logger.error('upsertTimetableCache pg error:', { error: pgErr.message, group: norm, theme: validTheme });
+      return false;
+    }
+  }
+
   fallbackTimetableCache.set(cacheKey, {
     ...existing,
     ...row,
@@ -169,32 +213,6 @@ async function upsertTimetableCache({ groupName, groupNormalized, theme, fileId,
       await redis.set(cacheKey, JSON.stringify(row), 'EX', 86400 * 7);
     } catch (e) {
       logger.debug('Redis upsertTimetableCache error', { error: e.message });
-    }
-  }
-
-  if (isNoOp) {
-    return true;
-  }
-
-  if (isPostgresAvailable()) {
-    try {
-      const updateRes = await pgQuery(`
-        UPDATE timetable_cache
-        SET group_name = $1, file_id = $4, channel_message_id = $5, schedule_hash = $6, updated_at = NOW()
-        WHERE group_normalized = $2 AND theme = $3
-      `, [row.group_name, row.group_normalized, row.theme, row.file_id, row.channel_message_id, row.schedule_hash]);
-
-      if (updateRes.rowCount === 0) {
-        await pgQuery(`
-          INSERT INTO timetable_cache (group_name, group_normalized, theme, file_id, channel_message_id, schedule_hash, updated_at)
-          VALUES ($1, $2, $3, $4, $5, $6, NOW())
-        `, [row.group_name, row.group_normalized, row.theme, row.file_id, row.channel_message_id, row.schedule_hash]);
-      }
-      clearDbError();
-      return true;
-    } catch (pgErr) {
-      logger.error('upsertTimetableCache pg error:', { error: pgErr.message, group: norm, theme: validTheme });
-      return false;
     }
   }
 

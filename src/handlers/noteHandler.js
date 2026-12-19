@@ -282,44 +282,72 @@ async function handleNoteCommand(ctx, isGroupShared = false) {
   return renderSubjectSelectionMenu(ctx, limitedSubjects, extracted, false);
 }
 
+const NOTES_PAGE_SIZE = 6;
+
+async function renderMyNotesPage(ctx, requestedPage = 0, isEdit = false) {
+  const userId = ctx.from?.id;
+  if (!userId) return;
+
+  const { UI_LABELS } = require('../config/uiLabels');
+  const prefs = await db.getUserScheduleSettings(userId);
+  const activeNotes = await db.getUserActiveNotes(userId, prefs.group_name);
+
+  if (!activeNotes || activeNotes.length === 0) {
+    const emptyMsg =
+      '📭 <b>Sizda hozircha faol vazifalar yoki eslatmalar yo‘q.</b>\n\n' +
+      'Yangi eslatma yaratish uchun <code>/note vazifa matni</code> yoki dars paytida rasmga olib <code>/note</code> deb yuboring.';
+    if (isEdit && typeof ctx.editMessageText === 'function') {
+      return ctx.editMessageText(emptyMsg, { parse_mode: 'HTML' }).catch(() => {});
+    }
+    return ctx.reply(emptyMsg, { parse_mode: 'HTML' });
+  }
+
+  const totalPages = Math.max(1, Math.ceil(activeNotes.length / NOTES_PAGE_SIZE));
+  const page = Math.max(0, Math.min(totalPages - 1, Number(requestedPage) || 0));
+  const start = page * NOTES_PAGE_SIZE;
+  const pageNotes = activeNotes.slice(start, start + NOTES_PAGE_SIZE);
+
+  const pageInfo = totalPages > 1 ? ` — ${page + 1}/${totalPages}-sahifa` : '';
+  let text = `📋 <b>Sizning faol dars eslatmalaringiz (${activeNotes.length} ta${pageInfo}):</b>\n\n`;
+  const buttons = [];
+
+  pageNotes.forEach((note, idx) => {
+    const displayNum = start + idx + 1;
+    const scopeIcon = note.is_group_shared ? '👥 Guruh' : '👤 Shaxsiy';
+    text += `<b>${displayNum}. ${escapeHtml(note.subject_name)}</b> (${scopeIcon})\n` +
+      `📅 <b>Sana:</b> ${note.target_date} • ${note.target_period}-para\n` +
+      `📝 <b>Topshiriq:</b> <i>${escapeHtml((note.note_text || '').slice(0, 80))}</i>\n\n`;
+
+    buttons.push([
+      { text: `✅ #${displayNum} Bajarildi`, callback_data: safeCallbackData(`nd:${note.id}`) },
+      { text: `⏳ Keyingi darsga surish`, callback_data: safeCallbackData(`nsz:${note.id}`) },
+    ]);
+  });
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (page > 0) navRow.push({ text: UI_LABELS.PREV_PAGE, callback_data: safeCallbackData(`notes_page:${page - 1}`) });
+    navRow.push({ text: `📄 ${page + 1}/${totalPages}`, callback_data: 'noop' });
+    if (page < totalPages - 1) navRow.push({ text: UI_LABELS.NEXT_PAGE, callback_data: safeCallbackData(`notes_page:${page + 1}`) });
+    buttons.push(navRow);
+  }
+
+  const options = {
+    parse_mode: 'HTML',
+    reply_markup: { inline_keyboard: buttons },
+  };
+  if (isEdit && typeof ctx.editMessageText === 'function') {
+    return ctx.editMessageText(truncateText(text, 3900), options).catch(() => {});
+  }
+  return ctx.reply(truncateText(text, 3900), options);
+}
+
 /**
  * Handles /mynotes command to display active pending notes
  */
 async function handleMyNotesCommand(ctx) {
   clearState(ctx);
-  const userId = ctx.from?.id;
-  if (!userId) return;
-
-  const prefs = await db.getUserScheduleSettings(userId);
-  const activeNotes = await db.getUserActiveNotes(userId, prefs.group_name);
-
-  if (!activeNotes || activeNotes.length === 0) {
-    return ctx.reply(
-      '📭 <b>Sizda hozircha faol vazifalar yoki eslatmalar yo‘q.</b>\n\n' +
-      'Yangi eslatma yaratish uchun <code>/note vazifa matni</code> yoki dars paytida rasmga olib <code>/note</code> deb yuboring.',
-      { parse_mode: 'HTML' }
-    );
-  }
-
-  let text = `📋 <b>Sizning faol dars eslatmalaringiz (${activeNotes.length} ta):</b>\n\n`;
-  const buttons = [];
-
-  activeNotes.slice(0, 8).forEach((note, idx) => {
-    const scopeIcon = note.is_group_shared ? '👥 Guruh' : '👤 Shaxsiy';
-    text += `<b>${idx + 1}. ${escapeHtml(note.subject_name)}</b> (${scopeIcon})\n` +
-      `📅 <b>Sana:</b> ${note.target_date} • ${note.target_period}-para\n` +
-      `📝 <b>Topshiriq:</b> <i>${escapeHtml((note.note_text || '').slice(0, 80))}</i>\n\n`;
-
-    buttons.push([
-      { text: `✅ #${idx + 1} Bajarildi`, callback_data: safeCallbackData(`nd:${note.id}`) },
-      { text: `⏳ Keyingi darsga surish`, callback_data: safeCallbackData(`nsz:${note.id}`) },
-    ]);
-  });
-
-  return ctx.reply(truncateText(text, 3900), {
-    parse_mode: 'HTML',
-    reply_markup: { inline_keyboard: buttons },
-  });
+  return renderMyNotesPage(ctx, 0, false);
 }
 
 /**
@@ -329,6 +357,12 @@ async function handleNoteCallback(ctx) {
   const data = ctx.callbackQuery?.data || '';
   const userId = ctx.from?.id;
   if (!userId) return;
+
+  if (data.startsWith('notes_page:')) {
+    const page = parseInt(data.replace('notes_page:', ''), 10) || 0;
+    await ctx.answerCbQuery().catch(() => {});
+    return renderMyNotesPage(ctx, page, true);
+  }
 
   // 1. Mark completed action: nd:<id> or note_done:<id> or note_done_<id>
   if (data.startsWith('nd:') || data.startsWith('note_done:') || data.startsWith('note_done_')) {
@@ -576,6 +610,8 @@ async function handleNoteWizardInput(ctx, next) {
 module.exports = {
   handleNoteCommand,
   handleMyNotesCommand,
+  renderMyNotesPage,
+  NOTES_PAGE_SIZE,
   handleNoteCallback,
   handleNoteWizardInput,
   extractNoteContentFromMessage,

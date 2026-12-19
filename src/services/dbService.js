@@ -59,6 +59,7 @@ module.exports = {
   // Official & UGC Tests
   loadAllOfficialTests: testRepository.loadAllOfficialTests,
   saveOfficialTest: testRepository.saveOfficialTest,
+  saveOfficialTestAutoId: testRepository.saveOfficialTestAutoId,
   getOrCreateSubject: testRepository.getOrCreateSubject,
   getSubjectById: testRepository.getSubjectById,
   getUserSubjects: testRepository.getUserSubjects,
@@ -77,6 +78,8 @@ module.exports = {
 
   // User accounts, stats & rankings
   STATS_FETCH_STATUS: userRepository.STATS_FETCH_STATUS,
+  STATS_PERSIST_OUTCOME: userRepository.STATS_PERSIST_OUTCOME,
+  flushPendingStatsOutbox: userRepository.flushPendingStatsOutbox,
   getUserStatsResult: userRepository.getUserStatsResult,
   getUserStats: userRepository.getUserStats,
   getUsersStatsSummaryByIds: userRepository.getUsersStatsSummaryByIds,

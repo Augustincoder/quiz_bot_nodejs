@@ -1,6 +1,8 @@
 'use strict';
 const winston = require('winston');
 const errorReporter = require('../services/errorReporterService');
+const { createWinstonSanitizeFormat } = require('./logSanitizer');
+const sanitizeLogFormat = createWinstonSanitizeFormat(winston);
 
 class TelegramErrorTransport extends winston.Transport {
   constructor(opts) {
@@ -62,6 +64,7 @@ const logger = winston.createLogger({
   format: winston.format.combine(
     winston.format.timestamp(),
     winston.format.errors({ stack: true }),
+    sanitizeLogFormat(),
     winston.format.json()
   ),
   transports,

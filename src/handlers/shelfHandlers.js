@@ -11,44 +11,82 @@ const {
 } = require("../core/utils");
 const { Markup } = require("telegraf");
 const logger = require("../core/logger");
+const {
+  SHELF_FOLDER_MIN_LEN,
+  SHELF_FOLDER_MAX_LEN,
+  validateShelfFolderName,
+} = require("../validators/testValidators");
+const { UI_LABELS } = require("../config/uiLabels");
+
+const SHELF_PAGE_SIZE = 8;
+
 // ==========================================
 // 1. JAVONGA SAQLASH (SAVE) MANTIQI
 // ==========================================
 // ─── TESTNI JAVONGA SAQLASH (REDIS ORQALI) ────────────────────
-async function cbShelfSaveInit(ctx) {
+async function cbShelfSaveInit(ctx, requestedPage = 0) {
   await ctx.answerCbQuery().catch(() => {});
   const chatId = ctx.chat.id;
 
   try {
-    const rawData = await redisConnection.get(`shelf_pending:${chatId}`);
+    // Q-10: Agar tugma pendingOpId bilan bog'langan bo'lsa, aynan shu testni olamiz
+    const cbData = String(ctx.callbackQuery?.data || "");
+    const opMatch = cbData.match(/^shelf_save_init:([a-zA-Z0-9_-]+)$/);
+    const { updateData, getData } = require("../core/utils");
+    let pendingOpId = opMatch ? opMatch[1] : null;
+    if (!pendingOpId && cbData.startsWith("sh_save_page_") && typeof getData === "function") {
+      const sessData = await getData(ctx).catch(() => ({}));
+      pendingOpId = sessData?.activePendingOpId || null;
+    }
+    const rawData = pendingOpId
+      ? (await redisConnection.get(`shelf_pending:${chatId}:${pendingOpId}`)) || (await redisConnection.get(`shelf_pending:${chatId}`))
+      : await redisConnection.get(`shelf_pending:${chatId}`);
     if (!rawData) {
       return safeEdit(
         ctx, 
         "⚠️ <b>Ma'lumot topilmadi!</b>\n\nBu test allaqachon saqlangan yoki xotira muddati tugagan. Iltimos, yangi test yakunlab qaytadan urinib ko'ring.", 
         { 
           parse_mode: "HTML", 
-          ...Markup.inlineKeyboard([[Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")]]) 
+          ...Markup.inlineKeyboard([[Markup.button.callback(UI_LABELS.MAIN_MENU, "back_to_main")]]) 
         }
       );
+    }
+
+    if (typeof updateData === "function" && opMatch) {
+      await updateData(ctx, { activePendingOpId: pendingOpId || undefined }).catch(() => {});
     }
 
     const data = JSON.parse(rawData);
     const shelf = await dbService.getUserShelf(ctx.from.id).catch(() => ({}));
     const folders = Object.keys(shelf || {});
 
+    const totalPages = Math.max(1, Math.ceil(folders.length / SHELF_PAGE_SIZE));
+    const page = Math.max(0, Math.min(totalPages - 1, Number(requestedPage) || 0));
+    const start = page * SHELF_PAGE_SIZE;
+    const pageFolders = folders.slice(start, start + SHELF_PAGE_SIZE);
+
     const buttons = [];
-    folders.forEach((f, fIdx) => {
+    pageFolders.forEach((f, idx) => {
+      const fIdx = start + idx;
       buttons.push([Markup.button.callback(`📁 ${f} papkasiga`, `sh_save_idx_${fIdx}`)]);
     });
+    if (totalPages > 1) {
+      const navRow = [];
+      if (page > 0) navRow.push(Markup.button.callback(UI_LABELS.PREV_PAGE, `sh_save_page_${page - 1}`));
+      navRow.push(Markup.button.callback(`📄 ${page + 1}/${totalPages}`, "noop"));
+      if (page < totalPages - 1) navRow.push(Markup.button.callback(UI_LABELS.NEXT_PAGE, `sh_save_page_${page + 1}`));
+      buttons.push(navRow);
+    }
     if (data.subject && !folders.includes(data.subject)) {
       buttons.push([Markup.button.callback(`📁 "${data.subject}" papkasiga`, `sh_save_subj`)]);
     }
     buttons.push([Markup.button.callback("➕ Yangi papka ochish", "sh_new_folder")]);
-    buttons.push([Markup.button.callback("❌ Bekor qilish", "back_to_main")]);
+    buttons.push([Markup.button.callback(UI_LABELS.CANCEL, "back_to_main")]);
 
+    const pageInfo = totalPages > 1 ? ` (${page + 1}/${totalPages}-sahifa)` : "";
     return safeEdit(
       ctx,
-      `📥 <b>Testni Javonga Saqlash</b>\n\n` +
+      `📥 <b>Testni Javonga Saqlash</b>${pageInfo}\n\n` +
       `📚 Fan: <b>${escapeHtml(data.subject || 'Noma\'lum')}</b>\n` +
       `🔖 Blok: <b>${escapeHtml(data.testName || data.block_name || 'Test')}</b>\n\n` +
       `Testni qaysi papkaga saqlamoqchisiz? Quyidagilardan tanlang yoki yangi papka oching:`,
@@ -64,7 +102,7 @@ async function cbShelfSaveInit(ctx) {
       "❌ <b>Xatolik yuz berdi!</b>\n\nIltimos, qaytadan urinib ko'ring.",
       { 
         parse_mode: "HTML", 
-        ...Markup.inlineKeyboard([[Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")]]) 
+        ...Markup.inlineKeyboard([[Markup.button.callback(UI_LABELS.MAIN_MENU, "back_to_main")]]) 
       }
     );
   }
@@ -75,11 +113,11 @@ async function cbShelfNewFolder(ctx) {
     setState(ctx, States.CREATE_SHELF_FOLDER);
     await safeEdit(
       ctx,
-      `📁 <b>Yangi papka yaratish</b>\n\nPapka nomini kiriting (2–30 belgi).\n\n💡 <i>Masalan: "Ertangi imtihon", "Biologiya takrorlash", "Final savollar"</i>`,
+      `📁 <b>Yangi papka yaratish</b>\n\nPapka nomini kiriting (${SHELF_FOLDER_MIN_LEN}–${SHELF_FOLDER_MAX_LEN} belgi).\n\n💡 <i>Masalan: "Ertangi imtihon", "Biologiya takrorlash", "Final savollar"</i>`,
       {
         parse_mode: "HTML",
         ...Markup.inlineKeyboard([
-          [Markup.button.callback("❌ Bekor qilish", "sh_cancel")],
+          [Markup.button.callback(UI_LABELS.CANCEL, "sh_cancel")],
         ]),
       }
     );
@@ -90,13 +128,11 @@ async function cbShelfNewFolder(ctx) {
 
 async function onNewFolderInput(ctx) {
   try {
-    const folderName = ctx.message.text.trim();
-    if (folderName.length > 20 || Buffer.byteLength(folderName, "utf8") > 30)
-      return ctx.reply(
-        "⚠️ Papka nomi juda uzun! Iltimos, 20 ta belgidan oshmaydigan nom kiriting.\n\n💡 Qisqa va tushunarli nom tanlang.",
-      );
-    if (folderName.length < 2)
-      return ctx.reply("⚠️ Papka nomi juda qisqa. Kamida 2 ta belgi kiriting.\n\n💡 Masalan: \"Midterm\", \"5-Bob\"");
+    const validation = validateShelfFolderName(ctx.message?.text);
+    if (!validation.valid) {
+      return ctx.reply(validation.error);
+    }
+    const folderName = validation.value;
 
     const msg = await ctx.reply("⏳ <i>Saqlanmoqda...</i>", {
       parse_mode: "HTML",
@@ -136,7 +172,12 @@ async function cbShelfSaveFolder(ctx) {
 async function executeSave(ctx, folderName, msgId) {
   try {
     const chatId = ctx.chat?.id || ctx.from?.id;
-    const rawPending = await redisConnection.get(`shelf_pending:${chatId}`);
+    const { getData } = require("../core/utils");
+    const sessData = typeof getData === "function" ? await getData(ctx).catch(() => ({})) : {};
+    const pendingOpId = sessData?.activePendingOpId || null;
+    const rawPending = pendingOpId
+      ? (await redisConnection.get(`shelf_pending:${chatId}:${pendingOpId}`)) || (await redisConnection.get(`shelf_pending:${chatId}`))
+      : await redisConnection.get(`shelf_pending:${chatId}`);
 
     // Faqat inline tugma ishlatamiz (xatolik bermasligi uchun)
     const inlineMain = Markup.inlineKeyboard([
@@ -176,9 +217,17 @@ async function executeSave(ctx, folderName, msgId) {
         )
         .catch(() => {});
     } else if (result === "saved") {
+      if (pendingOpId || pendingTest.pendingOpId) {
+        const delOpId = pendingOpId || pendingTest.pendingOpId;
+        await redisConnection.del(`shelf_pending:${chatId}:${delOpId}`).catch(() => {});
+      }
       await redisConnection.del(`shelf_pending:${chatId}`).catch(() => {});
       const sessionService = require("../services/sessionService");
-      await sessionService.deleteActiveTest(chatId).catch(() => {});
+      // Q-11: Faqat aynan shu saqlangan testga tegishli faol sessiyani o'chiramiz
+      const currentActive = await sessionService.getActiveTest(chatId).catch(() => null);
+      if (!pendingTest.attemptId || !currentActive?.attemptId || currentActive.attemptId === pendingTest.attemptId) {
+        await sessionService.deleteActiveTest(chatId).catch(() => {});
+      }
       logger.info('shelf:save', { userId: ctx.from.id, folder: folderName });
       await ctx.telegram
         .editMessageText(
@@ -227,7 +276,7 @@ async function cbShCancel(ctx) {
 // ==========================================
 // 2. MENING JAVONIM (DASHBOARD) MANTIQI
 // ==========================================
-async function cbMyShelf(ctx) {
+async function cbMyShelf(ctx, requestedPage = 0) {
   clearState(ctx);
   try {
     await ctx.answerCbQuery().catch(() => {});
@@ -251,13 +300,19 @@ async function cbMyShelf(ctx) {
       return safeEdit(ctx, emptyText, {
         parse_mode: "HTML",
         ...Markup.inlineKeyboard([
-          [Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")],
+          [Markup.button.callback(UI_LABELS.MAIN_MENU, "back_to_main")],
         ]),
       });
     }
 
+    const totalPages = Math.max(1, Math.ceil(folders.length / SHELF_PAGE_SIZE));
+    const page = Math.max(0, Math.min(totalPages - 1, Number(requestedPage) || 0));
+    const start = page * SHELF_PAGE_SIZE;
+    const pageFolders = folders.slice(start, start + SHELF_PAGE_SIZE);
+
     const buttons = [];
-    folders.forEach((folder, fIdx) => {
+    pageFolders.forEach((folder, idx) => {
+      const fIdx = start + idx;
       buttons.push([
         Markup.button.callback(
           `📁 ${folder} (${shelf[folder].length} ta)`,
@@ -265,9 +320,17 @@ async function cbMyShelf(ctx) {
         ),
       ]);
     });
-    buttons.push([Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")]);
+    if (totalPages > 1) {
+      const navRow = [];
+      if (page > 0) navRow.push(Markup.button.callback(UI_LABELS.PREV_PAGE, `sh_page_${page - 1}`));
+      navRow.push(Markup.button.callback(`📄 ${page + 1}/${totalPages}`, "noop"));
+      if (page < totalPages - 1) navRow.push(Markup.button.callback(UI_LABELS.NEXT_PAGE, `sh_page_${page + 1}`));
+      buttons.push(navRow);
+    }
+    buttons.push([Markup.button.callback(UI_LABELS.MAIN_MENU, "back_to_main")]);
 
-    await safeEdit(ctx, `📥 <b>Javon — Papkalaringiz</b>\n\n${folders.length} ta papka mavjud. Ochish uchun tanlang:`, {
+    const pageInfo = totalPages > 1 ? ` (${page + 1}/${totalPages}-sahifa)` : "";
+    await safeEdit(ctx, `📥 <b>Javon — Papkalaringiz</b>${pageInfo}\n\n${folders.length} ta papka mavjud. Ochish uchun tanlang:`, {
       parse_mode: "HTML",
       ...Markup.inlineKeyboard(buttons),
     });
@@ -503,11 +566,13 @@ async function cbRunTest(ctx) {
 function register(bot) {
   bot.action("my_shelf", cbMyShelf);
   bot.action("menu_shelf", cbMyShelf);
-  bot.action("shelf_save_init", cbShelfSaveInit);
+  bot.action(/^shelf_save_init(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbShelfSaveInit(ctx));
   bot.action("sh_new_folder", cbShelfNewFolder);
   bot.action("sh_cancel", cbShCancel);
 
   // RegEx orqali ishlaydigan dinamik tugmalar
+  bot.action(/^sh_page_(\d+)$/, (ctx) => cbMyShelf(ctx, parseInt(ctx.match[1], 10)));
+  bot.action(/^sh_save_page_(\d+)$/, (ctx) => cbShelfSaveInit(ctx, parseInt(ctx.match[1], 10)));
   bot.action(/^sh_save_/, cbShelfSaveFolder);
   bot.action(/^sh_open_/, cbOpenFolder);
   bot.action(/^sh_view_/, cbViewTest);
@@ -516,4 +581,4 @@ function register(bot) {
   bot.action(/^sh_run_/, cbRunTest);
 }
 
-module.exports = { register, onNewFolderInput, cbMyShelf };
+module.exports = { register, onNewFolderInput, cbMyShelf, cbShelfSaveInit, executeSave, SHELF_PAGE_SIZE };

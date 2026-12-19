@@ -196,6 +196,27 @@ function buildBroadcastProgressKeyboard(broadcastId, isFinal = false) {
   ]);
 }
 
+async function releaseFinalEditClaim(broadcastId) {
+  const redis = getRedis();
+  if (redis) {
+    try {
+      await redis.del?.(keysFor(broadcastId).finished);
+    } catch {}
+  }
+  const local = localRuns.get(broadcastId);
+  if (local) local.finished = false;
+}
+
+const INCR_OUTCOME_LUA = `
+local outcomeKey = KEYS[1]
+local doneKey = KEYS[2]
+local ttl = tonumber(ARGV[1])
+local o = redis.call('INCR', outcomeKey)
+redis.call('EXPIRE', outcomeKey, ttl)
+local d = redis.call('INCR', doneKey)
+redis.call('EXPIRE', doneKey, ttl)
+return {o, d}
+`;
 async function tryClaimFinalEdit(broadcastId) {
   const redis = getRedis();
   if (redis) {
@@ -246,10 +267,22 @@ async function recordBroadcastOutcome(telegram, broadcastId, outcome) {
     const k = keysFor(id);
     try {
       const outcomeKey = validOutcome === 'blocked' ? k.blocked : (validOutcome === 'failed' ? k.failed : k.sent);
-      await Promise.all([
-        redis.incr(outcomeKey).then(() => redis.expire(outcomeKey, RUN_TTL_SEC)),
-        redis.incr(k.done).then(() => redis.expire(k.done, RUN_TTL_SEC)),
-      ]);
+      if (typeof redis.eval === 'function') {
+        await redis.eval(INCR_OUTCOME_LUA, 2, outcomeKey, k.done, String(RUN_TTL_SEC));
+      } else if (typeof redis.multi === 'function') {
+        await redis
+          .multi()
+          .incr(outcomeKey)
+          .expire(outcomeKey, RUN_TTL_SEC)
+          .incr(k.done)
+          .expire(k.done, RUN_TTL_SEC)
+          .exec();
+      } else {
+        await Promise.all([
+          redis.incr(outcomeKey).then(() => redis.expire(outcomeKey, RUN_TTL_SEC)),
+          redis.incr(k.done).then(() => redis.expire(k.done, RUN_TTL_SEC)),
+        ]);
+      }
     } catch (err) {
       logger.debug('broadcastProgressService.recordBroadcastOutcome Redis error', { broadcastId: id, error: err.message });
     }
@@ -271,16 +304,28 @@ async function recordBroadcastOutcome(telegram, broadcastId, outcome) {
         failed: snapshot.failed,
         durationSec: elapsedSec,
       });
+      let finalEditSucceeded = true;
       if (telegram && typeof telegram.editMessageText === 'function' && snapshot.adminChatId && snapshot.progressMessageId) {
         const text = formatBroadcastProgressText(snapshot, true);
         const kb = buildBroadcastProgressKeyboard(id, true);
-        await telegram
-          .editMessageText(snapshot.adminChatId, snapshot.progressMessageId, undefined, text, {
+        try {
+          await telegram.editMessageText(snapshot.adminChatId, snapshot.progressMessageId, undefined, text, {
             parse_mode: 'HTML',
             ...kb,
-          })
-          .catch(() => {});
+          });
+        } catch (editErr) {
+          const msg = String(editErr?.message || '');
+          if (!/message is not modified/i.test(msg)) {
+            finalEditSucceeded = false;
+            logger.warn('broadcastProgressService final edit failed; releasing finished claim for retry', {
+              broadcastId: id,
+              error: msg,
+            });
+            await releaseFinalEditClaim(id);
+          }
+        }
       }
+      return { ...snapshot, finished: finalEditSucceeded };
     }
     return { ...snapshot, finished: true };
   }

@@ -19,7 +19,20 @@ const {
   downloadFile,
   isAdmin,
 } = require("../../core/utils");
-const { extractQuestionCandidates } = require("../../validators/testValidators");
+const {
+  extractQuestionCandidates,
+  MAX_DOCX_QUESTIONS,
+  enforceQuestionLimit,
+} = require("../../validators/testValidators");
+
+function computeAutoDocxChunks(questions, chunkSize = 25) {
+  const list = Array.isArray(questions) ? questions : [];
+  const chunks = [];
+  for (let i = 0; i < list.length; i += chunkSize) {
+    chunks.push(list.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
 const widgetService = require("../../services/widgetService");
 const aiDocxHealer = require("../../services/aiDocxHealer");
 const aiRateLimiter = require("../../services/aiRateLimiter");
@@ -60,7 +73,12 @@ async function onDocxFile(ctx) {
 
   if (!doc) return;
 
-  if (!doc.file_name.endsWith(".docx") || doc.mime_type !== validMime) {
+  const fileName = typeof doc.file_name === "string" ? doc.file_name.trim() : "";
+  const hasDocxExt = fileName.toLowerCase().endsWith(".docx");
+  const isValidMime = !doc.mime_type || doc.mime_type === validMime || doc.mime_type === "application/octet-stream";
+  const isAcceptedDocx = (hasDocxExt && isValidMime) || (!fileName && doc.mime_type === validMime);
+
+  if (!isAcceptedDocx) {
     return ctx.reply(
       "⚠️ <b>Xavfsizlik tizimi:</b> Faqat toza <code>.docx</code> (Word) formatidagi fayllar qabul qilinadi.",
       { parse_mode: "HTML" },
@@ -76,8 +94,7 @@ async function onDocxFile(ctx) {
 
   let bName = data.block_name;
   if (!bName) {
-    bName = doc.file_name
-      .replace(/\.docx$/i, "")
+    bName = (fileName ? fileName.replace(/\.docx$/i, "") : "")
       .replace(/_/g, " ")
       .replace(/[^\w\s\-\.\,\'\u0400-\u04FF\u0100-\u017F]/g, "")
       .trim()
@@ -126,19 +143,14 @@ async function onDocxFile(ctx) {
     }
 
     if (data.is_auto_docx) {
-      const MAX_QUESTIONS = 300;
       let limitMsg = "";
-
-      let finalValidQs = validQs;
-      if (validQs.length > MAX_QUESTIONS) {
-        finalValidQs = validQs.slice(0, MAX_QUESTIONS);
-        limitMsg = `\n\n⚠️ <b>Limit himoyasi:</b> Tizim barqarorligini saqlash maqsadida fayldan faqat dastlabki ${MAX_QUESTIONS} ta savol qabul qilindi!`;
+      const limited = enforceQuestionLimit(validQs, MAX_DOCX_QUESTIONS);
+      const finalValidQs = limited.questions;
+      if (limited.truncated) {
+        limitMsg = `\n\n⚠️ <b>Limit himoyasi:</b> Tizim barqarorligini saqlash maqsadida fayldan faqat dastlabki ${MAX_DOCX_QUESTIONS} ta savol qabul qilindi!`;
       }
 
-      const chunks = [];
-      for (let i = 0; i < finalValidQs.length; i += 25) {
-        chunks.push(finalValidQs.slice(i, i + 25));
-      }
+      const chunks = computeAutoDocxChunks(finalValidQs);
 
       let startPart = 1;
       let existingBaseName = null;
@@ -180,9 +192,10 @@ async function onDocxFile(ctx) {
       const autoBlockName =
         data.block_name ||
         existingBaseName ||
-        (doc.file_name ? doc.file_name.replace(/\.[^/.]+$/, "") : "Avto-test");
+        (fileName ? fileName.replace(/\.[^/.]+$/, "") : "Avto-test");
+      // DOC-07: Do NOT duplicate questions inside session.data.chunks
       await updateData(ctx, {
-        chunks,
+        chunks: undefined,
         invalidQs,
         duplicates: duplicateQs,
         questions: finalValidQs,
@@ -296,7 +309,10 @@ async function cbPreviewChunk(ctx) {
   const page = parseInt(match[2], 10) || 0;
 
   const data = await getData(ctx);
-  const chunks = data.chunks || [];
+  // DOC-07: Compute chunks on demand from data.questions (fallback to legacy data.chunks if present)
+  const chunks = Array.isArray(data.questions)
+    ? computeAutoDocxChunks(data.questions)
+    : (data.chunks || []);
   const chunk = chunks[chunkIdx];
 
   if (!chunk || chunk.length === 0) {
@@ -396,7 +412,9 @@ async function cbFixErrors(ctx, targetIdx = null) {
   if (ctx.callbackQuery) {
     await ctx.answerCbQuery().catch(() => {});
   }
-  const idx = targetIdx !== null
+  // BUG-012: Telegraf passes `next` function as 2nd arg; only accept non-negative integer
+  const hasExplicitIdx = typeof targetIdx === "number" && Number.isInteger(targetIdx) && targetIdx >= 0;
+  const idx = hasExplicitIdx
     ? targetIdx
     : (parseInt(parseSuffix(ctx.callbackQuery?.data, "fix_errors_"), 10) || 0);
   const data = await getData(ctx);
@@ -404,8 +422,9 @@ async function cbFixErrors(ctx, targetIdx = null) {
 
   if (invalidQs.length === 0 || idx >= invalidQs.length) {
     await updateData(ctx, { fixing_error_index: undefined });
-    if (data.is_auto_docx && data.chunks) {
-      return showAutoDocxStatusMenu(ctx, data.chunks, 0);
+    if (data.is_auto_docx && (Array.isArray(data.questions) || data.chunks)) {
+      const chunks = Array.isArray(data.questions) ? computeAutoDocxChunks(data.questions) : data.chunks;
+      return showAutoDocxStatusMenu(ctx, chunks, 0);
     }
     const wizardFlow = require("./wizardFlow");
     const questionEditor = require("./questionEditor");
@@ -531,18 +550,11 @@ async function cbFixPickKey(ctx) {
     correct_index: optIdx,
   };
 
-  const questions = [...(data.questions || []), healedQuestion];
+  const limited = enforceQuestionLimit([...(data.questions || []), healedQuestion], MAX_DOCX_QUESTIONS);
+  const questions = limited.questions;
   invalidQs.splice(idx, 1);
 
-  if (data.is_auto_docx) {
-    const chunks = [];
-    for (let i = 0; i < questions.length; i += 25) {
-      chunks.push(questions.slice(i, i + 25));
-    }
-    await updateData(ctx, { questions, invalidQs, chunks });
-  } else {
-    await updateData(ctx, { questions, invalidQs });
-  }
+  await updateData(ctx, { questions, invalidQs, chunks: undefined });
 
   return cbFixErrors(ctx, idx);
 }
@@ -575,7 +587,7 @@ async function cbFixAutoAll(ctx) {
     }
   }
 
-  const questions = data.questions || [];
+  const existingQuestions = Array.isArray(data.questions) ? data.questions : [];
   let res;
   try {
     res = await aiDocxHealer.batchAutoHeal(invalidQs, process.env.GEMINI_API_KEY);
@@ -590,31 +602,25 @@ async function cbFixAutoAll(ctx) {
   const healed = res.healed || [];
   const remaining = res.remainingInvalid || [];
 
-  if (healed.length > 0) {
-    questions.push(...healed);
-  }
+  const combined = healed.length > 0 ? [...existingQuestions, ...healed] : existingQuestions;
+  const limited = enforceQuestionLimit(combined, MAX_DOCX_QUESTIONS);
+  const questions = limited.questions;
 
-  if (data.is_auto_docx) {
-    const chunks = [];
-    for (let i = 0; i < questions.length; i += 25) {
-      chunks.push(questions.slice(i, i + 25));
-    }
-    await updateData(ctx, { questions, invalidQs: remaining, chunks });
-  } else {
-    await updateData(ctx, { questions, invalidQs: remaining });
-  }
+  await updateData(ctx, { questions, invalidQs: remaining, chunks: undefined });
 
   const { showDraftDashboard } = require("./wizardFlow");
   const { showEditDashboard } = require("./questionEditor");
 
+  const limitNote = limited.truncated ? `\n⚠️ Limit (${MAX_DOCX_QUESTIONS} ta) sababli ortiqcha ${limited.droppedCount} ta savol cheklab qolindi.` : '';
+
   if (remaining.length === 0) {
-    await ctx.reply(`✨ AI barcha ${healed.length} ta savolni muvaffaqiyatli tuzatdi va testga qo'shdi!`);
-    if (data.is_auto_docx && data.chunks) {
-      return showAutoDocxStatusMenu(ctx, data.chunks, 0);
+    await ctx.reply(`✨ AI barcha ${healed.length} ta savolni muvaffaqiyatli tuzatdi va testga qo'shdi!${limitNote}`);
+    if (data.is_auto_docx) {
+      return showAutoDocxStatusMenu(ctx, computeAutoDocxChunks(questions), 0);
     }
     return data.is_editing ? showEditDashboard(ctx) : showDraftDashboard(ctx);
   } else {
-    await ctx.reply(`✨ AI ${healed.length} ta savolni tuzatdi. ${remaining.length} ta savol qo'lda ko'rib chiqishni talab qiladi.`);
+    await ctx.reply(`✨ AI ${healed.length} ta savolni tuzatdi. ${remaining.length} ta savol qo'lda ko'rib chiqishni talab qiladi.${limitNote}`);
     return cbFixErrors(ctx, 0);
   }
 }
@@ -669,7 +675,9 @@ async function cbOpenInspector(ctx) {
         fileName: data.block_name || 'test.docx',
       });
 
-      const compression = widgetService.compressWidgetHtml(inlineDocxHtml);
+      const compression = typeof widgetService.compressWidgetHtmlAsync === 'function'
+        ? await widgetService.compressWidgetHtmlAsync(inlineDocxHtml)
+        : widgetService.compressWidgetHtml(inlineDocxHtml);
       if (!compression.valid) {
         logger.warn(`[docxImportFlow] Inline docx widget HTML size (${compression.compressedBytes} bytes compressed) exceeds Telegram 4096-byte limit. Falling back directly to WebApp Inspector.`);
       } else {
@@ -834,19 +842,13 @@ async function handleDocxWidgetQuery(ctx, query) {
         options: opts,
         correct_index: optIdx,
       };
-      questions.push(resolved);
+      const limited = enforceQuestionLimit([...questions, resolved], MAX_DOCX_QUESTIONS);
       invalidQs.splice(qIdx, 1);
 
-      const chunks = [];
-      if (data.is_auto_docx) {
-        for (let i = 0; i < questions.length; i += 25) {
-          chunks.push(questions.slice(i, i + 25));
-        }
-      }
       await updateData(fakeCtx, {
-        questions,
+        questions: limited.questions,
         invalidQs,
-        ...(data.is_auto_docx ? { chunks } : {}),
+        chunks: undefined,
       });
       if (fakeCtx._lastSyncedSessionStr) ctx._lastSyncedSessionStr = fakeCtx._lastSyncedSessionStr;
     }
@@ -867,17 +869,11 @@ async function handleDocxWidgetQuery(ctx, query) {
         }
 
         if (healed.length > 0) {
-          questions.push(...healed);
-          const chunks = [];
-          if (data.is_auto_docx) {
-            for (let i = 0; i < questions.length; i += 25) {
-              chunks.push(questions.slice(i, i + 25));
-            }
-          }
+          const limited = enforceQuestionLimit([...questions, ...healed], MAX_DOCX_QUESTIONS);
           await updateData(fakeCtx, {
-            questions,
+            questions: limited.questions,
             invalidQs: remaining,
-            ...(data.is_auto_docx ? { chunks } : {}),
+            chunks: undefined,
           });
           if (fakeCtx._lastSyncedSessionStr) ctx._lastSyncedSessionStr = fakeCtx._lastSyncedSessionStr;
         }
@@ -952,4 +948,5 @@ module.exports = {
   handleDocxWidgetQuery,
   handleDocxSharedWidgetQuery,
   cbDeleteError,
+  computeAutoDocxChunks,
 };

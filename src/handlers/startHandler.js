@@ -66,10 +66,10 @@ async function cmdStart(ctx) {
       await cancelSessionTimer(session, chatId);
     } catch {}
     
-    // Testni o'chirish o'rniga javonga saqlaymiz (faqat boshlangan va preparing bo'lmagan testlar)
+    // Testni o'chirish o'rniga javonga saqlaymiz (Q-07: boshlangan, shu jumladan 1-savoldagi testlar ham saqlanadi)
     if (
       session.status !== 'preparing' &&
-      (session.qIdx > 0 || (session.correct || 0) > 0 || (session.wrong || 0) > 0) &&
+      (session.status === 'running' || session.status === 'paused' || session.qIdx > 0 || (session.correct || 0) > 0 || (session.wrong || 0) > 0) &&
       session.sessionQuestions &&
       session.sessionQuestions.length > 0 &&
       session.qIdx < session.sessionQuestions.length
@@ -80,7 +80,8 @@ async function cmdStart(ctx) {
       if (shelfTestId === "mock" || shelfTestId === "adaptive" || shelfTestId === "retry") {
         shelfTestId = `${shelfTestId}_${Date.now()}`;
       }
-      await dbService.saveTestToShelf(ctx.from.id, folderName, {
+      // BUG-003: Verify shelf save actually succeeded BEFORE deleting active session
+      const saveResult = await dbService.saveTestToShelf(ctx.from.id, folderName, {
         testId: shelfTestId,
         testName: session.blockName || session.testData?.block_name || "Tugallanmagan test",
         subject: session.subjectKey || "Noma'lum",
@@ -94,6 +95,15 @@ async function cmdStart(ctx) {
           mistakes: session.mistakes || [],
         },
       });
+      if (saveResult !== 'saved' && saveResult !== 'exist') {
+        const { pauseSessionTiming } = require('../domain/quiz/QuizStateMachine');
+        pauseSessionTiming(session);
+        await sessionService.setActiveTest(chatId, session);
+        return ctx.reply(
+          "⚠️ <b>Testni javonga saqlash amalga oshmadi.</b>\n\nProgressingiz xavfsiz saqlab turilibdi — iltimos, birozdan so'ng qayta urinib ko'ring.",
+          { parse_mode: 'HTML' }
+        );
+      }
       savedToShelf = true;
     }
     
@@ -241,12 +251,46 @@ async function cmdBackToMainReply(ctx) {
   await cmdStart(ctx);
 }
 
+async function cmdCancel(ctx) {
+  const { getState } = require('../core/utils');
+  const chatId = ctx.chat.id;
+  const userId = ctx.from?.id;
+  const isGroup = ctx.chat.type !== 'private';
+  const currentState = typeof getState === 'function' ? getState(ctx) : null;
+  const hasNonQuizFlow = Boolean(currentState);
+
+  const sessionServiceLocal = require('../services/sessionService');
+  const activeTest = await sessionServiceLocal.getActiveTest(chatId).catch(() => null);
+  const waitingRoom = await sessionServiceLocal.getWaitingRoom(chatId).catch(() => null);
+
+  if (hasNonQuizFlow) {
+    await resetUserFlows(userId, ctx);
+    if (activeTest || waitingRoom) {
+      return ctx.reply(
+        '✅ Joriy jarayon bekor qilindi.\n\nℹ️ Faol testingiz davom etmoqda. Testni to\'xtatish uchun /stop buyrug\'ini bosing.',
+        isGroup ? undefined : backToMainKb()
+      );
+    }
+    return ctx.reply('✅ Joriy jarayon bekor qilindi.', isGroup ? undefined : backToMainKb());
+  }
+
+  if (activeTest || waitingRoom) {
+    return ctx.reply(
+      'ℹ️ Faol testni to\'xtatish uchun /stop buyrug\'idan foydalaning.',
+      isGroup ? undefined : backToMainKb()
+    );
+  }
+
+  return ctx.reply('ℹ️ Hozirda bekor qilinadigan jarayon yo\'q.', isGroup ? undefined : backToMainKb());
+}
+
 function register(bot) {
   bot.start(cmdStart);
-  bot.command(['stop', 'cancel'], cmdStop);
+  bot.command('stop', cmdStop);
+  bot.command('cancel', cmdCancel);
   bot.command('menu', cmdMenu);
   bot.hears('🔙 Asosiy menyu', cmdBackToMainReply);
   bot.action('back_to_main', cbBackToMain);
 }
 
-module.exports = { register, cmdStart, cbStart: cmdStart };
+module.exports = { register, cmdStart, cbStart: cmdStart, cmdCancel, cmdStop };

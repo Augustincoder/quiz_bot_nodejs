@@ -210,6 +210,11 @@ function detectCurrentActiveLesson(groupScheduleToday, nowMinutes = null) {
     }
   }
 
+  // SCH-005: Strict priority ACTIVE > STARTING_SOON > JUST_FINISHED across ALL lessons
+  let activeCandidate = null;
+  let startingSoonCandidate = null;
+  let justFinishedCandidate = null;
+
   for (const lesson of lessons) {
     const pTiming = PERIOD_TIMINGS[lesson.period];
     const startStr = lesson.startTime || (pTiming ? pTiming.start : '08:00');
@@ -220,34 +225,28 @@ function detectCurrentActiveLesson(groupScheduleToday, nowMinutes = null) {
     const startMin = (sh || 0) * 60 + (sm || 0);
     const endMin = (eh || 0) * 60 + (em || 0);
 
-    if (currentMin >= startMin - 5 && currentMin <= endMin) {
-      return {
-        state: 'IN_PROGRESS',
-        lesson,
-        period: Number(lesson.period) || 1,
-        subject: lesson.subject,
-        baseSubject: normalizeSubjectKey(lesson.subject),
-        lessonType: normalizeLessonType(lesson),
-        startTime: startStr,
-        endTime: endStr,
-      };
-    }
+    const buildEntry = (state, subState) => ({
+      state,
+      subState,
+      lesson,
+      period: Number(lesson.period) || 1,
+      subject: lesson.subject,
+      baseSubject: normalizeSubjectKey(lesson.subject),
+      lessonType: normalizeLessonType(lesson),
+      startTime: startStr,
+      endTime: endStr,
+    });
 
-    if (currentMin > endMin && currentMin <= endMin + 10) {
-      return {
-        state: 'JUST_FINISHED',
-        lesson,
-        period: Number(lesson.period) || 1,
-        subject: lesson.subject,
-        baseSubject: normalizeSubjectKey(lesson.subject),
-        lessonType: normalizeLessonType(lesson),
-        startTime: startStr,
-        endTime: endStr,
-      };
+    if (currentMin >= startMin && currentMin <= endMin) {
+      if (!activeCandidate) activeCandidate = buildEntry('IN_PROGRESS', 'ACTIVE');
+    } else if (currentMin >= startMin - 5 && currentMin < startMin) {
+      if (!startingSoonCandidate) startingSoonCandidate = buildEntry('IN_PROGRESS', 'STARTING_SOON');
+    } else if (currentMin > endMin && currentMin <= endMin + 10) {
+      if (!justFinishedCandidate) justFinishedCandidate = buildEntry('JUST_FINISHED', 'JUST_FINISHED');
     }
   }
 
-  return null;
+  return activeCandidate || startingSoonCandidate || justFinishedCandidate || null;
 }
 
 /**
@@ -351,14 +350,38 @@ const REMOTE_ROOM_RE = /\b(?:online|onlayn|masofaviy|masofa|zoom|lms|moodle|team
  * Empty, '?', '-', '—', 'N/A', "Noma'lum", and online/remote markers return false.
  * @param {string} roomStr
  */
-function isPhysicalRoom(roomStr) {
-  if (typeof roomStr !== 'string') return false;
+/**
+ * Tri-state room classification (WTH-05): 'PHYSICAL' | 'REMOTE' | 'UNKNOWN'.
+ */
+function classifyRoomLocationType(roomStr) {
+  if (typeof roomStr !== 'string') return 'UNKNOWN';
   const clean = roomStr.trim();
   if (!clean || clean === '?' || clean === '-' || clean === '—' || /^n\/?a$/i.test(clean) || /^noma['’`ʻʼ]?lum$/i.test(clean)) {
-    return false;
+    return 'UNKNOWN';
   }
-  if (REMOTE_ROOM_RE.test(clean)) return false;
-  return true;
+  if (REMOTE_ROOM_RE.test(clean)) return 'REMOTE';
+  return 'PHYSICAL';
+}
+
+function classifyLessonAttendance(lesson) {
+  if (!lesson || typeof lesson !== 'object') return 'UNKNOWN';
+  if ('room' in lesson || 'classroom' in lesson) {
+    const rawRoom = lesson.room !== undefined ? lesson.room : lesson.classroom;
+    const roomType = classifyRoomLocationType(String(rawRoom || ''));
+    if (roomType !== 'UNKNOWN') return roomType;
+    if (/\(\s*(?:online|onlayn|zoom|lms|masofaviy)\s*\)/i.test(String(lesson.subject || ''))) {
+      return 'REMOTE';
+    }
+    return 'UNKNOWN';
+  }
+  if (/\(\s*(?:online|onlayn|zoom|lms|masofaviy)\s*\)/i.test(String(lesson.subject || ''))) {
+    return 'REMOTE';
+  }
+  return 'UNKNOWN';
+}
+
+function isPhysicalRoom(roomStr) {
+  return classifyRoomLocationType(roomStr) === 'PHYSICAL';
 }
 
 /**
@@ -439,6 +462,8 @@ module.exports = {
   getFirstAndLastLessonOfDay,
   detectCurrentActiveLesson,
   findUpcomingCourseOccurrences,
+  classifyRoomLocationType,
+  classifyLessonAttendance,
   isPhysicalRoom,
   isLessonRemote,
   getPhysicalLessonsOfDay,

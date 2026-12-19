@@ -20,6 +20,17 @@ const {
 const redisConnection = require("../services/redisService");
 const { buildShareLink } = require("../services/shareService");
 const featureFlagService = require("../services/featureFlagService");
+const {
+  QUIZ_STATES,
+  generateAttemptId,
+  generateOpId,
+  bumpRevision,
+  pauseSessionTiming,
+  computeActiveElapsedSeconds,
+  canProcessPollAnswer,
+  canProcessTimeout,
+} = require("../domain/quiz/QuizStateMachine");
+const groupScoreStore = require("../domain/quiz/groupScoreStore");
 
 const lastGroupQuizCache = new TTLMap(24 * 3600 * 1000, 500);
 
@@ -88,8 +99,8 @@ const groupTestCache = {
 // Telegram API sekinlashganda yoki uzilganda stopPoll osilib qolmasligi uchun himoya
 const safeStopPoll = async (telegram, chatId, msgId) => {
   if (!telegram || !chatId || !msgId) return;
+  let timer;
   try {
-    let timer;
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error('stopPoll timeout')), 3500);
       if (timer?.unref) timer.unref();
@@ -100,10 +111,40 @@ const safeStopPoll = async (telegram, chatId, msgId) => {
     ]);
   } catch {
     /* silent */
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 };
 
+// QUE-04 / QUE-09: Local timer fallback when Redis/BullMQ is unavailable
+const localQuestionTimers = new Map(); // chatIdStr -> Timeout
+
+function clearLocalQuestionTimer(chatId) {
+  const key = String(chatId);
+  const existing = localQuestionTimers.get(key);
+  if (existing) {
+    clearTimeout(existing);
+    localQuestionTimers.delete(key);
+  }
+}
+
+function scheduleLocalQuestionTimer(chatId, delayMs, onTimeout) {
+  clearLocalQuestionTimer(chatId);
+  if (localQuestionTimers.size > 500) {
+    const oldestKey = localQuestionTimers.keys().next().value;
+    if (oldestKey !== undefined) clearLocalQuestionTimer(oldestKey);
+  }
+  const timer = setTimeout(() => {
+    localQuestionTimers.delete(String(chatId));
+    Promise.resolve(onTimeout()).catch(() => {});
+  }, Math.max(100, Number(delayMs) || 31_000));
+  if (timer.unref) timer.unref();
+  localQuestionTimers.set(String(chatId), timer);
+  return timer;
+}
+
 async function cancelSessionTimer(session, chatId) {
+  clearLocalQuestionTimer(chatId);
   try {
     const { quizTimerQueue } = require("../jobs/queues");
     if (!quizTimerQueue) return;
@@ -145,19 +186,43 @@ function resolveTestName(tId, blockName) {
 }
 
 // ─── TUGMALARNI YASASH FUNKSIYASI (YANGILANGAN) ───
-async function buildFinishButtons(tId, subjectKey, mistakesCount = 0, session = null) {
+async function buildFinishButtons(tId, subjectKey, mistakesCount = 0, session = null, meta = {}) {
   const btns = [];
   let hasMarathonNextBtn = false;
+  const resultId = meta.resultId || session?.attemptId || null;
+  const pendingOpId = meta.pendingOpId || null;
+  const shelfSaveCb = pendingOpId
+    ? safeCallbackData(`shelf_save_init:${pendingOpId}`, 64)
+    : "shelf_save_init";
 
-  // Marafon rejimida keyingi blok tugmasini eng yuqoriga chiqaramiz
+  // Marafon rejimida keyingi blok tugmasini eng yuqoriga chiqaramiz (Q-12: metadata saqlanadi)
   if (session?.isMarathon && Array.isArray(session.marathonBlocks)) {
     const nextIdx = (session.currentBlockIdx || 0) + 1;
     const nextBlock = session.marathonBlocks[nextIdx];
     if (nextBlock) {
       hasMarathonNextBtn = true;
-      const nextCb = String(tId).startsWith("ugc_") || session?.subjectId
-        ? safeCallbackData(`ugc_start_${nextBlock.id || nextBlock.test_id}`, 64)
-        : safeCallbackData(`post_start_${subjectKey}_${nextBlock.id || nextBlock.test_id}`, 64);
+      const contId = resultId || generateAttemptId();
+      const chatKey = session.chatId || session.initiatorId || null;
+      if (chatKey) {
+        await redisConnection.set(
+          `marathon_next:${chatKey}:${contId}`,
+          JSON.stringify({
+            isOfficial: !(String(tId).startsWith("ugc_") || Boolean(session?.subjectId) || Boolean(session?.creatorId)),
+            subjectKey,
+            subjectId: session?.subjectId || null,
+            creatorId: session?.creatorId || null,
+            nextBlockIdx: nextIdx,
+            marathonBlocks: session.marathonBlocks,
+          }),
+          "EX",
+          86400
+        ).catch(() => {});
+      }
+      const nextCb = chatKey
+        ? safeCallbackData(`marathon_cont_${contId}`, 64)
+        : (String(tId).startsWith("ugc_") || session?.subjectId
+          ? safeCallbackData(`ugc_start_${nextBlock.id || nextBlock.test_id}`, 64)
+          : safeCallbackData(`post_start_${subjectKey}_${nextBlock.id || nextBlock.test_id}`, 64));
       btns.unshift([
         Markup.button.callback(
           `🏃‍♂️ Keyingi marafon bloki (${nextBlock.block_name || `${nextIdx + 1}-Blok`})`,
@@ -167,15 +232,21 @@ async function buildFinishButtons(tId, subjectKey, mistakesCount = 0, session = 
     }
   }
 
-  // Agar xatolar bo'lsa, 2 ta tugmani ham chiqaramiz
+  // Agar xatolar bo'lsa, 2 ta tugmani ham chiqaramiz (Q-09: resultId bilan bog'langan)
   if (mistakesCount > 0) {
+    const reviewCb = resultId
+      ? safeCallbackData(`review_mistakes:${resultId}:0`, 64)
+      : "review_mistakes";
+    const wmCb = resultId
+      ? safeCallbackData(`wm_menu:${resultId}`, 64)
+      : safeCallbackData(`wm_menu_${subjectKey}`, 64);
     btns.push([
-      Markup.button.callback("❌ Xatolarni ko'rish", "review_mistakes"),
+      Markup.button.callback("❌ Xatolarni ko'rish", reviewCb),
     ]);
     btns.push([
       Markup.button.callback(
         `🔄 Xatolar ustida ishlash (${mistakesCount} ta)`,
-        safeCallbackData(`wm_menu_${subjectKey}`, 64),
+        wmCb,
       ),
     ]);
   }
@@ -185,10 +256,13 @@ async function buildFinishButtons(tId, subjectKey, mistakesCount = 0, session = 
   if (isUgcSession) {
     let subjectId = session?.subjectId;
     if (sid === "retry" || sid.startsWith("retry_")) {
+      const retryCb = resultId
+        ? safeCallbackData(`wm_start_quiz:${resultId}`, 64)
+        : safeCallbackData(`wm_start_quiz_${subjectKey}`, 64);
       btns.push([
         Markup.button.callback(
           "🔁 Xatolarni qayta ishlash",
-          safeCallbackData(`wm_start_quiz_${subjectKey}`, 64),
+          retryCb,
         ),
       ]);
       if (subjectId) {
@@ -196,7 +270,7 @@ async function buildFinishButtons(tId, subjectKey, mistakesCount = 0, session = 
           Markup.button.callback("📚 Fan bloklari", safeCallbackData(`ugc_subj_${subjectId}`, 64)),
         ]);
       }
-      btns.push([Markup.button.callback("📥 Javonga saqlash", "shelf_save_init")]);
+      btns.push([Markup.button.callback("📥 Javonga saqlash", shelfSaveCb)]);
       btns.push([Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")]);
       return btns;
     }
@@ -250,7 +324,7 @@ async function buildFinishButtons(tId, subjectKey, mistakesCount = 0, session = 
       ]);
     }
 
-    btns.push([Markup.button.callback("📥 Javonga saqlash", "shelf_save_init")]);
+    btns.push([Markup.button.callback("📥 Javonga saqlash", shelfSaveCb)]);
     btns.push([Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")]);
     return btns;
   } else if (sid === "mock" || sid.startsWith("mock_")) {
@@ -263,8 +337,11 @@ async function buildFinishButtons(tId, subjectKey, mistakesCount = 0, session = 
     ]);
   } else if (sid === "retry" || sid.startsWith("retry_")) {
     if (mistakesCount > 0) {
+      const retryCb = resultId
+        ? safeCallbackData(`wm_start_quiz:${resultId}`, 64)
+        : safeCallbackData(`wm_start_quiz_${subjectKey}`, 64);
       btns.push([
-        Markup.button.callback("🔁 Xatolarni qayta ishlash", safeCallbackData(`wm_start_quiz_${subjectKey}`, 64)),
+        Markup.button.callback("🔁 Xatolarni qayta ishlash", retryCb),
       ]);
     }
     if (sid.startsWith("retry_")) {
@@ -307,7 +384,7 @@ async function buildFinishButtons(tId, subjectKey, mistakesCount = 0, session = 
     }
   }
 
-  btns.push([Markup.button.callback("📥 Javonga saqlash", "shelf_save_init")]);
+  btns.push([Markup.button.callback("📥 Javonga saqlash", shelfSaveCb)]);
   btns.push([
     Markup.button.callback("🔙 Fan menyusi", safeCallbackData(`post_subj_${subjectKey}`, 64)),
     Markup.button.callback("🏠 Asosiy", "post_main"),
@@ -326,20 +403,46 @@ async function sendNextQuestion(chatId, telegram) {
       return finishTest(chatId, telegram);
 
     session.transitionLock = null;
-    session.questionState = "ACTIVE";
+    session.questionState = QUIZ_STATES.SENDING;
 
     const q = session.sessionQuestions[session.qIdx];
+    if (!q || typeof q !== 'object') {
+      session.technicalSkipped = (session.technicalSkipped || 0) + 1;
+      if (!Array.isArray(session.technicalErrors)) session.technicalErrors = [];
+      session.technicalErrors.push({ qIdx: session.qIdx, reason: 'invalid_question_object' });
+      session.qIdx++;
+      bumpRevision(session);
+      await sessionService.setActiveTest(chatId, session);
+      return sendNextQuestion(chatId, telegram);
+    }
+
     const progress = `[${session.qIdx + 1}/${session.sessionQuestions.length}]`;
     const labels = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
 
-    // Variantlar sonini 2 dan 10 gacha xavfsiz chegaralaymiz
-    let options = Array.isArray(q.options) ? [...q.options] : [];
-    if (options.length < 2) {
-      options = ["A varianti", "B varianti"];
-    } else if (options.length > 10) {
-      options = options.slice(0, 10);
+    // Q-18: Invalid savol uchun sun'iy ["A varianti", "B varianti"] yaratilmaydi — texnik skip qilinadi
+    const rawOptions = Array.isArray(q.options) ? q.options.filter((o) => String(o ?? "").trim().length > 0) : [];
+    if (rawOptions.length < 2) {
+      session.technicalSkipped = (session.technicalSkipped || 0) + 1;
+      if (!Array.isArray(session.technicalErrors)) session.technicalErrors = [];
+      session.technicalErrors.push({
+        qIdx: session.qIdx,
+        questionId: q.questionId || `q_${session.qIdx}`,
+        reason: 'insufficient_options',
+      });
+      session.qIdx++;
+      bumpRevision(session);
+      await sessionService.setActiveTest(chatId, session);
+      const skipOpts = { parse_mode: "HTML" };
+      if (session.messageThreadId) skipOpts.message_thread_id = session.messageThreadId;
+      await telegram.sendMessage(
+        chatId,
+        `⚠️ <b>Texnik o'tkazib yuborish:</b> ${progress} savolning yetarli variantlari yo'qligi sababli o'tkazildi (xato sifatida hisoblanmadi).`,
+        skipOpts,
+      ).catch(() => {});
+      return sendNextQuestion(chatId, telegram);
     }
 
+    let options = rawOptions.length > 10 ? rawOptions.slice(0, 10) : [...rawOptions];
     let correctIndex = typeof q.correct_index === "number" ? q.correct_index : 0;
     if (correctIndex < 0 || correctIndex >= options.length) {
       correctIndex = 0;
@@ -391,24 +494,42 @@ async function sendNextQuestion(chatId, telegram) {
         }
       }
 
-      if (!splitSuccess && /ETIMEDOUT|ECONNRESET|ECONNREFUSED|502|503|504/.test(lastSplitErrMsg)) {
-        console.warn(`[coreQuiz] Persistent transient network error on split sendMessage for ${chatId} (${lastSplitErrMsg}). Safely pausing test.`);
-        session.status = "paused";
+      if (!splitSuccess) {
+        const migrateTo = /migrate_to_chat_id/.test(lastSplitErrMsg);
+        const isFatalSplitError =
+          lastSplitErrMsg.includes('bot was kicked') ||
+          lastSplitErrMsg.includes('not a member') ||
+          lastSplitErrMsg.includes('bot was blocked') ||
+          lastSplitErrMsg.includes('chat not found') ||
+          lastSplitErrMsg.includes('TOPIC_CLOSED') ||
+          lastSplitErrMsg.includes('chat write forbidden') ||
+          lastSplitErrMsg.includes('group chat was upgraded') ||
+          migrateTo;
+        if (isFatalSplitError) {
+          await sessionService.deleteActiveTest(chatId).catch(() => {});
+          await sessionService.deleteWaitingRoom(chatId).catch(() => {});
+          if (session?.pollId) await sessionService.deletePollChat(session.pollId).catch(() => {});
+          await cancelSessionTimer(session, chatId);
+          return;
+        }
+        // Q-04: Uzun savol matni yuborilmasa poll ham yuborilmaydi — xavfsiz pauza qilinadi
+        console.warn(`[coreQuiz] split sendMessage failed for ${chatId} (${lastSplitErrMsg}). Safely pausing test without sending orphan poll.`);
+        pauseSessionTiming(session);
         session.sendErrors = 0;
-        session.questionState = "ACTIVE";
         session.transitionLock = null;
         await sessionService.setActiveTest(chatId, session);
+        const resumeCb = session.attemptId ? safeCallbackData(`pause_resume:${session.attemptId}`, 64) : "pause_resume";
+        const finishCb = session.attemptId ? safeCallbackData(`pause_finish:${session.attemptId}`, 64) : "pause_finish";
         await telegram.sendMessage(
           chatId,
-          `⚠️ <b>Telegram tarmog'ida vaqtinchalik uzilish (502 Bad Gateway / Tarmoq xatosi).</b>\n\n` +
-          `Telegram serverlari bilan aloqa uzilgani sababli test xavfsiz to'xtatildi.\n\n` +
-          `✅ <b>Xavotir olmang:</b> Savol o'tkazib yuborilmadi, ballaringiz va to'xtagan joyingiz to'liq saqlandi.\n\n` +
-          `Telegram barqarorlashgach, quyidagi tugma orqali davom etishingiz mumkin:`,
+          `⚠️ <b>Savol matnini yuborishda vaqtinchalik xatolik yuz berdi.</b>\n\n` +
+          `Test xavfsiz pauza qilindi. Savol o'tkazib yuborilmadi va ballaringiz saqlandi.\n\n` +
+          `Davom etish uchun quyidagi tugmani bosing:`,
           {
             ...splitOpts,
             ...Markup.inlineKeyboard([
-              [Markup.button.callback("▶️ Davom etish", "pause_resume")],
-              [Markup.button.callback("🏁 Yakunlash", "pause_finish")],
+              [Markup.button.callback("▶️ Davom etish", resumeCb)],
+              [Markup.button.callback("🏁 Yakunlash", finishCb)],
             ]),
           }
         ).catch(() => {});
@@ -523,11 +644,12 @@ async function sendNextQuestion(chatId, telegram) {
         // va keyingisiga kaskadli o'tkazib yubormasdan, testni xavfsiz PAUZA qilamiz!
         if (isTransientNetwork) {
           console.warn(`[coreQuiz] Persistent transient network error on sendPoll for ${chatId} (${errMsg}). Safely pausing test without penalizing student.`);
-          session.status = "paused";
+          pauseSessionTiming(session);
           session.sendErrors = 0;
-          session.questionState = "ACTIVE";
           session.transitionLock = null;
           await sessionService.setActiveTest(chatId, session);
+          const resumeCb = session.attemptId ? safeCallbackData(`pause_resume:${session.attemptId}`, 64) : "pause_resume";
+          const finishCb = session.attemptId ? safeCallbackData(`pause_finish:${session.attemptId}`, 64) : "pause_finish";
           await telegram.sendMessage(
             chatId,
             `⚠️ <b>Telegram tarmog'ida vaqtinchalik uzilish (502 Bad Gateway / Tarmoq xatosi).</b>\n\n` +
@@ -537,8 +659,8 @@ async function sendNextQuestion(chatId, telegram) {
             {
               ...errSendOpts,
               ...Markup.inlineKeyboard([
-                [Markup.button.callback("▶️ Davom etish", "pause_resume")],
-                [Markup.button.callback("🏁 Yakunlash", "pause_finish")],
+                [Markup.button.callback("▶️ Davom etish", resumeCb)],
+                [Markup.button.callback("🏁 Yakunlash", finishCb)],
               ]),
             }
           ).catch(() => { });
@@ -548,39 +670,40 @@ async function sendNextQuestion(chatId, telegram) {
         session.sendErrors = (session.sendErrors || 0) + 1;
 
         if (session.sendErrors >= 3) {
-          session.status = "paused";
+          pauseSessionTiming(session);
           await sessionService.setActiveTest(chatId, session);
+          const resumeCb = session.attemptId ? safeCallbackData(`pause_resume:${session.attemptId}`, 64) : "pause_resume";
+          const finishCb = session.attemptId ? safeCallbackData(`pause_finish:${session.attemptId}`, 64) : "pause_finish";
           await telegram.sendMessage(
             chatId,
             `⚠️ <b>Texnik xatolik:</b> Telegram savollarni yuborishda muammo yuzaga keldi. Test avtomatik pauza qilindi.\n\nIltimos, birozdan so'ng "▶️ Davom etish" tugmasini bosing.`,
             {
               ...errSendOpts,
               ...Markup.inlineKeyboard([
-                [Markup.button.callback("▶️ Davom etish", "pause_resume")],
-                [Markup.button.callback("🏁 Yakunlash", "pause_finish")],
+                [Markup.button.callback("▶️ Davom etish", resumeCb)],
+                [Markup.button.callback("🏁 Yakunlash", finishCb)],
               ]),
             }
           ).catch(() => { });
           return;
         }
 
-        // 🛑 UX Flow: Faqat haqiqiy xato savol bo'lsagina o'tkazib yuboramiz
+        // Q-05: Telegram savolni qabul qilmasa talabaga wrong qo'shilmaydi — technicalSkipped sifatida belgilanadi
         await telegram.sendMessage(
           chatId,
-          `⚠️ <b>Texnik xatolik:</b> Bu savolni Telegram qabul qilmadi. Savol o'tkazib yuborildi.`,
+          `⚠️ <b>Texnik o'tkazib yuborish:</b> Bu savolni Telegram qabul qilmadi. Savol xato sifatida hisoblanmasdan o'tkazib yuborildi.`,
           errSendOpts
         ).catch(() => { });
 
-        // O'tkazib yuborilgan savolni xato (wrong) deb belgilaymiz
-        session.wrong++;
-        session.mistakes.push({
-          question: String(q.question || "Noma'lum savol").substring(0, 100),
-          correct_ans: options[correctIndex] || "Noma'lum",
-          wrong_ans: "⚠️ Savol yuklanmadi",
-          options: options,
-          correct_index: correctIndex,
+        session.technicalSkipped = (session.technicalSkipped || 0) + 1;
+        if (!Array.isArray(session.technicalErrors)) session.technicalErrors = [];
+        session.technicalErrors.push({
+          qIdx: session.qIdx,
+          questionId: q.questionId || `q_${session.qIdx}`,
+          reason: errMsg.slice(0, 120) || 'telegram_rejected_poll',
         });
         session.qIdx++;
+        bumpRevision(session);
         await sessionService.setActiveTest(chatId, session);
 
         // Kaskadli qulashning oldini olish uchun 1 soniya kutamiz
@@ -588,6 +711,34 @@ async function sendNextQuestion(chatId, telegram) {
         return sendNextQuestion(chatId, telegram);
       }
     }
+
+    // Q-03: Agar barcha urinishlar (masalan, 3 marta 429) tugab msg undefined bo'lsa, xavfsiz pauza qilamiz
+    if (!msg || !msg.poll) {
+      console.warn(`[coreQuiz] sendPoll retry exhausted for ${chatId} (no poll returned). Safely pausing test.`);
+      pauseSessionTiming(session);
+      session.sendErrors = 0;
+      session.transitionLock = null;
+      await sessionService.setActiveTest(chatId, session);
+      const errSendOpts = { parse_mode: "HTML" };
+      if (session.messageThreadId) errSendOpts.message_thread_id = session.messageThreadId;
+      const resumeCb = session.attemptId ? safeCallbackData(`pause_resume:${session.attemptId}`, 64) : "pause_resume";
+      const finishCb = session.attemptId ? safeCallbackData(`pause_finish:${session.attemptId}`, 64) : "pause_finish";
+      await telegram.sendMessage(
+        chatId,
+        `⚠️ <b>Telegram so'rovlar chegarasiga (429 / vaqtinchalik cheklov) yetildi.</b>\n\n` +
+        `Test xavfsiz pauza qilindi. Savol xato deb hisoblanmadi.\n\n` +
+        `Birozdan so'ng "▶️ Davom etish" tugmasini bosing:`,
+        {
+          ...errSendOpts,
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback("▶️ Davom etish", resumeCb)],
+            [Markup.button.callback("🏁 Yakunlash", finishCb)],
+          ]),
+        }
+      ).catch(() => {});
+      return;
+    }
+
     session.sendErrors = 0;
     session.pollId = msg.poll.id;
     session.msgId = msg.message_id;
@@ -595,12 +746,16 @@ async function sendNextQuestion(chatId, telegram) {
     if (session.chatType !== "private") {
       await activePollsCache.set(msg.poll.id, {
         chatId: chatId,
+        attemptId: session.attemptId || null,
+        qIdx: session.qIdx,
+        questionId: q.questionId || `q_${session.qIdx}`,
         correct_index: q.correct_index,
         qData: q,
         expectedParticipantsCount: session.expectedParticipantsCount || 0,
         readyUserIds: session.readyUserIds || [],
         autoAdvance: session.autoAdvance !== false,
         sentAt: Date.now(),
+        deadlineAt: Date.now() + 31_000,
       });
       if (!(await groupTestCache.get(chatId))) {
         await groupTestCache.set(chatId, { scores: session.groupScores || {} });
@@ -610,26 +765,39 @@ async function sendNextQuestion(chatId, telegram) {
     session.pollId = msg.poll.id;
     session.msgId = msg.message_id;
     session.transitionLock = null;
-    session.questionState = "ACTIVE";
+    session.questionState = QUIZ_STATES.ACTIVE;
     const timerJobId = `timeout_${chatId}_${session.qIdx}_${msg.poll.id}`;
     session.timerJobId = timerJobId;
+    bumpRevision(session);
     await sessionService.setActiveTest(chatId, session);
     await sessionService.setPollChat(msg.poll.id, String(chatId));
 
     const { quizTimerQueue } = require("../jobs/queues");
 
-    try {
-      await quizTimerQueue.add(
-        "timeout",
-        { chatId, expectedIdx: session.qIdx, pollId: msg.poll.id },
-        {
-          delay: 31_000,
-          jobId: timerJobId,
-          removeOnComplete: true,
-        },
+    let scheduledInQueue = false;
+    if (quizTimerQueue && !quizTimerQueue.isDummy) {
+      try {
+        await quizTimerQueue.add(
+          "timeout",
+          { chatId, expectedIdx: session.qIdx, pollId: msg.poll.id, attemptId: session.attemptId || null },
+          {
+            delay: 31_000,
+            jobId: timerJobId,
+            removeOnComplete: true,
+          },
+        );
+        scheduledInQueue = true;
+      } catch (timerErr) {
+        console.warn(`[coreQuiz] Failed to schedule timer job for chatId ${chatId}:`, timerErr?.message);
+      }
+    }
+    if (!scheduledInQueue) {
+      const expectedIdx = session.qIdx;
+      const expectedPollId = msg.poll.id;
+      const expectedAttemptId = session.attemptId || null;
+      scheduleLocalQuestionTimer(chatId, 31_000, () =>
+        questionTimeout(chatId, telegram, expectedIdx, expectedPollId, expectedAttemptId)
       );
-    } catch (timerErr) {
-      console.warn(`[coreQuiz] Failed to schedule timer job for chatId ${chatId}:`, timerErr?.message);
     }
   } catch (e) {
     console.error(`sendNextQuestion fatal [${chatId}]:`, e.message);
@@ -715,7 +883,7 @@ function formatPublicPodium(scores) {
     body = top3
       .map(
         (s, i) =>
-          `${medals[i]} <b>${escapeHtml(s.name)}</b>: ${s.correct} to'g'ri, ${s.wrong} xato`
+          `${medals[i]} <b>${escapeHtml(truncateText(String(s.name || "Talaba"), 36))}</b>: ${s.correct} to'g'ri, ${s.wrong} xato`
       )
       .join("\n");
     if (sortedEntries.length > 3) {
@@ -725,18 +893,46 @@ function formatPublicPodium(scores) {
   return { body, sortedEntries, top3 };
 }
 
-function generateGhostCoachAdvice(userData, session, categories) {
+function formatLeaderboardLinesSafe(sortedEntries, medals, maxChars = 2800, maxRows = 25) {
+  if (!Array.isArray(sortedEntries) || sortedEntries.length === 0) {
+    return "😔 Hech kim javob bermadi.";
+  }
+  const lines = [];
+  let len = 0;
+  for (let i = 0; i < Math.min(sortedEntries.length, maxRows); i++) {
+    const s = sortedEntries[i];
+    const safeName = escapeHtml(truncateText(String(s.name || "Talaba"), 36));
+    const line = `${medals[i] ?? "🔸"} <b>${safeName}</b>: ${s.correct || 0} to'g'ri, ${s.wrong || 0} xato`;
+    if (lines.length > 0 && len + line.length + 1 > maxChars) break;
+    lines.push(line);
+    len += line.length + 1;
+  }
+  let body = lines.join("\n");
+  const remaining = sortedEntries.length - lines.length;
+  if (remaining > 0) {
+    body += `\n<i>...va yana ${remaining} nafar ishtirokchi</i>`;
+  }
+  return body;
+}
+
+function generateGhostCoachAdvice(userData, session, categories, totalQuestions = 0) {
   const correct = userData?.correct || 0;
   const wrong = userData?.wrong || 0;
   const totalAnswered = correct + wrong;
   const pct = totalAnswered > 0 ? Math.round((correct / totalAnswered) * 100) : 0;
+  const unanswered = totalQuestions > 0 ? Math.max(0, totalQuestions - totalAnswered) : 0;
 
   if (totalAnswered === 0) {
     return "🎯 <b>Ghost Coach maslahati:</b> Testda faolroq qatnashib, o'z bilimingizni sinab ko'ring!";
   }
 
-  if (wrong === 0) {
+  // Q-15: "Benuqson g'alaba" faqat barcha savollarga javob berib, 0 xato qilinganda!
+  if (wrong === 0 && (totalQuestions === 0 || totalAnswered >= totalQuestions)) {
     return "🔥 <b>Ghost Coach maslahati:</b> Benuqson g'alaba! Siz barcha savollarga 100% to'g'ri javob berdingiz. Siz haqiqiy chempionsiz!";
+  }
+
+  if (wrong === 0 && unanswered > 0) {
+    return `🎯 <b>Ghost Coach maslahati:</b> Javob berilgan <b>${totalAnswered} ta</b> savolning barchasi to'g'ri! Ammo <b>${unanswered} ta</b> savol javobsiz qoldi. Keyingi safar barchasiga javob berib ko'ring!`;
   }
 
   let weakCategory = null;
@@ -790,7 +986,11 @@ function generatePersonalAnalysis(userId, session) {
   const correct = userData.correct || 0;
   const wrong = userData.wrong || 0;
   const totalAnswered = correct + wrong;
+  const totalQuestions = Number(session?.totalMarathonQuestions) ||
+    (Array.isArray(session?.sessionQuestions) && session.sessionQuestions.length > 0 ? session.sessionQuestions.length : 0) ||
+    totalAnswered;
   const accuracy = totalAnswered > 0 ? Math.round((correct / totalAnswered) * 100) : 0;
+  const overallAccuracy = totalQuestions > 0 ? Math.round((correct / totalQuestions) * 100) : accuracy;
   const totalTimeMs = userData.totalTimeMs || 0;
   const timeFormatted = `${(totalTimeMs / 1000).toFixed(1)}s`;
 
@@ -842,7 +1042,7 @@ function generatePersonalAnalysis(userId, session) {
     categoryBreakdownText = `📂 <b>Mavzular bo'yicha tahlil:</b>\n${lines.join("\n")}`;
   }
 
-  const ghostCoachAdvice = generateGhostCoachAdvice(userData, session, categories);
+  const ghostCoachAdvice = generateGhostCoachAdvice(userData, session, categories, totalQuestions);
 
   // Mistakes review formatting
   let mistakesText = "";
@@ -869,6 +1069,7 @@ function generatePersonalAnalysis(userId, session) {
     `━━━━━━━━━━━━━━━━\n` +
     `✅ To'g'ri javoblar:    <b>${correct} ta</b>\n` +
     `❌ Noto'g'ri javoblar: <b>${wrong} ta</b>\n` +
+    `📝 Javob berildi:      <b>${totalAnswered} / ${totalQuestions}</b>\n` +
     `🎯 Aniqlik ko'rsatkichi: <b>${accuracy}%</b>\n` +
     `━━━━━━━━━━━━━━━━\n\n` +
     (categoryBreakdownText ? `${categoryBreakdownText}\n\n` : "") +
@@ -886,7 +1087,9 @@ function generatePersonalAnalysis(userId, session) {
     correct,
     wrong,
     totalAnswered,
+    totalQuestions,
     accuracy,
+    overallAccuracy,
     totalTimeMs,
     timeFormatted,
     categories,
@@ -907,10 +1110,22 @@ async function cbMyGroupQuizResult(ctx, testSession = null) {
     return ctx.answerCbQuery("ℹ️ Ushbu funksiya hozirda faol emas.", { show_alert: true });
   }
 
-  let session = testSession;
+  // BUG-012: Telegraf may pass `next` function as 2nd argument — never treat a function as testSession
+  let session = (testSession && typeof testSession === 'object') ? testSession : null;
   if (!session && chatId) {
-    session = (await sessionService.getActiveTest(chatId)) ||
-      (await getLastGroupQuiz(chatId));
+    const cbData = String(ctx.callbackQuery?.data || '');
+    const matchAttempt = cbData.match(/^my_group_quiz_result:([a-zA-Z0-9_-]+)$/);
+    if (matchAttempt) {
+      const attemptId = matchAttempt[1];
+      try {
+        const raw = await redisConnection.get(`last_group_quiz:${chatId}:${attemptId}`);
+        if (raw) session = JSON.parse(raw);
+      } catch {}
+    }
+    if (!session) {
+      session = (await sessionService.getActiveTest(chatId)) ||
+        (await getLastGroupQuiz(chatId));
+    }
   }
 
   const rawGroupScores = session?.groupScores && Object.keys(session.groupScores).length > 0
@@ -946,6 +1161,10 @@ async function cbMyGroupQuizResult(ctx, testSession = null) {
           total: analysis.total,
           percentile: analysis.percentile,
           correct: analysis.correct,
+          wrong: analysis.wrong,
+          totalAnswered: analysis.totalAnswered,
+          totalQuestions: analysis.totalQuestions,
+          accuracy: analysis.accuracy,
           timeFormatted: analysis.timeFormatted,
           advice: analysis.ghostCoachAdvice,
         },
@@ -1006,14 +1225,16 @@ async function cbMyGroupQuizResult(ctx, testSession = null) {
 // ─── TESTNI YAKUNLASH VA NATIJALARNI HISOBLASH ─────────────────
 async function finishTest(chatId, telegram) {
   let isMarathonContinuing = false;
-  const unlock = await mutex.lock(`finish:${chatId}`);
+  // Unified mutex `poll:${chatId}` prevents answer/timeout/finish races (Q-19)
+  const unlock = await mutex.lock(`poll:${chatId}`);
   let session;
   try {
     session = await sessionService.getActiveTest(chatId);
     if (!session || session.finished || session.isFinished) return;
     session.finished = true;
     session.isFinished = true;
-    session.questionState = "FINISHED";
+    session.questionState = QUIZ_STATES.FINISHED;
+    bumpRevision(session);
     await sessionService.setActiveTest(chatId, session);
   } finally {
     unlock();
@@ -1028,30 +1249,37 @@ async function finishTest(chatId, telegram) {
 
   await activePollsCache.delete(session.pollId);
   if (session.chatType !== "private") {
+    const atomicScores = await groupScoreStore.loadGroupScores({ attemptId: session.attemptId, chatId });
     const groupEntry = await groupTestCache.get(chatId);
-    if (groupEntry) {
+    if (atomicScores && Object.keys(atomicScores).length > 0) {
+      session.groupScores = atomicScores;
+    } else if (groupEntry) {
       session.groupScores = groupEntry.scores;
     }
     await groupTestCache.delete(chatId);
+    await groupScoreStore.clearGroupScores({ attemptId: session.attemptId, chatId });
   }
   const tId = session.testId;
   const sid = String(tId);
   const tName = resolveTestName(tId, session.blockName);
   const subjName = SUBJECTS[session.subjectKey] || session.subjectKey;
-  const elapsed = Math.floor((Date.now() - session.startTime) / 1000);
+  // Q-06: Pause davrini hisoblamasdan faqat faol test vaqtini hisoblaymiz
+  const elapsed = computeActiveElapsedSeconds(session);
   const time = `${Math.floor(elapsed / 60)
     .toString()
     .padStart(2, "0")}:${(elapsed % 60).toString().padStart(2, "0")}`;
 
+  const resultId = session.attemptId || generateAttemptId();
+  const pendingOpId = generateOpId();
   let text;
   let buttons = [];
 
   try {
     if (session.chatType === "private") {
       // ─── SHAXSIY TEST YAKUNI ───
-      // UX FLOW: Xatolar qaysi blokdan ekanligi va oldingi natijani xotiraga yozamiz
+      // Q-08/Q-09: Xatolar va metadata resultId (attemptId) bilan alohida saqlanadi
       const isUgc = String(tId).startsWith('ugc_') || Boolean(session.creatorId) || Boolean(session.subjectId) || Boolean(session.isUgc);
-      await redisConnection.set(`mistakes_meta:${chatId}`, JSON.stringify({
+      const metaPayload = JSON.stringify({
         subjectKey: session.subjectKey,
         testId: tId,
         blockName: tName,
@@ -1059,29 +1287,51 @@ async function finishTest(chatId, telegram) {
         wrong: session.wrong,
         isUgc: isUgc,
         subjectId: session.subjectId || null,
-      }), "EX", 3600).catch(() => { });
+        resultId,
+      });
+      await redisConnection.set(`mistakes_meta:${chatId}`, metaPayload, "EX", 3600).catch(() => { });
+      await redisConnection.set(`mistakes_meta:${chatId}:${resultId}`, metaPayload, "EX", 3600).catch(() => { });
 
       if (Array.isArray(session.mistakes) && session.mistakes.length > 0) {
         await lastMistakesCache.set(chatId, session.mistakes).catch(() => { });
-      } else if (sid === "retry" || sid.startsWith("retry_")) {
+        await redisConnection.set(`mistakes:${chatId}:${resultId}`, JSON.stringify(session.mistakes), "EX", 3600).catch(() => { });
+      } else {
+        // Q-08: Xatosiz yangi testdan keyin eski tahlil keshda qolmasin
         await lastMistakesCache.clear(chatId).catch(() => {});
       }
 
       const answeredTotal = session.correct + session.wrong;
       const totalQuestions = session.sessionQuestions.length || answeredTotal;
-      const skipped = Math.max(0, totalQuestions - answeredTotal);
+      const technicalSkipped = Number(session.technicalSkipped) || 0;
+      const skipped = Math.max(0, totalQuestions - answeredTotal - technicalSkipped);
       const pct = safePercent(session.correct, totalQuestions);
 
+      let statsNotice = "";
       if (answeredTotal > 0) {
-        dbService.updateUserStats(
+        try {
+          const statsOutcome = await dbService.updateUserStats(
             chatId,
             session.correct,
             session.wrong + skipped,
             session.subjectKey,
             tId,
             session.mistakes,
-          )
-          .catch((e) => console.error("Stats update error:", e.message));
+            {
+              subjectId: session.subjectId || null,
+              subjectKey: session.subjectKey || null,
+              sourceType: isUgc ? 'ugc' : 'official',
+              eventId: resultId,
+            },
+          );
+          if (statsOutcome?.outcome === 'PENDING') {
+            statsNotice = `\n\n⏳ <i>Natijangiz navbatga olindi va baza tiklanishi bilan avtomatik saqlanadi.</i>`;
+          } else if (statsOutcome?.outcome === 'FAILED') {
+            statsNotice = `\n\n⚠️ <i>Natijani bazaga saqlashda vaqtinchalik xatolik yuz berdi.</i>`;
+          }
+        } catch (e) {
+          console.error("Stats update error:", e.message);
+          statsNotice = `\n\n⚠️ <i>Natijani bazaga saqlashda vaqtinchalik xatolik yuz berdi.</i>`;
+        }
       }
 
       if (session.shelfFolder) {
@@ -1104,11 +1354,13 @@ async function finishTest(chatId, telegram) {
       // Telemetry
       logger.info("test:finish", {
         chatId,
+        attemptId: resultId,
         subject: session.subjectKey,
         testId: tId,
         correct: session.correct,
         wrong: session.wrong,
         skipped,
+        technicalSkipped,
         percent: pct,
         elapsed,
       });
@@ -1125,6 +1377,10 @@ async function finishTest(chatId, telegram) {
         funFeedback = `\n\n😅 <b>Oups...</b> Bugun yulduzlar siz tomonda emas shekilli. Taslim bo'lish yo'q! Xatolarni qayta ishlab, tezda «qasos» oling! ⚔️\n\n👇 Quyidagi <b>«🔄 Xatolar ustida ishlash»</b> tugmasini bosing.`;
       }
 
+      const techLine = technicalSkipped > 0
+        ? `⚠️ Texnik skip: <b>${technicalSkipped} ta</b>\n`
+        : "";
+
       text =
         `🏁 <b>Test Yakunlandi!</b>\n\n` +
         `📚 ${escapeHtml(subjName)} — ${escapeHtml(tName)}\n` +
@@ -1133,19 +1389,26 @@ async function finishTest(chatId, telegram) {
         `✅ To'g'ri:    <b>${session.correct} ta</b>\n` +
         `❌ Xato:       <b>${session.wrong} ta</b>\n` +
         `⏭ O'tkazildi: <b>${skipped} ta</b>\n` +
+        techLine +
         `━━━━━━━━━━━━━━━━\n\n` +
         `🎯 Natija: <b>${pct}%</b> — ${grade(pct)}\n` +
         `⏱ Vaqt: <b>${time}</b>` +
-        funFeedback;
+        funFeedback +
+        statsNotice;
 
       let saveTestId = tId;
       if (saveTestId === "mock" || saveTestId === "adaptive" || saveTestId === "retry") {
         saveTestId = `${saveTestId}_${Date.now()}`;
       }
       const shelfData = {
+        pendingOpId,
+        attemptId: session.attemptId || null,
         testId: saveTestId,
         testName: tName,
         subject: session.subjectKey,
+        subjectId: session.subjectId || null,
+        creatorId: session.creatorId || null,
+        isUgc,
         questions: session.sessionQuestions || [],
         progress: {
           current_index: session.sessionQuestions.length,
@@ -1154,25 +1417,27 @@ async function finishTest(chatId, telegram) {
         },
       };
 
-      // Redisga 24 soatga (86400 soniya) saqlaymiz! Endi server o'chib yonsa ham yo'qolmaydi.
+      const shelfSerialized = JSON.stringify(shelfData);
       await redisConnection
-        .set(`shelf_pending:${chatId}`, JSON.stringify(shelfData), "EX", 86400)
+        .set(`shelf_pending:${chatId}:${pendingOpId}`, shelfSerialized, "EX", 86400)
+        .catch((e) => console.error("Redis shelf op save error:", e));
+      await redisConnection
+        .set(`shelf_pending:${chatId}`, shelfSerialized, "EX", 86400)
         .catch((e) => console.error("Redis shelf save error:", e));
 
       // 🔴 FIX: ReferenceError ning oldi olindi va to'g'ri hisob-kitob kiritildi
       const mistakesCount = (session.mistakes || []).length;
-      buttons = await buildFinishButtons(tId, session.subjectKey, mistakesCount, session);
+      buttons = await buildFinishButtons(tId, session.subjectKey, mistakesCount, { ...session, chatId }, { resultId, pendingOpId });
     } else {
-      const groupEntry = await groupTestCache.get(chatId);
-      if (groupEntry) {
-        session.groupScores = groupEntry.scores;
-        await groupTestCache.delete(chatId);
+      // Q-14: Marafon bloklari sonini to'g'ri hisoblash
+      if (session.isMarathon) {
+        session.completedBlocksCount = (Number(session.completedBlocksCount) || 0) + (session.forceStopped && (session.qIdx || 0) === 0 ? 0 : 1);
       }
 
       // Marafon bo'lsa, oraliq natijalarni global reytingga qo'shamiz
       if (session.isMarathon) {
         if (!session.marathonGlobalScores) session.marathonGlobalScores = {};
-        for (const [uid, sc] of Object.entries(session.groupScores)) {
+        for (const [uid, sc] of Object.entries(session.groupScores || {})) {
           if (!session.marathonGlobalScores[uid]) {
             session.marathonGlobalScores[uid] = {
               userId: uid,
@@ -1205,27 +1470,15 @@ async function finishTest(chatId, telegram) {
 
       const targetUserId = session.initiatorId || session.creatorId || session.userId || null;
       const isPodiumEnabled = featureFlagService.isFeatureEnabledSync('FEATURE_TOP3_PODIUM', targetUserId, { chatId, isGroup: true });
+      const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"];
 
       let body = "";
       if (isPodiumEnabled) {
         const podiumRes = formatPublicPodium(scoresToUse);
         body = podiumRes.body;
       } else {
-        const entries = Object.values(scoresToUse || {});
-        const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"];
-        const sortedEntries = entries.sort((a, b) => (b.correct || 0) - (a.correct || 0));
-        const topEntries = sortedEntries.slice(0, 25);
-        body = topEntries.length
-          ? topEntries
-            .map(
-              (s, i) =>
-                `${medals[i] ?? "🔸"} <b>${escapeHtml(s.name)}</b>: ${s.correct} to'g'ri, ${s.wrong} xato`,
-            )
-            .join("\n")
-          : "😔 Hech kim javob bermadi.";
-        if (sortedEntries.length > 25) {
-          body += `\n<i>...va yana ${sortedEntries.length - 25} nafar ishtirokchi</i>`;
-        }
+        const sortedEntries = sortGroupScores(scoresToUse || {});
+        body = formatLeaderboardLinesSafe(sortedEntries, medals, 2800, 25);
       }
 
       // MARAFON: Agar hali bloklar qolgan bo'lsa
@@ -1237,9 +1490,11 @@ async function finishTest(chatId, telegram) {
         session.currentBlockIdx++;
         const nextBlock = session.marathonBlocks[session.currentBlockIdx];
         const { prepareShuffledQuestions } = require("../core/questionUtils");
-        session.sessionQuestions = prepareShuffledQuestions(
-          nextBlock.questions,
-        );
+        const { loadMarathonBlockQuestions } = require("../domain/quiz/marathonBlockRefs");
+        const nextRawQuestions = await loadMarathonBlockQuestions(nextBlock, {
+          subjectKey: session.subjectKey,
+        });
+        session.sessionQuestions = prepareShuffledQuestions(nextRawQuestions);
         session.testId = nextBlock.id || nextBlock.test_id;
         session.blockName = nextBlock.block_name;
         session.qIdx = 0;
@@ -1251,6 +1506,7 @@ async function finishTest(chatId, telegram) {
         session.isFinished = false;
         session.questionState = "PREPARING";
         session.transitionLock = null;
+        bumpRevision(session);
 
         await sessionService.setActiveTest(chatId, session);
 
@@ -1262,7 +1518,7 @@ async function finishTest(chatId, telegram) {
           interButtons.push([
             {
               text: "📊 Mening Tahlilim (Faqat Menga)",
-              callback_data: "my_group_quiz_result",
+              callback_data: safeCallbackData(`my_group_quiz_result:${resultId}`, 64),
             },
           ]);
         }
@@ -1282,12 +1538,18 @@ async function finishTest(chatId, telegram) {
         if (session.messageThreadId) interOpts.message_thread_id = session.messageThreadId;
         await telegram.sendMessage(chatId, text, interOpts);
 
-        // 5 daqiqalik marafon avto-finish taymeri (BUG-07 fix)
+        // 5 daqiqalik marafon avto-finish taymeri (BUG-07 / Q-13 fix)
         try {
           const { quizTimerQueue } = require("../jobs/queues");
           await quizTimerQueue.add(
             "timeout",
-            { chatId, qIdx: -1, isMarathonWait: true },
+            {
+              chatId,
+              qIdx: -1,
+              isMarathonWait: true,
+              attemptId: session.attemptId || null,
+              expectedBlockIdx: session.currentBlockIdx,
+            },
             { jobId: `marathon_wait:${chatId}:${session.currentBlockIdx}`, delay: 5 * 60 * 1000, removeOnComplete: true }
           );
         } catch {}
@@ -1323,22 +1585,15 @@ async function finishTest(chatId, telegram) {
             const res = formatPublicPodium(session.marathonGlobalScores);
             globalBody = res.body;
           } else {
-            const globalEntries = Object.values(session.marathonGlobalScores || {}).sort((a, b) => (b.correct || 0) - (a.correct || 0));
-            const topGlobal = globalEntries.slice(0, 25);
-            const medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"];
-            globalBody = topGlobal.length
-              ? topGlobal
-                .map(
-                  (s, i) =>
-                    `${medals[i] ?? "🔸"} <b>${escapeHtml(s.name)}</b>: ${s.correct} to'g'ri, ${s.wrong} xato`,
-                )
-                .join("\n")
-              : "😔 Hech kim javob bermadi.";
-            if (globalEntries.length > 25) {
-              globalBody += `\n<i>...va yana ${globalEntries.length - 25} nafar ishtirokchi</i>`;
-            }
+            const globalEntries = sortGroupScores(session.marathonGlobalScores || {});
+            globalBody = formatLeaderboardLinesSafe(globalEntries, medals, 2800, 25);
           }
-          text = `🏆 <b>MARAFON YAKUNLANDI!</b>\n\n📚 Fan: <b>${escapeHtml(subjName)}</b>\nJami: <b>${session.marathonBlocks.length} ta blok</b> o'ynaldi\n⏱ Umumiy vaqt: <b>${time}</b>\n\n👑 <b>YAKUNIY CHEMPIONLAR REYTINGI:</b>\n${globalBody}`;
+          const totalBlocks = Array.isArray(session.marathonBlocks) ? session.marathonBlocks.length : 0;
+          const completedBlocks = Math.min(totalBlocks, Math.max(0, Number(session.completedBlocksCount) || 0));
+          const blockSummary = session.forceStopped && completedBlocks < totalBlocks
+            ? `Yakunlandi: <b>${completedBlocks} / ${totalBlocks} ta blok</b> (erta to'xtatildi)`
+            : `Jami: <b>${completedBlocks || totalBlocks} ta blok</b> o'ynaldi`;
+          text = `🏆 <b>MARAFON YAKUNLANDI!</b>\n\n📚 Fan: <b>${escapeHtml(subjName)}</b>\n${blockSummary}\n⏱ Umumiy vaqt: <b>${time}</b>\n\n👑 <b>YAKUNIY CHEMPIONLAR REYTINGI:</b>\n${globalBody}`;
         } else {
           text = `🏁 <b>Musobaqa Yakunlandi!</b>\n\n📚 Fan: <b>${escapeHtml(subjName)}</b>\n🔖 Blok: <b>${escapeHtml(tName)}</b>\n⏱ Vaqt: <b>${time}</b>\n\n🏆 <b>Yakuniy Reyting:</b>\n${body}`;
         }
@@ -1348,7 +1603,7 @@ async function finishTest(chatId, telegram) {
           buttons.push([
             Markup.button.callback(
               "📊 Mening Tahlilim (Faqat Menga)",
-              "my_group_quiz_result",
+              safeCallbackData(`my_group_quiz_result:${resultId}`, 64),
             ),
           ]);
         }
@@ -1374,7 +1629,9 @@ async function finishTest(chatId, telegram) {
   } finally {
     if (session?.chatType !== "private" && session) {
       lastGroupQuizCache.set(chatId, session);
-      await redisConnection.set(`last_group_quiz:${chatId}`, JSON.stringify(session), "EX", 86400).catch(() => {});
+      const serialized = JSON.stringify(session);
+      await redisConnection.set(`last_group_quiz:${chatId}`, serialized, "EX", 86400).catch(() => {});
+      await redisConnection.set(`last_group_quiz:${chatId}:${resultId}`, serialized, "EX", 86400).catch(() => {});
     }
     if (session?.pollId)
       await sessionService.deletePollChat(session.pollId).catch(() => { });
@@ -1392,21 +1649,39 @@ async function handlePollAnswer(pollAnswer, telegram) {
     return;
   }
 
-  const cachedPoll = await activePollsCache.get(pollId);
-  if (cachedPoll) {
-    const { chatId, correct_index, qData } = cachedPoll;
-    
-    const unlockGroup = await mutex.lock(`poll:${chatId}`);
-    try {
+  // Avval chatId ni aniqlaymiz (faqat lock olish uchun); barcha holat tekshiruvlari LOCK ICHIDA qayta bajariladi!
+  const peekPoll = await activePollsCache.get(pollId);
+  const peekChatId = peekPoll?.chatId ?? await sessionService.getPollChat(pollId);
+  if (!peekChatId) return;
+
+  const unlockGroup = await mutex.lock(`poll:${peekChatId}`);
+  let shouldSendNextPrivate = false;
+  let privateNextMeta = null;
+  try {
+    const cachedPoll = await activePollsCache.get(pollId);
+    const session = await sessionService.getActiveTest(peekChatId);
+
+    if (cachedPoll) {
+      const { chatId, correct_index, qData } = cachedPoll;
+
+      // BUG-007 / Q-16: Lock ichida poll va sessiya holatini qayta tekshiramiz
+      if (session && !canProcessPollAnswer(session, {
+        attemptId: cachedPoll.attemptId || null,
+        pollId,
+        expectedIdx: cachedPoll.qIdx ?? null,
+      })) {
+        return;
+      }
+
       const voter = pollAnswer.user || pollAnswer.voter_chat;
       if (!voter) return;
       const uId = voter.id;
+
       // Guruh testida bitta foydalanuvchi bir savolga faqat 1 marta ovoz berishi mumkin (dublyajni oldini olish)
-      const added = await redisConnection.sadd(`poll_voters:${pollId}`, String(uId)).catch(() => 1);
-      if (added === 0) {
+      const isFirstVote = await groupScoreStore.claimVote(pollId, uId);
+      if (!isFirstVote) {
         return;
       }
-      redisConnection.expire(`poll_voters:${pollId}`, 600).catch(() => {});
 
       const isCorrect = pollAnswer.option_ids[0] === correct_index;
       const uName = pollAnswer.user
@@ -1416,11 +1691,33 @@ async function handlePollAnswer(pollAnswer, telegram) {
         : (pollAnswer.voter_chat?.title || "Kanal");
       userNameCache.set(uId, uName);
 
+      const responseTimeMs = cachedPoll.sentAt ? Math.max(0, Date.now() - cachedPoll.sentAt) : 0;
+      const mistakeObj = isCorrect ? null : {
+        questionId: qData.questionId || cachedPoll.questionId || null,
+        question: qData.question,
+        correct_ans: qData.correct_text || qData.options[qData.correct_index],
+        wrong_ans: qData.options[pollAnswer.option_ids[0]],
+        options: qData.options,
+        correct_index: qData.correct_index,
+        category: qData.category || qData.topic || null,
+      };
+
+      // BUG-008: Redis Hash/Set atomik hisoblagich (multi-instance xavfsiz)
+      await groupScoreStore.recordGroupAnswer({
+        attemptId: session?.attemptId || cachedPoll.attemptId || null,
+        chatId,
+        userId: uId,
+        userName: uName,
+        isCorrect,
+        responseTimeMs,
+        mistake: mistakeObj,
+      });
+
+      // Backward-compatible groupTestCache sync (existing tests inspect groupTestCache)
       let groupEntry = await groupTestCache.get(chatId);
       if (!groupEntry) {
         groupEntry = { scores: {} };
       }
-
       if (!groupEntry.scores[uId]) {
         groupEntry.scores[uId] = {
           userId: uId,
@@ -1431,35 +1728,19 @@ async function handlePollAnswer(pollAnswer, telegram) {
           mistakes: [],
         };
       }
-
       const sc = groupEntry.scores[uId];
-      if (typeof sc.totalTimeMs !== "number") {
-        sc.totalTimeMs = 0;
-      }
-      if (cachedPoll.sentAt) {
-        const delta = Math.max(0, Date.now() - cachedPoll.sentAt);
-        sc.totalTimeMs += delta;
-      }
-
+      if (typeof sc.totalTimeMs !== "number") sc.totalTimeMs = 0;
+      sc.totalTimeMs += responseTimeMs;
       if (isCorrect) {
         sc.correct++;
       } else {
         sc.wrong++;
-        sc.mistakes.push({
-          question: qData.question,
-          correct_ans: qData.correct_text || qData.options[qData.correct_index],
-          wrong_ans: qData.options[pollAnswer.option_ids[0]],
-          options: qData.options,
-          correct_index: qData.correct_index,
-          category: qData.category || qData.topic || null,
-        });
+        sc.mistakes.push(mistakeObj);
       }
       await groupTestCache.set(chatId, groupEntry);
 
       // Guruh testida barcha kutish zalida ro'yxatdan o'tganlar javob berganini tekshiramiz
-      const voterCount = typeof redisConnection.scard === 'function'
-        ? await redisConnection.scard(`poll_voters:${pollId}`).catch(() => 0)
-        : 0;
+      const voterCount = await groupScoreStore.getVoterCount(pollId);
 
       // Agar Kutish zalida "Avto-o'tish" O'CHIRILGAN bo'lsa, 30 soniyalik taymer o'zi yakunlaydi (BUG-06 fix):
       if (!cachedPoll.autoAdvance) {
@@ -1474,12 +1755,10 @@ async function handlePollAnswer(pollAnswer, telegram) {
       let readyVoterCount = 0;
       if (readySet) {
         if (readySet.has(String(uId))) {
-          await redisConnection.sadd(`poll_ready_voters:${pollId}`, String(uId)).catch(() => {});
-          redisConnection.expire(`poll_ready_voters:${pollId}`, 600).catch(() => {});
+          // Recorded in Redis set `poll_ready_voters:${pollId}` via groupScoreStore
+          await groupScoreStore.recordReadyVote(pollId, uId);
         }
-        readyVoterCount = typeof redisConnection.scard === 'function'
-          ? await redisConnection.scard(`poll_ready_voters:${pollId}`).catch(() => 0)
-          : 0;
+        readyVoterCount = await groupScoreStore.getReadyVoterCount(pollId);
       } else {
         readyVoterCount = voterCount;
       }
@@ -1488,7 +1767,6 @@ async function handlePollAnswer(pollAnswer, telegram) {
       if (expCount < 2) return;
       if (expCount >= 2 && voterCount < expCount) return;
       if (readySet && readyVoterCount < expCount) return;
-      const session = await sessionService.getActiveTest(chatId);
       if (
         session &&
         session.status !== "paused" &&
@@ -1498,12 +1776,14 @@ async function handlePollAnswer(pollAnswer, telegram) {
         (session.expectedParticipantsCount >= 2 || (readySet && readySet.size >= 2)) &&
         readyVoterCount >= (readySet ? readySet.size : session.expectedParticipantsCount) &&
         session.transitionLock !== session.qIdx &&
-        session.questionState !== "TRANSITIONING"
+        session.questionState !== QUIZ_STATES.TRANSITIONING
       ) {
         session.transitionLock = session.qIdx;
-        session.questionState = "TRANSITIONING";
+        session.questionState = QUIZ_STATES.TRANSITIONING;
         session.consecutiveTimeouts = 0;
         session.qIdx++;
+        const expectedRev = bumpRevision(session);
+        const expectedAttemptId = session.attemptId || null;
         await sessionService.setActiveTest(chatId, session);
 
         await cancelSessionTimer(session, chatId);
@@ -1518,8 +1798,10 @@ async function handlePollAnswer(pollAnswer, telegram) {
             unlockNext = await mutex.lock(`poll:${chatId}`);
             const freshSession = await sessionService.getActiveTest(chatId);
             if (!freshSession || freshSession.finished || freshSession.status === 'paused') return;
+            if (expectedAttemptId && freshSession.attemptId && freshSession.attemptId !== expectedAttemptId) return;
+            if (freshSession.revision && expectedRev && freshSession.revision !== expectedRev) return;
             if (freshSession.qIdx !== expectedNextIdx) return;
-            freshSession.questionState = "ACTIVE";
+            freshSession.questionState = QUIZ_STATES.ACTIVE;
             await sendNextQuestion(chatId, telegram);
           } catch (err) {
             logger.error('handlePollAnswer delayed sendNextQuestion error:', { chatId, error: err?.message });
@@ -1529,33 +1811,26 @@ async function handlePollAnswer(pollAnswer, telegram) {
         }, 1000);
         if (advanceTimer.unref) advanceTimer.unref();
       }
-    } finally {
-      unlockGroup();
-    }
-    return;
-  }
-
-  const chatId = await sessionService.getPollChat(pollId);
-  if (!chatId) return;
-
-  const unlock = await mutex.lock(`poll:${chatId}`);
-  try {
-    const session = await sessionService.getActiveTest(chatId);
-    if (!session || session.finished || session.isFinished || session.pollId !== pollId || session.chatType !== "private")
       return;
+    }
 
-    // Race condition guard: agar savol allaqachon keyingisiga o'tgan bo'lsa yoki o'tish jarayonida bo'lsa
-    if (session.transitionLock === session.qIdx || session.questionState === "TRANSITIONING") {
+    // ─── SHAXSIY TEST JAVOBI (unified poll lock ichida) ───
+    if (!session || session.chatType !== "private") return;
+    if (!canProcessPollAnswer(session, { pollId })) return;
+
+    // Race condition guard
+    if (session.transitionLock === session.qIdx || session.questionState === QUIZ_STATES.TRANSITIONING) {
       return;
     }
     session.transitionLock = session.qIdx;
-    session.questionState = "TRANSITIONING";
-    await sessionService.setActiveTest(chatId, session);
+    session.questionState = QUIZ_STATES.TRANSITIONING;
+    bumpRevision(session);
+    await sessionService.setActiveTest(peekChatId, session);
 
     const qData = session.sessionQuestions[session.qIdx];
     const isCorrect = pollAnswer.option_ids[0] === qData.correct_index;
     const voter = pollAnswer.user || pollAnswer.voter_chat;
-    const uId = voter ? voter.id : chatId;
+    const uId = voter ? voter.id : peekChatId;
     const uName = pollAnswer.user
       ? [pollAnswer.user.first_name, pollAnswer.user.last_name]
           .filter(Boolean)
@@ -1564,56 +1839,70 @@ async function handlePollAnswer(pollAnswer, telegram) {
     userNameCache.set(uId, uName);
 
     session.consecutiveTimeouts = 0;
-    await safeStopPoll(telegram, chatId, session.msgId);
-
+    await safeStopPoll(telegram, peekChatId, session.msgId);
     await sessionService.deletePollChat(pollId).catch(() => {});
-
-    // Pending savol taymerini BullMQ navbatidan bekor qilamiz
-    await cancelSessionTimer(session, chatId);
+    await cancelSessionTimer(session, peekChatId);
 
     if (isCorrect) {
       session.correct++;
     } else {
       session.wrong++;
       session.mistakes.push({
+        questionId: qData.questionId || null,
         question: qData.question,
         correct_ans: qData.correct_text || qData.options[qData.correct_index],
         wrong_ans: qData.options[pollAnswer.option_ids[0]],
-        options: qData.options, // <--- SHU QATOR QO'SHILADI
+        options: qData.options,
         correct_index: qData.correct_index,
       });
     }
 
     session.qIdx++;
-    await sessionService.setActiveTest(chatId, session);
-    // 600ms pauza: foydalanuvchi to'g'ri/xato animatsiyasini ko'rishi va Telegram rate limitiga tushmaslik uchun
-    await new Promise(r => setTimeout(r, 600));
-    await sendNextQuestion(chatId, telegram);
+    const nextRev = bumpRevision(session);
+    await sessionService.setActiveTest(peekChatId, session);
+    shouldSendNextPrivate = true;
+    privateNextMeta = {
+      attemptId: session.attemptId || null,
+      expectedNextIdx: session.qIdx,
+      expectedRev: nextRev,
+    };
   } finally {
-    unlock();
+    unlockGroup();
+  }
+
+  // 600ms pauzani lock tashqarisida kutamiz (/stop yoki boshqa update'lar bloklanmasligi uchun)
+  if (shouldSendNextPrivate && privateNextMeta) {
+    await new Promise(r => setTimeout(r, 600));
+    const unlockNext = await mutex.lock(`poll:${peekChatId}`);
+    try {
+      const freshSession = await sessionService.getActiveTest(peekChatId);
+      if (!freshSession || freshSession.finished || freshSession.isFinished || freshSession.status === 'paused') return;
+      if (privateNextMeta.attemptId && freshSession.attemptId && freshSession.attemptId !== privateNextMeta.attemptId) return;
+      if (freshSession.revision && privateNextMeta.expectedRev && freshSession.revision !== privateNextMeta.expectedRev) return;
+      if (freshSession.qIdx !== privateNextMeta.expectedNextIdx) return;
+      await sendNextQuestion(peekChatId, telegram);
+    } finally {
+      unlockNext();
+    }
   }
 }
 
-async function questionTimeout(chatId, expectedIdx, pollId, telegram) {
-  activePollsCache.delete(pollId);
+async function questionTimeout(chatId, expectedIdx, pollId, telegram, attemptId = null) {
+  // BUG-007 / Q-16: Lock OLISHdan oldin activePollsCache o'chirilmaydi!
   const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     const session = await sessionService.getActiveTest(chatId);
-    if (!session || session.finished || session.isFinished || session.qIdx !== expectedIdx || session.pollId !== pollId)
-      return;
-    // 🛑 Taymer ishlaganda test pauzada bo'lsa, jarayonni e'tiborsiz qoldiramiz (Ignore)
-    if (session.status === "paused") return;
-
-    // Race condition guard: agar savol allaqachon javob berilib keyingisiga o'tgan bo'lsa
-    if (session.transitionLock === expectedIdx || session.questionState === "TRANSITIONING") {
+    if (!canProcessTimeout(session, { attemptId, pollId, expectedIdx })) {
       return;
     }
+
     session.transitionLock = expectedIdx;
-    session.questionState = "TRANSITIONING";
+    session.questionState = QUIZ_STATES.TRANSITIONING;
+    bumpRevision(session);
     await sessionService.setActiveTest(chatId, session);
 
+    await activePollsCache.delete(pollId);
     await safeStopPoll(telegram, chatId, session.msgId);
-
     await sessionService.deletePollChat(pollId).catch(() => {});
 
     const qData = session.sessionQuestions[expectedIdx];
@@ -1623,10 +1912,11 @@ async function questionTimeout(chatId, expectedIdx, pollId, telegram) {
       session.wrong++;
       session.consecutiveTimeouts++;
       session.mistakes.push({
+        questionId: qData.questionId || null,
         question: qData.question,
         correct_ans: qData.correct_text || qData.options[qData.correct_index],
         wrong_ans: "⏳ Vaqt tugadi",
-        options: qData.options, // <--- SHU QATOR QO'SHILADI
+        options: qData.options,
         correct_index: qData.correct_index,
       });
 
@@ -1635,8 +1925,10 @@ async function questionTimeout(chatId, expectedIdx, pollId, telegram) {
         session.qIdx < session.sessionQuestions.length
       ) {
         const remaining = session.sessionQuestions.length - session.qIdx;
-        session.status = "paused";
+        pauseSessionTiming(session);
         await sessionService.setActiveTest(chatId, session);
+        const resumeCb = session.attemptId ? safeCallbackData(`resume_test:${session.attemptId}`, 64) : "resume_test";
+        const finishCb = session.attemptId ? safeCallbackData(`force_finish:${session.attemptId}`, 64) : "force_finish";
         await telegram.sendMessage(
           chatId,
           `⏸ <b>Ouu, qayerdasiz?</b> ☕️\n\n` +
@@ -1651,8 +1943,8 @@ async function questionTimeout(chatId, expectedIdx, pollId, telegram) {
           {
             parse_mode: "HTML",
             ...Markup.inlineKeyboard([
-              [Markup.button.callback("▶️ Davom etaman", "resume_test")],
-              [Markup.button.callback("🏁 Yakunlash", "force_finish")],
+              [Markup.button.callback("▶️ Davom etaman", resumeCb)],
+              [Markup.button.callback("🏁 Yakunlash", finishCb)],
             ]),
           },
         );
@@ -1661,9 +1953,7 @@ async function questionTimeout(chatId, expectedIdx, pollId, telegram) {
     }
 
     if (session.chatType !== "private") {
-      const voterCount = typeof redisConnection.scard === 'function'
-        ? await redisConnection.scard(`poll_voters:${pollId}`).catch(() => 0)
-        : 0;
+      const voterCount = await groupScoreStore.getVoterCount(pollId);
       if (voterCount === 0) {
         session.consecutiveTimeouts = (session.consecutiveTimeouts || 0) + 1;
       } else {
@@ -1677,10 +1967,13 @@ async function questionTimeout(chatId, expectedIdx, pollId, telegram) {
           { parse_mode: "HTML" }
         ).catch(() => {});
         await sessionService.setActiveTest(chatId, session);
+        // Release poll lock before calling finishTest (avoids deadlock under unified lock)
+        unlock();
         return finishTest(chatId, telegram);
       }
     }
 
+    bumpRevision(session);
     await sessionService.setActiveTest(chatId, session);
     await sendNextQuestion(chatId, telegram);
   } finally {
@@ -1692,6 +1985,7 @@ function sweepQuizCaches() {
   try { localActivePolls.sweep(); } catch {}
   try { localGroupCache.sweep(); } catch {}
   try { lastGroupQuizCache.sweep(); } catch {}
+  try { groupScoreStore.sweepGroupScoreCaches(); } catch {}
 }
 
 module.exports = {
@@ -1705,6 +1999,9 @@ module.exports = {
   activePollsCache,
   buildFinishButtons,
   cancelSessionTimer,
+  scheduleLocalQuestionTimer,
+  clearLocalQuestionTimer,
+  _localQuestionTimers: localQuestionTimers,
   sweepQuizCaches,
   // 3D Podium & Ephemeral Knowledge Radar
   sortGroupScores,

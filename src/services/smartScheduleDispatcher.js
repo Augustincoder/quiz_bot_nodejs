@@ -7,6 +7,7 @@ const { normalizeGroupName } = require('./edupageService');
 const { escapeHtml, truncateText, TTLMap, timeToMinutes } = require('../core/utils');
 const { acquireDistributedLock, releaseDistributedLock } = require('../core/mutex');
 const holidayService = require('./holidayService');
+const { evaluateAcademicDayStatus } = require('../domain/schedule/AcademicCalendar');
 const featureFlagService = require('./featureFlagService');
 const errorReporter = require('./errorReporterService');
 
@@ -51,6 +52,27 @@ async function acquireNotificationLock(key, ttlSeconds = 72000) {
     }
   }
   return true;
+}
+
+/**
+ * Releases acquired notification locks if enqueueing (addBulk) fails (QUE-01).
+ * @param {string[]} lockKeys
+ */
+async function releaseNotificationLocks(lockKeys) {
+  if (!Array.isArray(lockKeys) || lockKeys.length === 0) return 0;
+  const unique = [...new Set(lockKeys.filter(Boolean))];
+  for (const key of unique) {
+    minuteLocalDedupe.delete(key);
+  }
+  const redis = getRedisClient();
+  if (redis && !redis.isDummy && typeof redis.del === 'function') {
+    try {
+      await redis.del(...unique);
+    } catch (err) {
+      logger.debug('Redis releaseNotificationLocks error:', { count: unique.length, error: err.message });
+    }
+  }
+  return unique.length;
 }
 
 /**
@@ -166,15 +188,38 @@ async function sendPreEndBellAlert(bot, chatId, currentLesson, nextLesson, build
   }
 }
 
-async function resolveNoteRecipients(note, subscribers) {
+/**
+ * Indexes subscribers by normalized group name once per scheduler tick (PERF-006).
+ * @param {Array<object>} subscribers
+ * @returns {Map<string, Array<object>>}
+ */
+function indexSubscribersByGroup(subscribers) {
+  const byGroup = new Map();
+  if (!Array.isArray(subscribers)) return byGroup;
+  for (const sub of subscribers) {
+    if (!sub || !sub.group_name) continue;
+    const norm = normalizeGroupName(sub.group_name);
+    if (!norm) continue;
+    let bucket = byGroup.get(norm);
+    if (!bucket) {
+      bucket = [];
+      byGroup.set(norm, bucket);
+    }
+    bucket.push(sub);
+  }
+  return byGroup;
+}
+
+async function resolveNoteRecipients(note, subscribers, subscribersByGroup = null) {
   const db = getDbService();
   let recipients = [Number(note.creator_id)];
 
   if (note.is_group_shared && note.group_name) {
     const targetNorm = normalizeGroupName(note.group_name);
-    const fromSubs = (subscribers || [])
-      .filter(u => normalizeGroupName(u.group_name) === targetNorm)
-      .map(u => Number(u.telegram_id));
+    const groupSubs = subscribersByGroup instanceof Map
+      ? (subscribersByGroup.get(targetNorm) || [])
+      : (subscribers || []).filter(u => normalizeGroupName(u.group_name) === targetNorm);
+    const fromSubs = groupSubs.map(u => Number(u.telegram_id));
     let fromDb = [];
     if (fromSubs.length === 0) {
       const groupUsers = await db.getUsersByClassName(note.group_name).catch(() => []);
@@ -186,11 +231,13 @@ async function resolveNoteRecipients(note, subscribers) {
 }
 
 async function deliverNoteReminder(bot, note, subscribers, titleHeader, precomputedRecipients = null, options = {}) {
-  if (!bot || !note) return;
+  const summary = { total: 0, delivered: 0, blocked: 0, failed: 0, skippedAlreadySent: 0 };
+  if (!bot || !note) return summary;
   const { jobId, isUserSentInJob, markUserSentInJob } = options || {};
   const recipients = Array.isArray(precomputedRecipients) && precomputedRecipients.length > 0
     ? precomputedRecipients
     : await resolveNoteRecipients(note, subscribers);
+  summary.total = recipients.length;
 
   const safeTitle = `${titleHeader}\n\n` +
     `📘 <b>Fan:</b> ${escapeHtml(note.subject_name)}\n` +
@@ -200,7 +247,10 @@ async function deliverNoteReminder(bot, note, subscribers, titleHeader, precompu
 
   for (const targetId of recipients) {
     if (jobId && typeof isUserSentInJob === 'function') {
-      if (await isUserSentInJob(jobId, targetId)) continue;
+      if (await isUserSentInJob(jobId, targetId)) {
+        summary.skippedAlreadySent++;
+        continue;
+      }
     }
 
     const isOwner = String(targetId) === String(note.creator_id);
@@ -234,14 +284,21 @@ async function deliverNoteReminder(bot, note, subscribers, titleHeader, precompu
       if (jobId && typeof markUserSentInJob === 'function') {
         await markUserSentInJob(jobId, targetId);
       }
+      summary.delivered++;
       await new Promise(r => setTimeout(r, 40));
     } catch (sendErr) {
       const outcome = await handleDispatcherSendError(sendErr, targetId, options, 'deliverNoteReminder');
-      if (outcome === 'blocked' && jobId && typeof markUserSentInJob === 'function') {
-        await markUserSentInJob(jobId, targetId);
+      if (outcome === 'blocked') {
+        summary.blocked++;
+        if (jobId && typeof markUserSentInJob === 'function') {
+          await markUserSentInJob(jobId, targetId);
+        }
+      } else {
+        summary.failed++;
       }
     }
   }
+  return summary;
 }
 
 let isIntervalTickRunning = false;
@@ -271,6 +328,11 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
       !redis.isDummy
     );
     const queuedJobs = [];
+    const queuedJobLockKeys = [];
+    const enqueueJobWithLock = (job, lockKey) => {
+      queuedJobs.push(job);
+      queuedJobLockKeys.push(lockKey || null);
+    };
 
     const nowTashkent = options?.nowOverride
       ? edupageService.getTashkentNow(options.nowOverride)
@@ -315,6 +377,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
     }
 
     const subscribers = (await db.getAllActiveScheduleSubscribers()) || [];
+    const subscribersByGroup = indexSubscribersByGroup(subscribers);
 
     if (subscribers.length > 0) {
       if (!edupageService.getCachedIndexedDatabaseSync()) {
@@ -323,20 +386,31 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
           logger.warn('runSmartScheduleIntervalTick: EduPage indexed database unavailable');
         }
       }
+      const todayAcademic = evaluateAcademicDayStatus(todayIso, {
+        isDayOff: false,
+        isWorkdayOverride: Boolean(todayStatus?.isOverriddenWorkday),
+      });
+      const tomorrowAcademic = evaluateAcademicDayStatus(tomorrowIso, {
+        isDayOff: false,
+        isWorkdayOverride: Boolean(tomorrowStatus?.isOverriddenWorkday),
+      });
+
       const groupTodayScheduleCache = new Map();
       const getCachedTodayLessons = (groupName) => {
-        if (dayOfWeek === 6) return [];
+        if (!todayAcademic.isStudyDay && !todayStatus?.isOverriddenWorkday) return [];
+        const targetDay = dayOfWeek === 6 && todayStatus?.isOverriddenWorkday ? 0 : dayOfWeek;
         if (!groupTodayScheduleCache.has(groupName)) {
-          groupTodayScheduleCache.set(groupName, scheduleService.getGroupScheduleForDay(groupName, dayOfWeek, nowTashkent));
+          groupTodayScheduleCache.set(groupName, scheduleService.getGroupScheduleForDay(groupName, targetDay, nowTashkent));
         }
         return groupTodayScheduleCache.get(groupName);
       };
 
       const groupTomorrowScheduleCache = new Map();
       const getCachedTomorrowLessons = (groupName) => {
-        if (tomorrowDayOfWeek === 6) return [];
+        if (!tomorrowAcademic.isStudyDay && !tomorrowStatus?.isOverriddenWorkday) return [];
+        const targetDay = tomorrowDayOfWeek === 6 && tomorrowStatus?.isOverriddenWorkday ? 0 : tomorrowDayOfWeek;
         if (!groupTomorrowScheduleCache.has(groupName)) {
-          groupTomorrowScheduleCache.set(groupName, scheduleService.getGroupScheduleForDay(groupName, tomorrowDayOfWeek, tomorrowDate));
+          groupTomorrowScheduleCache.set(groupName, scheduleService.getGroupScheduleForDay(groupName, targetDay, tomorrowDate));
         }
         return groupTomorrowScheduleCache.get(groupName);
       };
@@ -685,17 +759,26 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
         if (currentMinFromMidnight === startMin - 20 || (currentMinFromMidnight >= startMin - 20 && currentMinFromMidnight < startMin - 15)) {
           const lockKey = `note_rem:${note.id}:${note.target_date || todayIso}:${note.target_period || 0}:pre20m`;
           if (await acquireNotificationLock(lockKey, 36000)) {
-            await db.updateNoteStatus(note.id, null, 'notified_before_class');
             const titleHeader = `⏰ <b>Dars boshlanishiga 20 daqiqa qoldi! (${startStr})</b>`;
             if (useQueue) {
-              const recipients = await resolveNoteRecipients(note, subscribers);
-              queuedJobs.push({
+              const recipients = await resolveNoteRecipients(note, subscribers, subscribersByGroup);
+              enqueueJobWithLock({
                 name: 'note-reminder',
-                data: { note, recipients, titleHeader, targetDateIso: note.target_date || todayIso, enqueuedAt: Date.now() },
+                data: {
+                  note,
+                  recipients,
+                  titleHeader,
+                  targetDateIso: note.target_date || todayIso,
+                  targetStatus: 'notified_before_class',
+                  enqueuedAt: Date.now(),
+                },
                 opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
-              });
+              }, lockKey);
             } else {
-              await deliverNoteReminder(bot, note, subscribers, titleHeader);
+              const outcome = await deliverNoteReminder(bot, note, subscribers, titleHeader);
+              if (outcome && (outcome.delivered > 0 || (outcome.total > 0 && outcome.blocked === outcome.total))) {
+                await db.updateNoteStatus(note.id, null, 'notified_before_class');
+              }
             }
           }
         }
@@ -712,19 +795,31 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
           }
         }
         const lockKey = `note_rem:${note.id}:${note.target_date || tomorrowIso}:${note.target_period || 0}:evening`;
-        if (await acquireNotificationLock(lockKey, 43200)) {
-          await db.updateNoteStatus(note.id, null, 'notified_evening');
-          const titleHeader = `🌙 <b>Ertangi dars uchun belgilangan topshiriq:</b>\n` +
-            `📅 <i>${note.target_period}-para (${note.target_start_time || '08:00'})</i>`;
-          if (useQueue) {
-            const recipients = await resolveNoteRecipients(note, subscribers);
-            queuedJobs.push({
+        const titleHeader = `🌙 <b>Ertangi dars uchun belgilangan topshiriq:</b>\n` +
+          `📅 <i>${note.target_period}-para (${note.target_start_time || '08:00'})</i>`;
+        if (useQueue) {
+          if (await acquireNotificationLock(lockKey, 43200)) {
+            const recipients = await resolveNoteRecipients(note, subscribers, subscribersByGroup);
+            const targetDateIso = note.target_date || tomorrowIso;
+            const safeJobId = `note_${note.id}_${targetDateIso}_${note.target_period || 0}_evening`.replace(/[^a-zA-Z0-9_-]/g, '_');
+            // QUE-02: Status is updated ONLY inside workers.js AFTER deliverNoteReminder confirms delivery
+            enqueueJobWithLock({
               name: 'note-reminder',
-              data: { note, recipients, titleHeader, targetDateIso: note.target_date || tomorrowIso, enqueuedAt: Date.now() },
-              opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
-            });
-          } else {
-            await deliverNoteReminder(bot, note, subscribers, titleHeader);
+              data: {
+                note,
+                recipients,
+                titleHeader,
+                targetDateIso,
+                targetStatus: 'notified_evening',
+                enqueuedAt: Date.now(),
+              },
+              opts: { jobId: safeJobId, attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+            }, lockKey);
+          }
+        } else if (await acquireNotificationLock(lockKey, 43200)) {
+          const outcome = await deliverNoteReminder(bot, note, subscribers, titleHeader);
+          if (outcome && (outcome.delivered > 0 || (outcome.total > 0 && outcome.blocked === outcome.total))) {
+            await db.updateNoteStatus(note.id, null, 'notified_evening');
           }
         }
       }
@@ -732,8 +827,14 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
 
     if (useQueue && queuedJobs.length > 0) {
       await ensureQueueResumed(broadcastQueue, 'broadcastQueue');
-      for (let i = 0; i < queuedJobs.length; i += 500) {
-        await broadcastQueue.addBulk(queuedJobs.slice(i, i + 500));
+      for (let i = 0; i < queuedJobs.length; i += 100) {
+        try {
+          await broadcastQueue.addBulk(queuedJobs.slice(i, i + 100));
+        } catch (enqueueErr) {
+          // QUE-01: Release locks for uncommitted batches so next tick retries safely
+          await releaseNotificationLocks(queuedJobLockKeys.slice(i)).catch(() => {});
+          throw enqueueErr;
+        }
       }
       logger.info('Smart schedule interval tick enqueued jobs via BullMQ', { count: queuedJobs.length });
     }
@@ -753,5 +854,7 @@ module.exports = {
   sendPreEndBellAlert,
   deliverNoteReminder,
   resolveNoteRecipients,
+  indexSubscribersByGroup,
   acquireNotificationLock,
+  releaseNotificationLocks,
 };

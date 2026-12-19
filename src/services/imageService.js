@@ -1415,19 +1415,21 @@ async function generateScheduleImage(className, schedule, themeName = 'dark', op
       if (!lessons || lessons.length === 0) { pNum++; continue; }
 
       const lesson = lessons[0];
-      const subjLower = (lesson.subject || '').toLowerCase();
-      let span = (lesson.weight > 1) ? lesson.weight : 1;
+      // BUG-010: Never force span=2 by subject name or weight; only merge when the next slot
+      // actually holds the same continuing lesson so distinct subjects are never hidden.
+      let span = 1;
 
-      if (subjLower.includes('jismoniy madaniyat') || subjLower.includes('jismoniy tarbiya')) {
-        span = 2;
-      }
-
-      if (span === 1) {
-        while (pNum + span <= maxPeriod) {
-          const nxt = schedule[dayIdx][pNum + span];
-          if (nxt && nxt.length > 0 && nxt[0].subject === lesson.subject && nxt[0].teacher === lesson.teacher && nxt[0].room === lesson.room) {
-            span++;
-          } else break;
+      while (pNum + span <= maxPeriod) {
+        const nxt = schedule[dayIdx][pNum + span];
+        if (
+          nxt &&
+          nxt.length > 0 &&
+          ((nxt[0].subject === lesson.subject && nxt[0].teacher === lesson.teacher && nxt[0].room === lesson.room) ||
+            (nxt[0].isContinuation === true && nxt[0].subject === lesson.subject))
+        ) {
+          span++;
+        } else {
+          break;
         }
       }
       if (pNum + span - 1 > maxPeriod) span = maxPeriod - pNum + 1;

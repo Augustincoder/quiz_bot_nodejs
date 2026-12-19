@@ -11,23 +11,33 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-static INDEXER_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap (RST-13)
+
+static INDEXER_POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+
+/// Recoverable Rayon thread pool initializer defaulting to 1 thread for 0.2 vCPU (RST-10, PERF-004).
+pub fn try_get_pool() -> Result<&'static rayon::ThreadPool, String> {
+    INDEXER_POOL
+        .get_or_init(|| {
+            let threads = std::env::var("RUST_RAYON_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 4);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("quiz-rust-{i}"))
+                .build()
+                .map_err(|e| format!("Failed to create bounded rayon thread pool: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
 
 pub fn get_pool() -> &'static rayon::ThreadPool {
-    INDEXER_POOL.get_or_init(|| {
-        let threads = std::env::var("RUST_RAYON_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2)
-            .clamp(1, 4);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("quiz-rust-{i}"))
-            .build()
-            .expect("Failed to create bounded rayon thread pool")
-    })
+    try_get_pool().expect("bounded rayon pool initialized")
 }
 
 #[napi(object)]
@@ -43,6 +53,7 @@ pub struct ClassRecord {
 pub struct ScheduleEntry {
     pub class_id: String,
     pub schedule_json: String,
+    pub schedule_hash: String,
 }
 
 #[napi(object)]
@@ -76,8 +87,8 @@ pub struct IndexedTimetableResult {
 
 #[derive(Debug, Clone)]
 struct SubjectInfo {
-    name: String,
-    color: String,
+    name: Arc<str>,
+    color: Arc<str>,
     weight: i32,
 }
 
@@ -205,12 +216,19 @@ fn escape_room_html(name: &str) -> String {
 }
 
 pub fn decode_raw_bytes(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err("EduPage payload exceeds 64MB memory budget".to_string());
+    }
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut out = Vec::with_capacity(bytes.len().saturating_mul(6));
-        decoder
+        let decoder = GzDecoder::new(bytes);
+        let mut bounded = decoder.take(MAX_DECOMPRESSED_BYTES + 1);
+        let mut out = Vec::with_capacity(bytes.len().saturating_mul(6).min(16 * 1024 * 1024));
+        bounded
             .read_to_end(&mut out)
             .map_err(|e| format!("Failed to gunzip EduPage payload: {e}"))?;
+        if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
+            return Err("Decompressed EduPage payload exceeds 64MB memory budget".to_string());
+        }
         serde_json::from_slice(&out).map_err(|e| format!("Failed to parse gunzipped JSON: {e}"))
     } else {
         serde_json::from_slice(bytes).map_err(|e| format!("Failed to parse EduPage JSON: {e}"))
@@ -263,8 +281,8 @@ pub fn index_timetable_from_bytes(
         ));
     }
 
-    // Classrooms: preserve JS Object.entries key enumeration order
-    let mut rooms_map: HashMap<String, (usize, String)> = HashMap::with_capacity(raw_classrooms.len());
+    // Classrooms: preserve JS Object.entries key enumeration order (RST-03: shared Arc<str>)
+    let mut rooms_map: HashMap<String, (usize, Arc<str>)> = HashMap::with_capacity(raw_classrooms.len());
     for (seq, r) in raw_classrooms.iter().enumerate() {
         let Some(id) = non_empty_str(r.get("id")) else {
             continue;
@@ -272,12 +290,12 @@ pub fn index_timetable_from_bytes(
         let label = non_empty_str(r.get("short"))
             .or_else(|| non_empty_str(r.get("name")))
             .unwrap_or_default();
-        rooms_map.insert(id, (seq, label));
+        rooms_map.insert(id, (seq, Arc::<str>::from(label)));
     }
 
     let mut rooms_ordered: Vec<(String, String)> = rooms_map
         .iter()
-        .map(|(id, (_, label))| (id.clone(), label.clone()))
+        .map(|(id, (_, label))| (id.clone(), label.to_string()))
         .collect();
     rooms_ordered.sort_by(|(ka, _), (kb, _)| match (js_array_index(ka), js_array_index(kb)) {
         (Some(ia), Some(ib)) => ia.cmp(&ib),
@@ -300,13 +318,13 @@ pub fn index_timetable_from_bytes(
         }
     }
 
-    let mut teachers_map: HashMap<String, String> = HashMap::with_capacity(raw_teachers.len());
+    let mut teachers_map: HashMap<String, Arc<str>> = HashMap::with_capacity(raw_teachers.len());
     for t in raw_teachers {
         if let Some(id) = non_empty_str(t.get("id")) {
             let name = non_empty_str(t.get("name"))
                 .or_else(|| non_empty_str(t.get("short")))
                 .unwrap_or_else(|| "?".to_string());
-            teachers_map.insert(id, name);
+            teachers_map.insert(id, Arc::<str>::from(name));
         }
     }
 
@@ -351,7 +369,14 @@ pub fn index_timetable_from_bytes(
             let weight = value_to_i32(s.get("contract_weight"))
                 .filter(|&w| w != 0)
                 .unwrap_or(1);
-            subjects_map.insert(id, SubjectInfo { name, color, weight });
+            subjects_map.insert(
+                id,
+                SubjectInfo {
+                    name: Arc::<str>::from(name),
+                    color: Arc::<str>::from(color),
+                    weight,
+                },
+            );
         }
     }
 
@@ -501,9 +526,9 @@ pub fn index_timetable_from_bytes(
         };
 
         let subj = subjects_map.get(&lesson.subject_id);
-        let subj_name = subj.map(|s| s.name.clone()).unwrap_or_else(|| "?".to_string());
+        let subj_name = subj.map(|s| s.name.to_string()).unwrap_or_else(|| "?".to_string());
         let subj_color = subj
-            .map(|s| s.color.clone())
+            .map(|s| s.color.to_string())
             .unwrap_or_else(|| "#CCCCCC".to_string());
         let subj_weight = subj.map(|s| s.weight).unwrap_or(1);
 
@@ -512,7 +537,7 @@ pub fn index_timetable_from_bytes(
                 .teacher_ids
                 .iter()
                 .filter(|t| !t.is_empty())
-                .map(|t| teachers_map.get(t).map(|s| s.as_str()).unwrap_or(t.as_str()))
+                .map(|t| teachers_map.get(t).map(|s| s.as_ref()).unwrap_or(t.as_str()))
                 .collect();
             if joined.is_empty() {
                 "?".to_string()
@@ -532,7 +557,7 @@ pub fn index_timetable_from_bytes(
                             if label.is_empty() {
                                 r.as_str()
                             } else {
-                                label.as_str()
+                                label.as_ref()
                             }
                         })
                         .unwrap_or(r.as_str())
@@ -593,61 +618,65 @@ pub fn index_timetable_from_bytes(
         }
     }
 
-    // Parallel serialize schedules + compute buildings via bounded rayon pool
-    let schedules_and_buildings: Result<Vec<(ScheduleEntry, BuildingEntry)>, String> = get_pool().install(|| {
-        schedules_order
-            .par_iter()
-            .map(|cid| {
-                let sched = schedules_map
-                    .get(cid)
-                    .ok_or_else(|| format!("Missing schedule for classId {cid}"))?;
-                let schedule_json = serde_json::to_string(sched)
-                    .map_err(|e| format!("Failed to serialize schedule for {cid}: {e}"))?;
+    // Compute schedule_json, inline SHA-256 hash (RST-05), and buildings via recoverable pool (RST-10)
+    let build_entry = |cid: &String| -> Result<(ScheduleEntry, BuildingEntry), String> {
+        let sched = schedules_map
+            .get(cid)
+            .ok_or_else(|| format!("Missing schedule for classId {cid}"))?;
+        let schedule_json = serde_json::to_string(sched)
+            .map_err(|e| format!("Failed to serialize schedule for {cid}: {e}"))?;
+        let simplified = simplify_raw_schedule(sched);
+        let schedule_hash = sha256_of_simplified(&simplified)?;
 
-                let mut binos_set: HashSet<String> = HashSet::new();
-                for day_map in sched.values() {
-                    for lessons in day_map.values() {
-                        for l in lessons {
-                            if !l.room.is_empty()
-                                && l.room != "?"
-                                && !l.room.to_lowercase().contains("online")
-                            {
-                                for part in l.room.split(',') {
-                                    if let Some(loc) = parse_room_location(part.trim()) {
-                                        if !loc.bino.is_empty() {
-                                            binos_set.insert(loc.bino);
-                                        }
-                                    }
+        let mut binos_set: HashSet<String> = HashSet::new();
+        for day_map in sched.values() {
+            for lessons in day_map.values() {
+                for l in lessons {
+                    if !l.room.is_empty()
+                        && l.room != "?"
+                        && !l.room.to_lowercase().contains("online")
+                    {
+                        for part in l.room.split(',') {
+                            if let Some(loc) = parse_room_location(part.trim()) {
+                                if !loc.bino.is_empty() {
+                                    binos_set.insert(loc.bino);
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
 
-                let mut binos: Vec<String> = binos_set.into_iter().collect();
-                binos.sort_by(|a, b| {
-                    if a == "Asosiy bino" && b != "Asosiy bino" {
-                        Ordering::Less
-                    } else if b == "Asosiy bino" && a != "Asosiy bino" {
-                        Ordering::Greater
-                    } else {
-                        natural_cmp(a, b)
-                    }
-                });
+        let mut binos: Vec<String> = binos_set.into_iter().collect();
+        binos.sort_by(|a, b| {
+            if a == "Asosiy bino" && b != "Asosiy bino" {
+                Ordering::Less
+            } else if b == "Asosiy bino" && a != "Asosiy bino" {
+                Ordering::Greater
+            } else {
+                natural_cmp(a, b)
+            }
+        });
 
-                Ok((
-                    ScheduleEntry {
-                        class_id: cid.clone(),
-                        schedule_json,
-                    },
-                    BuildingEntry {
-                        class_id: cid.clone(),
-                        buildings: binos,
-                    },
-                ))
-            })
-            .collect()
-    });
+        Ok((
+            ScheduleEntry {
+                class_id: cid.clone(),
+                schedule_json,
+                schedule_hash,
+            },
+            BuildingEntry {
+                class_id: cid.clone(),
+                buildings: binos,
+            },
+        ))
+    };
+
+    let schedules_and_buildings: Result<Vec<(ScheduleEntry, BuildingEntry)>, String> =
+        match try_get_pool() {
+            Ok(pool) => pool.install(|| schedules_order.par_iter().map(build_entry).collect()),
+            Err(_) => schedules_order.iter().map(build_entry).collect(),
+        };
 
     let pairs = schedules_and_buildings?;
     let mut schedules = Vec::with_capacity(pairs.len());
@@ -769,9 +798,33 @@ mod tests {
 
     #[test]
     fn test_bounded_rayon_pool_threads() {
-        let pool = get_pool();
+        let pool = try_get_pool().expect("pool init must succeed");
         let threads = pool.current_num_threads();
         assert!((1..=4).contains(&threads), "Expected 1..=4 threads, got {threads}");
+    }
+
+    #[test]
+    fn test_decode_raw_bytes_rejects_oversized_payload() {
+        let huge = vec![b' '; (MAX_DECOMPRESSED_BYTES as usize) + 1];
+        let res = decode_raw_bytes(&huge);
+        assert!(res.is_err(), "Oversized payload must be rejected cleanly");
+    }
+
+    #[test]
+    fn test_natural_cmp_canonical_order() {
+        // RST-08: Matches JS numeric localeCompare ordering
+        assert_eq!(natural_cmp("M-2", "M-10"), Ordering::Less);
+        assert_eq!(natural_cmp("M-10", "M-2"), Ordering::Greater);
+        assert_eq!(natural_cmp("101-xona", "101-xona"), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_index_rejects_incomplete_dataset() {
+        // RST-11: Guardrail rejects datasets below minimum class/card/lesson thresholds
+        let tiny = br#"{"r":{"dbiAccessorRes":{"tables":[{"id":"classes","data_rows":[{"id":"1"}]},{"id":"cards","data_rows":[]},{"id":"lessons","data_rows":[]}]}}}"#;
+        let res = index_timetable_from_bytes(tiny, "94");
+        assert!(res.is_err(), "Incomplete dataset must be rejected");
+        assert!(res.unwrap_err().contains("Incomplete EduPage dataset"));
     }
 }
 

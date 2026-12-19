@@ -14,7 +14,7 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DEFAULT_JOB_MAX_AGE_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 const JOB_MAX_AGE_MS = Object.freeze({
-  'pre-end-bell': 15 * 60 * 1000,         // 15 minutes
+  'pre-end-bell': 5 * 60 * 1000,          // 5 minutes (QUE-03: bell expires by class end)
   'weather-alert': 2 * 60 * 60 * 1000,    // 2 hours
   'smart-briefing': 4 * 60 * 60 * 1000,   // 4 hours
   'send-schedule': 4 * 60 * 60 * 1000,    // 4 hours
@@ -82,6 +82,17 @@ function evaluateJobFreshness(job, now = Date.now(), explicitMaxAgeMs = null) {
 
   const ageSec = rawTs !== null ? Math.round((now - rawTs) / 1000) : null;
   const targetDateIso = extractTargetDateIso(job);
+
+  // QUE-03: Explicit business deadline check takes priority
+  if (Number.isFinite(job?.data?.expiresAt) && now > job.data.expiresAt) {
+    return {
+      stale: true,
+      reason: 'business_deadline_expired',
+      ageSec,
+      maxAgeMs,
+      targetDateIso,
+    };
+  }
 
   if (rawTs !== null && maxAgeMs > 0 && (now - rawTs) > maxAgeMs) {
     return {

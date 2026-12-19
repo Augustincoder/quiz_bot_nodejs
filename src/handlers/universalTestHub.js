@@ -14,7 +14,8 @@ const { Markup } = require('telegraf');
 const dbService = require('../services/dbService');
 const logger = require('../core/logger');
 const { escapeHtml, safeEdit, safeCallbackData } = require('../core/utils');
-const { shuffleArray, deepClone } = require('../core/questionUtils');
+const { shuffleArray, sampleQuestions, deepClone } = require('../core/questionUtils');
+const { matchesSubjectRecord, quizOpTracker } = require('../domain/quiz/QuizStateMachine');
 
 let featureFlagService = null;
 try {
@@ -524,9 +525,8 @@ async function startSubjectMockExam(ctx, subjectIdOrKey, isOfficial) {
     ]));
   }
 
-  const shuffled = deepClone(allQuestions);
-  shuffleArray(shuffled);
-  const examQuestions = shuffled.slice(0, 25);
+  // BUG-001: sampleQuestions returns uniformly sampled unique questions without mutating source
+  const examQuestions = sampleQuestions(allQuestions, 25);
 
   const testData = {
     questions: examQuestions,
@@ -539,7 +539,7 @@ async function startSubjectMockExam(ctx, subjectIdOrKey, isOfficial) {
   const mutex = require('../core/mutex');
 
   if (isOfficial) {
-    const unlock = await mutex.lock(`start_test:${chatId}`);
+    const unlock = await mutex.lock(`poll:${chatId}`);
     try {
       if (await checkActiveTestConflict(ctx, chatId)) return;
       return await initAndStartTest(chatId, ctx.telegram, data.subjectKey, 'mock', testData, ctx.from.id, 'private');
@@ -585,9 +585,8 @@ async function startSubjectBlitzCards(ctx, subjectIdOrKey, isOfficial) {
     );
   }
 
-  const shuffled = deepClone(allQuestions);
-  shuffleArray(shuffled);
-  const blitzQuestions = shuffled.slice(0, 20);
+  // BUG-001: sampleQuestions returns uniformly sampled unique questions without mutating source
+  const blitzQuestions = sampleQuestions(allQuestions, 20);
 
   const handler = cramReviewHandler || require('./cramReviewHandler');
   if (handler && typeof handler.launchFlashcardReview === 'function') {
@@ -640,7 +639,7 @@ async function startSubjectMarathon(ctx, subjectIdOrKey, isOfficial) {
       marathonBlocks: data.blocks,
       currentBlockIdx: 0,
     };
-    const unlock = await mutex.lock(`start_test:${chatId}`);
+    const unlock = await mutex.lock(`poll:${chatId}`);
     try {
       if (await checkActiveTestConflict(ctx, chatId)) return;
       return await initAndStartTest(chatId, ctx.telegram, data.subjectKey, firstBlock.id, testData, ctx.from.id, 'private');
@@ -681,20 +680,20 @@ async function showAdaptivePicker(ctx, subjectIdOrKey, isOfficial) {
   const idTag = String(data.id);
   const userId = ctx.from?.id;
 
-  // Retrieve user's previous mistakes for this subject
+  // Retrieve user's previous mistakes for this subject (Q-21: strict subject matching, no undefined===undefined)
   let mistakes = [];
   try {
     const stats = await dbService.getUserStats(userId);
     const history = stats?.history || [];
+    const targetSubject = {
+      subjectId: isOfficial ? null : data.id,
+      subjectKey: isOfficial ? data.subjectKey : null,
+      title: data.title,
+      sourceType: isOfficial ? 'official' : 'ugc',
+    };
     mistakes = history
       .filter(r =>
-        r &&
-        (
-          r.subject === data.title ||
-          r.subjectKey === data.subjectKey ||
-          r.subjectId === data.id ||
-          r.subject === data.subjectKey
-        ) &&
+        matchesSubjectRecord(r, targetSubject) &&
         Array.isArray(r.mistakes) &&
         r.mistakes.length > 0
       )
@@ -767,6 +766,7 @@ async function startSubjectAdaptiveRun(ctx, subjectIdOrKey, isOfficial, count = 
 
   const chatId = ctx.chat?.id || ctx.from?.id;
   const userId = ctx.from?.id;
+  const opId = quizOpTracker.startOperation(chatId);
 
   const msg = await ctx.reply(
     `⏳ <i>AI "${escapeHtml(data.title)}" fanidan siz uchun maxsus ${count} ta adaptiv savol tayyorlamoqda...</i> 🧠`,
@@ -775,19 +775,19 @@ async function startSubjectAdaptiveRun(ctx, subjectIdOrKey, isOfficial, count = 
 
   let finalQuestions = [];
 
-  // 1. Try finding previous mistakes
+  // 1. Try finding previous mistakes (Q-21: strict subject matching)
   try {
     const stats = await dbService.getUserStats(userId);
     const history = stats?.history || [];
+    const targetSubject = {
+      subjectId: isOfficial ? null : data.id,
+      subjectKey: isOfficial ? data.subjectKey : null,
+      title: data.title,
+      sourceType: isOfficial ? 'official' : 'ugc',
+    };
     const mistakes = history
       .filter(r =>
-        r &&
-        (
-          r.subject === data.title ||
-          r.subjectKey === data.subjectKey ||
-          r.subjectId === data.id ||
-          r.subject === data.subjectKey
-        ) &&
+        matchesSubjectRecord(r, targetSubject) &&
         Array.isArray(r.mistakes) &&
         r.mistakes.length > 0
       )
@@ -797,8 +797,8 @@ async function startSubjectAdaptiveRun(ctx, subjectIdOrKey, isOfficial, count = 
       const aiService = require('../services/aiService');
       const aiRateLimiter = require('../services/aiRateLimiter');
       const { isAdmin } = require('../core/utils');
-      const shuffledMistakes = deepClone(mistakes);
-      shuffleArray(shuffledMistakes);
+      // BUG-001: capture returned shuffled array
+      const shuffledMistakes = shuffleArray(deepClone(mistakes));
 
       const limitCheck = await aiRateLimiter.checkUserLimit(ctx.from.id, false, isAdmin(ctx.from.id));
       if (limitCheck.allowed) {
@@ -823,13 +823,20 @@ async function startSubjectAdaptiveRun(ctx, subjectIdOrKey, isOfficial, count = 
     logger.warn('Error reading mistakes for adaptive test:', err.message);
   }
 
+  // Q-20: If user navigated away (/start, /menu, back_to_main) while AI was running, discard result
+  if (!quizOpTracker.isOperationCurrent(chatId, opId)) {
+    if (msg && ctx.telegram?.deleteMessage) {
+      await ctx.telegram.deleteMessage(chatId, msg.message_id).catch(() => {});
+    }
+    return;
+  }
+  quizOpTracker.clearOperation(chatId, opId);
+
   // 2. If no mistakes yet, pull diverse questions from across all blocks
   if (!finalQuestions.length) {
     const allQuestions = data.blocks.flatMap(b => b.questions || []);
     if (allQuestions.length > 0) {
-      const shuffled = deepClone(allQuestions);
-      shuffleArray(shuffled);
-      finalQuestions = shuffled.slice(0, count);
+      finalQuestions = sampleQuestions(allQuestions, count);
     }
   }
 
@@ -851,7 +858,7 @@ async function startSubjectAdaptiveRun(ctx, subjectIdOrKey, isOfficial, count = 
   const mutex = require('../core/mutex');
 
   if (isOfficial) {
-    const unlock = await mutex.lock(`start_test:${chatId}`);
+    const unlock = await mutex.lock(`poll:${chatId}`);
     try {
       if (await checkActiveTestConflict(ctx, chatId)) return;
       return await initAndStartTest(chatId, ctx.telegram, data.subjectKey, 'adaptive', testData, ctx.from.id, 'private');
@@ -975,9 +982,8 @@ function register(bot) {
     if (!block || !block.questions.length) {
       return ctx.reply('❌ Savollar topilmadi.').catch(() => {});
     }
-    const shuffled = deepClone(block.questions);
-    shuffleArray(shuffled);
-    const blitzQs = shuffled.slice(0, 10);
+    // BUG-001: sampleQuestions returns uniformly sampled unique questions
+    const blitzQs = sampleQuestions(block.questions, 10);
     const testData = {
       questions: blitzQs,
       block_name: `${block.blockName} (⚡ 10 Blitz)`,

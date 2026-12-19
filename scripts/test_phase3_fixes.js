@@ -20,7 +20,10 @@ async function runPhase3Tests() {
   console.log('\n2. Testing PERF-02: Empty session deletion from Redis');
   const indexSource = require('fs').readFileSync('index.js', 'utf8');
   assert(indexSource.includes('isEmpty'), 'index.js must detect empty session');
-  assert(indexSource.includes('redisConnection.del(key)'), 'index.js must delete cleared sessions with del(key)');
+  assert(
+    indexSource.includes('redisConnection.del(key)') || indexSource.includes('SessionRepository.clear(userId)'),
+    'index.js must delete cleared sessions with del(key) or SessionRepository.clear(userId)'
+  );
   console.log('  ✅ Passed: Cleared sessions trigger Redis DEL instead of saving 24h empty objects');
 
   // --- Test 3: PERF-03 Dead map removal & TTLMap usage ---

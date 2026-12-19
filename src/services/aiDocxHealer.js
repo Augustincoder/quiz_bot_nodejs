@@ -76,12 +76,20 @@ function healSmashedLine(rawText) {
   return buildHealedQuestion(parts);
 }
 
+function stripLeadingQuestionNumber(text) {
+  if (!text || typeof text !== 'string') return '';
+  return text
+    .trim()
+    .replace(/^\s*(?:savol\s*\d+\s*(?:\.(?!\d)|[\:\)\-])\s*|№\s*\d+(?:\.(?!\d)|[\)\.])?\s*|\d+(?:\.(?!\d)|[\)\:])\s+)/i, '')
+    .trim();
+}
+
 /**
  * Helper to construct question text and options from split parts.
  */
 function buildHealedQuestion(parts) {
-  // Strip leading question number (e.g. "15. ", "15) ", "№15. ")
-  let stem = parts[0].trim().replace(/^(\d+[\)\.]|№\s*\d+[\)\.]?)\s*/, '').trim();
+  // Strip leading question number while preserving decimal numbers like "1.5" (DOC-04)
+  const stem = stripLeadingQuestionNumber(parts[0]);
 
   const options = [];
   for (let i = 1; i < parts.length; i++) {
@@ -158,6 +166,7 @@ function detectFormattedKey(htmlOrXml) {
   const optionSegments = segments.slice(firstOptIndex);
   let matchedIndex = -1;
   let highestConfidence = 0;
+  const matchedOptionIndices = [];
 
   optionSegments.forEach((seg, idx) => {
     let conf = 0;
@@ -198,11 +207,19 @@ function detectFormattedKey(htmlOrXml) {
       conf = Math.max(conf, 0.99);
     }
 
+    if (conf > 0) {
+      matchedOptionIndices.push(idx);
+    }
     if (conf > highestConfidence) {
       highestConfidence = conf;
       matchedIndex = idx;
     }
   });
+
+  // DOC-02: Multiple conflicting formatted options are ambiguous -> manual review
+  if (matchedOptionIndices.length > 1) {
+    return { correctIndex: -1, confidence: 0, ambiguous: true, matchedOptionIndices };
+  }
 
   if (matchedIndex >= 0 && highestConfidence > 0) {
     return { correctIndex: matchedIndex, confidence: highestConfidence };
@@ -239,25 +256,40 @@ function stripHtmlTags(str) {
 }
 
 /**
- * Batch auto-heals an array of invalid question texts.
- * Uses heuristic recovery (smashed line, formatted keys, Cyrillic normalization)
- * and optional Gemini AI for ambiguous remaining entries.
+ * Batch auto-heals an array of invalid question texts with strict sourceId reconciliation (BUG-006 / AI-02).
+ * Mandatory invariant: inputCount === healed.length + remainingInvalid.length + explicitlyDeletedCount.
  *
  * @param {Array<string|object>} invalidQuestions - Array of raw question strings or objects
  * @param {string} [geminiApiKey] - Optional Gemini API key
- * @returns {Promise<{ healed: Array<{ question: string, options: string[], correct_index: number }>, remainingInvalid: any[] }>}
+ * @param {object} [options] - Optional { generateContentFn, timeoutMs, modelName }
+ * @returns {Promise<{ healed: Array, remainingInvalid: Array, stats: object }>}
  */
-async function batchAutoHeal(invalidQuestions, geminiApiKey = null) {
+async function batchAutoHeal(invalidQuestions, geminiApiKey = null, options = {}) {
   if (!Array.isArray(invalidQuestions) || invalidQuestions.length === 0) {
-    return { healed: [], remainingInvalid: [] };
+    return {
+      healed: [],
+      remainingInvalid: [],
+      stats: { inputCount: 0, healedCount: 0, remainingInvalidCount: 0, explicitlyDeletedCount: 0 },
+    };
   }
 
+  const { QUESTION_STATUS, sanitizeQuizQuestions } = require('../validators/testValidators');
   const healed = [];
-  const remainingInvalid = [];
+  const remainingEntries = [];
+  const inputCount = invalidQuestions.length;
 
-  for (const item of invalidQuestions) {
+  for (let idx = 0; idx < invalidQuestions.length; idx++) {
+    const item = invalidQuestions[idx];
+    const sourceId = (item && typeof item === 'object' && typeof item.sourceId === 'string' && item.sourceId.trim())
+      ? item.sourceId.trim()
+      : `question-${String(idx + 1).padStart(3, '0')}`;
     const raw = typeof item === 'string' ? item : (item?.raw || item?.text || item?.question || '');
-    if (!raw.trim()) continue;
+
+    // Never silently drop empty entries — preserve them in remainingInvalid so invariant holds
+    if (!String(raw || '').trim()) {
+      remainingEntries.push({ sourceId, raw: String(raw || ''), originalItem: item });
+      continue;
+    }
 
     // Step 1: Normalize prefixes
     const normText = normalizeOptionPrefixes(raw);
@@ -265,17 +297,25 @@ async function batchAutoHeal(invalidQuestions, geminiApiKey = null) {
     // Step 2: Try smashed line recovery
     const smashed = healSmashedLine(normText);
     if (smashed.success && smashed.options.length >= 2) {
-      let correctIdx = smashed.options.findIndex(o => o.isCorrect);
-      if (correctIdx === -1) {
+      const markedIndices = smashed.options
+        .map((o, oIdx) => (o.isCorrect ? oIdx : -1))
+        .filter((oIdx) => oIdx !== -1);
+      let correctIdx = markedIndices.length === 1 ? markedIndices[0] : -1;
+      const isAmbiguous = markedIndices.length > 1;
+
+      if (!isAmbiguous && correctIdx === -1) {
         const detected = detectFormattedKey(raw);
-        if (detected.correctIndex >= 0 && detected.correctIndex < smashed.options.length) {
+        if (!detected.ambiguous && detected.correctIndex >= 0 && detected.correctIndex < smashed.options.length) {
           correctIdx = detected.correctIndex;
         }
       }
-      if (correctIdx !== -1) {
+
+      if (!isAmbiguous && correctIdx !== -1) {
         healed.push({
+          sourceId,
+          status: QUESTION_STATUS.HEURISTIC_RECOVERED,
           question: smashed.questionText,
-          options: smashed.options.map(o => o.cleanText),
+          options: smashed.options.map((o) => o.cleanText),
           correct_index: correctIdx,
         });
         continue;
@@ -287,12 +327,12 @@ async function batchAutoHeal(invalidQuestions, geminiApiKey = null) {
       .replace(/<\/p>/gi, '\n')
       .replace(/<\/w:p>/gi, '\n')
       .replace(/<br\s*\/?>/gi, '\n');
-    const cleanLines = stripHtmlTags(normalizedHtml).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const cleanLines = stripHtmlTags(normalizedHtml).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     if (cleanLines.length >= 3) {
-      const question = cleanLines[0].replace(/^(\d+[\)\.]|№\s*\d+[\)\.]?)\s*/, '').trim();
+      const question = stripLeadingQuestionNumber(cleanLines[0]);
       const rawOptions = cleanLines.slice(1);
       const opts = [];
-      let foundCorrect = -1;
+      const markedIndices = [];
 
       rawOptions.forEach((optLine, oIdx) => {
         let isCorrect = /^[#*+]|\[[xX]\]/.test(optLine);
@@ -301,21 +341,24 @@ async function batchAutoHeal(invalidQuestions, geminiApiKey = null) {
           isCorrect = true;
           optText = optText.replace(/^[#*+]\s*/, '').trim();
         }
-        if (isCorrect && foundCorrect === -1) {
-          foundCorrect = oIdx;
-        }
+        if (isCorrect) markedIndices.push(oIdx);
         opts.push(optText || optLine);
       });
 
-      if (foundCorrect === -1) {
+      const isAmbiguous = markedIndices.length > 1;
+      let foundCorrect = markedIndices.length === 1 ? markedIndices[0] : -1;
+
+      if (!isAmbiguous && foundCorrect === -1) {
         const detected = detectFormattedKey(raw);
-        if (detected.correctIndex >= 0 && detected.correctIndex < opts.length) {
+        if (!detected.ambiguous && detected.correctIndex >= 0 && detected.correctIndex < opts.length) {
           foundCorrect = detected.correctIndex;
         }
       }
 
-      if (opts.length >= 2 && foundCorrect !== -1) {
+      if (!isAmbiguous && opts.length >= 2 && foundCorrect !== -1) {
         healed.push({
+          sourceId,
+          status: QUESTION_STATUS.HEURISTIC_RECOVERED,
           question,
           options: opts,
           correct_index: foundCorrect,
@@ -324,46 +367,58 @@ async function batchAutoHeal(invalidQuestions, geminiApiKey = null) {
       }
     }
 
-    // Step 4: If heuristics failed, queue for AI repair or add to remaining
-    remainingInvalid.push(item);
+    // Step 4: If heuristics failed or ambiguous, queue for AI repair with stable sourceId
+    remainingEntries.push({ sourceId, raw: String(raw), originalItem: item });
   }
 
-  // Step 5: Optional Gemini AI fallback for remaining invalid items
+  // Step 5: Optional Gemini AI fallback for remaining invalid items with strict sourceId reconciliation
   const apiKey = geminiApiKey || process.env.GEMINI_API_KEY;
-  if (apiKey && remainingInvalid.length > 0) {
+  const hasCustomFn = typeof options?.generateContentFn === 'function';
+  let finalRemainingEntries = remainingEntries;
+
+  if ((apiKey || hasCustomFn) && remainingEntries.length > 0) {
     try {
-      const { GoogleGenerativeAI } = require('@google/generative-ai');
-      const { sanitizeQuizQuestions } = require('../validators/testValidators');
+      const config = require('../config/config');
       const aiService = require('./aiService');
-      const genAI = new GoogleGenerativeAI(apiKey);
-      const model = genAI.getGenerativeModel({ model: 'gemini-3.1-flash-lite-preview' });
+      const modelName = options?.modelName || config.GEMINI_MODEL || 'gemini-3.1-flash-lite-preview';
+      const timeoutMs = Number.isInteger(options?.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 30000;
+
+      let generateContentFn = options?.generateContentFn;
+      if (!generateContentFn) {
+        const { GoogleGenerativeAI } = require('@google/generative-ai');
+        const genAI = new GoogleGenerativeAI(apiKey);
+        const model = genAI.getGenerativeModel({ model: modelName });
+        generateContentFn = (prompt, signal) => model.generateContent(prompt, { signal });
+      }
 
       const chunkSize = 15;
-      const initialInvalid = [...remainingInvalid];
-      const unhealed = [];
+      const unhealedEntries = [];
 
-      for (let i = 0; i < initialInvalid.length; i += chunkSize) {
-        const chunk = initialInvalid.slice(i, i + chunkSize);
-        const textsToFix = chunk.map(item =>
-          typeof item === 'string' ? item : (item.raw || item.text || '')
-        ).filter(Boolean);
-
-        if (textsToFix.length === 0) continue;
+      for (let i = 0; i < remainingEntries.length; i += chunkSize) {
+        const chunk = remainingEntries.slice(i, i + chunkSize);
+        const nonEmptyChunk = chunk.filter((e) => e.raw.trim().length > 0);
+        const emptyChunk = chunk.filter((e) => e.raw.trim().length === 0);
+        if (emptyChunk.length > 0) {
+          unhealedEntries.push(...emptyChunk);
+        }
+        if (nonEmptyChunk.length === 0) continue;
 
         const limitCheck = await aiService.checkAIServiceLimit('generateQuiz');
         if (!limitCheck.allowed) {
-          unhealed.push(...chunk);
+          unhealedEntries.push(...nonEmptyChunk);
           continue;
         }
 
-        const safeStudentTexts = textsToFix
-          .map(t => String(t).replace(/<\/?student_text>/gi, ''))
+        const safeStudentTexts = nonEmptyChunk
+          .map((e) => `[sourceId: ${e.sourceId}]\n${String(e.raw).replace(/<\/?student_text>/gi, '')}`)
           .join('\n---\n');
 
-        const prompt = `Quyidagi buzilgan yoki xato formatlangan test savollarini tuzatib, JSON massiv ko'rinishida qaytar:
+        const prompt = `Quyidagi buzilgan yoki xato formatlangan test savollarini tuzatib, JSON massiv ko'rinishida qaytar.
+MUHIM: Har bir savolda kirishdagi "sourceId" qiymatini AYNAN saqlab qaytar. Agar savolni ishonchli tuzatib bo'lmasa, uni massivga qo'shma.
 Format:
 [
   {
+    "sourceId": "question-001",
     "question": "Savol matni?",
     "options": ["To'g'ri javob", "Noto'g'ri 1", "Noto'g'ri 2", "Noto'g'ri 3"],
     "correct_index": 0
@@ -377,44 +432,107 @@ ${safeStudentTexts}
 </student_text>`;
 
         let timer;
+        const controller = new AbortController();
+        const chunkById = new Map(nonEmptyChunk.map((e) => [e.sourceId, e]));
+        const reconciledIds = new Set();
+
         try {
           const timeoutPromise = new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error('AI Docx Healer request timed out after 30s')), 30000);
+            timer = setTimeout(() => {
+              const timeoutErr = new Error(`AI Docx Healer request timed out after ${timeoutMs}ms`);
+              timeoutErr.code = 'AI_TIMEOUT';
+              try { controller.abort(timeoutErr); } catch {}
+              reject(timeoutErr);
+            }, timeoutMs);
             if (timer.unref) timer.unref();
           });
-          const res = await Promise.race([model.generateContent(prompt), timeoutPromise]);
-          const text = res?.response?.text?.() || '';
+
+          const res = await Promise.race([
+            Promise.resolve(generateContentFn(prompt, controller.signal)),
+            timeoutPromise,
+          ]);
+
+          const text = typeof res === 'string' ? res : (res?.response?.text?.() || '');
           const jsonMatch = text.match(/\[[\s\S]*\]/);
           let healedInChunk = 0;
+
           if (jsonMatch) {
             const parsed = JSON.parse(jsonMatch[0]);
-            const sanitized = sanitizeQuizQuestions(parsed);
-            if (sanitized.length > 0) {
-              healed.push(...sanitized);
-              healedInChunk = sanitized.length;
-              aiService.incrementAIUsage('generateQuiz', true);
+            if (Array.isArray(parsed)) {
+              for (const aiItem of parsed) {
+                if (!aiItem || typeof aiItem !== 'object') continue;
+                const itemSourceId = typeof aiItem.sourceId === 'string' ? aiItem.sourceId.trim() : '';
+                let entry = null;
+
+                if (itemSourceId && chunkById.has(itemSourceId) && !reconciledIds.has(itemSourceId)) {
+                  entry = chunkById.get(itemSourceId);
+                } else if (!itemSourceId && aiItem.question) {
+                  // Fallback only for unique stem match when model omits sourceId
+                  const qNorm = String(aiItem.question).toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 40);
+                  if (qNorm.length >= 10) {
+                    const matches = nonEmptyChunk.filter(
+                      (e) => !reconciledIds.has(e.sourceId) &&
+                        e.raw.toLowerCase().replace(/\s+/g, ' ').includes(qNorm)
+                    );
+                    if (matches.length === 1) entry = matches[0];
+                  }
+                }
+
+                if (!entry) continue;
+
+                const strictClean = sanitizeQuizQuestions([aiItem]);
+                if (strictClean.length === 1) {
+                  reconciledIds.add(entry.sourceId);
+                  healed.push({
+                    ...strictClean[0],
+                    sourceId: entry.sourceId,
+                    status: QUESTION_STATUS.AI_SUGGESTED,
+                  });
+                  healedInChunk++;
+                }
+              }
             }
           }
-          if (healedInChunk === 0) {
-            unhealed.push(...chunk);
+
+          if (healedInChunk > 0) {
+            aiService.incrementAIUsage('generateQuiz', true);
+          }
+
+          // Reconcile: EVERY unreconciled entry stays in remainingInvalid!
+          for (const entry of nonEmptyChunk) {
+            if (!reconciledIds.has(entry.sourceId)) {
+              unhealedEntries.push(entry);
+            }
           }
         } catch {
           aiService.incrementAIUsage('generateQuiz', false);
-          unhealed.push(...chunk);
+          for (const entry of nonEmptyChunk) {
+            if (!reconciledIds.has(entry.sourceId)) {
+              unhealedEntries.push(entry);
+            }
+          }
         } finally {
           if (timer) clearTimeout(timer);
         }
       }
-      remainingInvalid.length = 0;
-      remainingInvalid.push(...unhealed);
+
+      finalRemainingEntries = unhealedEntries;
     } catch (aiErr) {
       logger.warn('[aiDocxHealer] Gemini batch repair failed or skipped: ' + (aiErr?.message || aiErr));
     }
   }
 
+  const remainingInvalid = finalRemainingEntries.map((e) => e.originalItem);
+
   return {
     healed,
     remainingInvalid,
+    stats: {
+      inputCount,
+      healedCount: healed.length,
+      remainingInvalidCount: remainingInvalid.length,
+      explicitlyDeletedCount: 0,
+    },
   };
 }
 

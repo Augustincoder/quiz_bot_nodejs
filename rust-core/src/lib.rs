@@ -7,6 +7,16 @@ pub mod renderer;
 use indexer::IndexedTimetableResult;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const RENDER_TRIM_INTERVAL: usize = 10;
+const RENDER_LARGE_PNG_BYTES: usize = 1024 * 1024;
+static RENDER_TRIM_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Pressure-aware periodic native heap trim policy (RST-06).
+fn should_trim_after_render(render_seq: usize, png_byte_len: usize) -> bool {
+    png_byte_len > RENDER_LARGE_PNG_BYTES || (render_seq > 0 && render_seq % RENDER_TRIM_INTERVAL == 0)
+}
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn configure_glibc_allocator() {
@@ -207,7 +217,11 @@ impl Task for RenderSchedulePngTask {
         let res = renderer::render_schedule_to_png(&self.class_name, &schedule_json, &self.theme_name)
             .map_err(Error::from_reason);
         drop(schedule_json);
-        trim_glibc_heap();
+        let render_seq = RENDER_TRIM_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let png_len = res.as_ref().map(|v| v.len()).unwrap_or(0);
+        if should_trim_after_render(render_seq, png_len) {
+            trim_glibc_heap();
+        }
         res
     }
 
@@ -240,5 +254,13 @@ mod tests {
         assert!(!trimmed);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let _ = trimmed;
+    }
+
+    #[test]
+    fn test_periodic_render_trim_policy() {
+        assert!(!should_trim_after_render(1, 500_000));
+        assert!(!should_trim_after_render(9, 500_000));
+        assert!(should_trim_after_render(10, 500_000), "Trim every 10th render");
+        assert!(should_trim_after_render(2, 1_500_000), "Trim immediately on large PNG > 1 MiB");
     }
 }

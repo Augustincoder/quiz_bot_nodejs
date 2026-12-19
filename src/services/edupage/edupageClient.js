@@ -19,12 +19,34 @@ const httpsAgent = new https.Agent({
   family: 4, // Strict IPv4 socket creation to bypass container IPv6 blackhole drops
 });
 
+// RAM-006: Track at most one idle timer per socket and cancel cleanly on reuse/close/error
+const socketIdleTimers = new WeakMap();
+const trackedSockets = new WeakSet();
+
+function clearSocketIdleTimer(socket) {
+  const existing = socketIdleTimers.get(socket);
+  if (existing) {
+    clearTimeout(existing);
+    socketIdleTimers.delete(socket);
+  }
+}
+
 httpsAgent.on('free', (socket) => {
+  clearSocketIdleTimer(socket);
+  if (!trackedSockets.has(socket)) {
+    trackedSockets.add(socket);
+    const onCleanup = () => clearSocketIdleTimer(socket);
+    socket.on('agentRemove', onCleanup);
+    socket.on('close', onCleanup);
+    socket.on('error', onCleanup);
+  }
   const idleTimer = setTimeout(() => {
-    socket.destroy();
+    socketIdleTimers.delete(socket);
+    try { socket.destroy(); } catch {}
   }, 6000);
-  socket.once('agentRemove', () => clearTimeout(idleTimer));
-  socket.once('close', () => clearTimeout(idleTimer));
+  if (idleTimer.unref) idleTimer.unref();
+  socketIdleTimers.set(socket, idleTimer);
+  socket.once('data', () => clearSocketIdleTimer(socket));
 });
 
 // Modern Browser Headers & Anti-Bot Fingerprint (Chrome 131+)

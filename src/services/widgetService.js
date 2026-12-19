@@ -4,9 +4,12 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const util = require('util');
+const deflateAsync = util.promisify(zlib.deflate);
 const { URL } = require('url');
 const logger = require('../core/logger');
 const { APP_URL, normalizePublicUrl } = require('../config/config');
+const { ByteBoundedCache } = require('../infrastructure/resource-budget/ByteBoundedCache');
 
 let featureFlagService = null;
 try {
@@ -72,7 +75,7 @@ function isWidgetEngineEnabled(userId, options = {}) {
 let sendWidgetNotAllowedUntil = 0;
 
 function isNativeSendWidgetAllowed() {
-  return Date.now() > sendWidgetNotAllowedUntil;
+  return Date.now() >= sendWidgetNotAllowedUntil;
 }
 
 function markSendWidgetNotAllowed(ttlMs = 60 * 60 * 1000) {
@@ -95,8 +98,14 @@ const DEFAULT_TTL_MS = 60 * 60 * 1000; // 1 hour
 
 const { decodeHtmlEntities, escapeHtml: coreEscapeHtml, TTLMap } = require('../core/utils');
 
-// Bounded in-memory store for large payloads (> 400 bytes) with 60-minute TTL (matching DEFAULT_TTL_MS) to keep WebApp URL < 2048 bytes
-const widgetPayloadStore = new TTLMap(DEFAULT_TTL_MS, 2000);
+// RAM-002: Byte-bounded in-memory store for large payloads (> 400 bytes) with 60-minute TTL
+const widgetPayloadStore = new ByteBoundedCache({
+  name: 'widgetPayloadStore',
+  maxEntries: 500,
+  maxSizeBytes: 8 * 1024 * 1024,
+  maxEntryBytes: 512 * 1024,
+  ttlMs: DEFAULT_TTL_MS,
+});
 // Token revocation & per-user session version caches
 const revokedTokenStore = new TTLMap(DEFAULT_TTL_MS, 2000);
 const userVersionStore = new TTLMap(7 * 24 * 60 * 60 * 1000, 5000);
@@ -537,6 +546,24 @@ function compressWidgetHtml(html) {
   };
 }
 
+/**
+ * Compresses HTML asynchronously with zlib (PERF-008) without blocking event loop.
+ */
+async function compressWidgetHtmlAsync(html) {
+  const buf = Buffer.from(html, 'utf8');
+  const compressed = await deflateAsync(buf, { level: 6 });
+
+  if (compressed.length > 4096) {
+    logger.warn(`[widgetService] HTML widget size (${compressed.length} bytes compressed) exceeds Telegram 4096-byte limit! Fallback to WebApp URL required.`);
+  }
+
+  return {
+    rawBytes: buf.length,
+    compressedBytes: compressed.length,
+    valid: buf.length <= 32768 && compressed.length <= 4096,
+  };
+}
+
 function getCompressedByteSize(html) {
   return zlib.deflateSync(Buffer.from(html, 'utf8'), { level: 9 }).length;
 }
@@ -729,6 +756,7 @@ module.exports = {
   buildWidgetMessage,
   isWidgetEngineEnabled,
   compressWidgetHtml,
+  compressWidgetHtmlAsync,
   buildInlineFlashcardWidgetHtml,
   buildInlineDocxHealerWidgetHtml,
   buildInlineWeatherWidgetHtml,

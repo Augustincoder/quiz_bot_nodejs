@@ -188,45 +188,12 @@ end
 return 0
 `;
 
+const SessionRepository = require('../infrastructure/redis/SessionRepository');
+
 async function updateRedisSessionAtomically(userId, mutator) {
   if (!userId) return null;
-  const redisConnection = require('../services/redisService');
-  const sessionKey = `tg_session:${userId}`;
-
-  return mutex.runExclusive(sessionKey, async (lockCtx) => {
-    const execWithCas = async () => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (lockCtx?.assertActive) lockCtx.assertActive();
-        const raw = await redisConnection.get(sessionKey);
-        const expectedRaw = raw || '';
-        let session = raw ? JSON.parse(raw) : { data: {} };
-        if (!session || typeof session !== 'object') session = { data: {} };
-        if (!session.data || typeof session.data !== 'object') session.data = {};
-
-        const result = await mutator(session);
-        if (result === false) return session;
-        if (lockCtx?.assertActive) lockCtx.assertActive();
-
-        session._v = (Number(session._v) || 0) + 1;
-        const nextRaw = JSON.stringify(session);
-
-        if (!redisConnection.isDummy && typeof redisConnection.eval === 'function') {
-          const ok = Number(await redisConnection.eval(CAS_SESSION_LUA, 1, sessionKey, expectedRaw, nextRaw, 86400));
-          if (ok === 1) return session;
-          // CAS conflict with another instance -> retry cleanly
-          continue;
-        }
-        await redisConnection.set(sessionKey, nextRaw, 'EX', 86400);
-        return session;
-      }
-      throw new Error(`CAS retry limit exceeded for session: ${sessionKey}`);
-    };
-
-    if (!redisConnection.isDummy && typeof mutex.runDistributedExclusive === 'function') {
-      return await mutex.runDistributedExclusive(redisConnection, sessionKey, execWithCas, 10000);
-    }
-    return await execWithCas();
-  });
+  // CON-003: Delegate to single authoritative SessionRepository CAS writer
+  return SessionRepository.mutate(userId, mutator);
 }
 
 /**
@@ -257,8 +224,20 @@ async function executeQueryAction(verifiedToken, action, data) {
 
     case 'card_action': {
       const userId = verifiedToken.userId;
-      const cardAct = data?.action === 'repeat' ? 'repeat' : 'known';
+      const allowedCardActions = new Set(['known', 'repeat', 'undo', 'restart']);
+      const rawAct = String(data?.action || '').trim();
+      if (!allowedCardActions.has(rawAct)) {
+        const badErr = new Error(`Invalid card action: "${rawAct}"`);
+        badErr.status = 400;
+        throw badErr;
+      }
+      const cardAct = rawAct;
       const cardIdx = typeof data?.cardIdx === 'number' ? data.cardIdx : null;
+      const clientDeckId = typeof data?.deckId === 'string' && data.deckId.trim() ? data.deckId.trim() : null;
+      let resultDeckId = clientDeckId;
+      let resultRevision = null;
+      let learnedCount = null;
+      let remainingCount = null;
 
       if (userId) {
         try {
@@ -268,8 +247,22 @@ async function executeQueryAction(verifiedToken, action, data) {
             (typeof cramHandler.getCramSession === 'function' ? await cramHandler.getCramSession(userKey) : null) ||
             cramHandler.cramSessions?.get(userKey);
           if (session && session.deck) {
+            if (clientDeckId && session.deck.deckId && clientDeckId !== session.deck.deckId) {
+              return {
+                action: cardAct,
+                cardIdx,
+                deckId: session.deck.deckId,
+                revision: session.deck.revision || 1,
+                timestamp: Date.now(),
+                status: 'stale_deck',
+              };
+            }
             cramHandler.processCardAction(session.deck, cardAct, cardIdx);
             cramHandler.cramSessions.set(userKey, session);
+            resultDeckId = session.deck.deckId || null;
+            resultRevision = session.deck.revision || 1;
+            learnedCount = Array.isArray(session.deck.learned) ? session.deck.learned.length : 0;
+            remainingCount = Array.isArray(session.deck.unlearned) ? session.deck.unlearned.length : 0;
             try {
               const redis = require('../services/redisService');
               if (redis && typeof redis.set === 'function') {
@@ -283,8 +276,12 @@ async function executeQueryAction(verifiedToken, action, data) {
       }
 
       return {
-        action: data?.action,
-        cardIdx: data?.cardIdx,
+        action: cardAct,
+        cardIdx,
+        deckId: resultDeckId,
+        revision: resultRevision,
+        learnedCount,
+        remainingCount,
         timestamp: Date.now(),
         status: 'saved',
       };
@@ -402,17 +399,18 @@ async function executeQueryAction(verifiedToken, action, data) {
           healed: fullList.length > 0 ? fullList : rawQuestions,
         };
       } catch (err) {
-        logger.warn('auto_heal_all error in widgetServer, using heuristic fallback:', err?.message);
+        logger.warn('auto_heal_all error in widgetServer, returning unfabricated heuristic fallback:', err?.message);
+        const { extractQuestionCandidates } = require('../validators/testValidators');
         const heuristic = rawQuestions.map((q, i) => {
           const cand = typeof q === 'string'
-            ? require('../validators/testValidators').extractQuestionCandidates(q)
+            ? extractQuestionCandidates(q)
             : q;
           const opts = (cand.options || []).map((o, oi) => ({
             text: typeof o === 'string' ? o : (o.cleanText || o.text || ''),
             cleanText: typeof o === 'string' ? o : (o.cleanText || o.text || ''),
             isCorrect: cand.suggestedCorrectIdx === oi || Boolean(o?.isCorrect),
           }));
-          const hasCorrect = opts.some(o => o.isCorrect);
+          const hasCorrect = opts.some((o) => o.isCorrect);
           return {
             id: i + 1,
             questionText: cand.questionText || cand.raw || 'Savol',
@@ -421,10 +419,11 @@ async function executeQueryAction(verifiedToken, action, data) {
             error: hasCorrect ? 'Tiklandi' : 'Qo‘lda tanlash talab etiladi',
           };
         });
+        const realHealedCount = heuristic.filter((h) => h.options.some((o) => o.isCorrect)).length;
         return {
-          status: 'auto_healed',
-          healedCount: heuristic.length,
-          remainingCount: 0,
+          status: 'heuristic_fallback',
+          healedCount: realHealedCount,
+          remainingCount: heuristic.length - realHealedCount,
           healed: heuristic,
         };
       }
@@ -467,7 +466,9 @@ async function executeQueryAction(verifiedToken, action, data) {
           }
         }
 
+        const { MAX_DOCX_QUESTIONS, enforceQuestionLimit } = require('../validators/testValidators');
         let totalValid = validQuestionsToAdd.length;
+        let droppedByLimit = 0;
         if (userId) {
           try {
             await updateRedisSessionAtomically(userId, (session) => {
@@ -477,24 +478,23 @@ async function executeQueryAction(verifiedToken, action, data) {
                 item => !existingSet.has(`${item.question}::${(item.options || []).join('|')}`)
               );
 
-              const updatedQuestions = [...existingValid, ...deduplicatedNew];
-              session.data.questions = updatedQuestions;
+              // DOC-06: Enforce central 300-question limit post-healing
+              const limited = enforceQuestionLimit([...existingValid, ...deduplicatedNew], MAX_DOCX_QUESTIONS);
+              droppedByLimit = limited.droppedCount;
+              session.data.questions = limited.questions;
               session.data.invalidQs = remainingInvalid;
               delete session.data.fixing_error_index;
               if (session.data.fixedKeysDraft) delete session.data.fixedKeysDraft;
+              // DOC-07: Do not duplicate questions inside session.data.chunks
+              delete session.data.chunks;
 
-              if (session.data.is_auto_docx) {
-                const chunks = [];
-                for (let i = 0; i < updatedQuestions.length; i += 25) {
-                  chunks.push(updatedQuestions.slice(i, i + 25));
-                }
-                session.data.chunks = chunks;
-              }
-
-              totalValid = updatedQuestions.length;
+              totalValid = limited.questions.length;
             });
           } catch (err) {
-            logger.warn('save_docx session update in redis failed/offline:', err?.message);
+            logger.error('save_docx session update in redis failed:', err?.message);
+            const saveErr = new Error("Sessiyani saqlashda xatolik yuz berdi. Qayta urinib ko'ring.");
+            saveErr.status = 503;
+            throw saveErr;
           }
         }
 
@@ -503,6 +503,7 @@ async function executeQueryAction(verifiedToken, action, data) {
           savedCount: validQuestionsToAdd.length,
           remainingCount: remainingInvalid.length,
           totalValid,
+          droppedByLimit,
         };
       });
     }
@@ -599,7 +600,7 @@ function renderErrorPage(title, message) {
 <html lang="uz">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${widgetService.escapeHtml(title)}</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
@@ -777,6 +778,7 @@ router.post(['/query', '/widget/query'], async (req, res) => {
     const result = await executeQueryAction(verified, action, data);
     return res.json({ ok: true, data: result });
   } catch (err) {
+    const { formatClientError } = require('../core/logSanitizer');
     const status = err?.status || err?.statusCode || 500;
     logger.error('[widgetServer] Widget query execution CRITICAL error:', {
       action,
@@ -784,7 +786,7 @@ router.post(['/query', '/widget/query'], async (req, res) => {
       error: err.message,
       stack: err.stack,
     });
-    return res.status(status).json({ ok: false, error: err.message || 'Internal query error' });
+    return res.status(status).json({ ok: false, error: formatClientError(err, 'Internal query error', status) });
   }
 });
 

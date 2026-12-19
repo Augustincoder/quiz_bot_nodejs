@@ -1,4 +1,4 @@
-<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><style>
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 *{box-sizing:border-box;margin:0;padding:0;user-select:none;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif}
 html,body{width:100%;min-height: 300px;background:var(--tg-theme-bg-color,#080b12);color:var(--tg-theme-text-color,#f1f5f9);overflow-x:hidden;font-variant-numeric:tabular-nums}
 .w{padding:12px 13px;min-height: 300px;display:flex;flex-direction:column;justify-content:space-between;background:radial-gradient(ellipse 90% 50% at 50% -10%,rgba(99,102,241,.14),transparent)}
@@ -78,14 +78,14 @@ function nv(dl){
   bx.style.transform='translateX('+(dl>0?'-100%':'100%')+')';bx.style.opacity='0';
   setTimeout(function(){c=nx;rd();bx.style.transform='translateX(0)';bx.style.opacity='1';ia=0},180);
 }
-function hh(){qs.forEach(function(q){if(q.opts&&q.opts.length&&!q.opts.some(function(o){return o.ok}))q.opts[0].ok=true})}
 function ha(){
   var b=document.getElementById('bh');b.textContent='AI...';b.disabled=true;
   if(W.HapticFeedback&&W.HapticFeedback.impactOccurred)W.HapticFeedback.impactOccurred('medium');
   var p=JSON.stringify({action:'docx_heal_all'});
+  var fail=function(){var g=document.getElementById('g');if(g){g.textContent="Qo'lda belgilang";g.className='bg'}b.textContent='AI Auto-Heal';b.disabled=false;rd()};
   if(typeof W.request==='function'){
-    W.request(p).then(function(r){b.textContent='AI Auto-Heal';b.disabled=false;if(r&&r.result&&r.result!=='OK')ap(r.result);else hh();rd()}).catch(function(){hh();b.textContent='AI Auto-Heal';b.disabled=false;rd()});
-  }else{hh();setTimeout(function(){b.textContent='AI Auto-Heal';b.disabled=false;rd()},300)}
+    W.request(p).then(function(r){b.textContent='AI Auto-Heal';b.disabled=false;if(r&&r.result&&r.result!=='OK')ap(r.result);else fail()}).catch(fail);
+  }else{fail()}
 }
 function ck(){var n=W.publicData||W.chatData||'';if(n&&n!==L){L=n;if(!ia)ap(n)}}
 if(W.onEvent){W.onEvent('chatDataChanged',ck);W.onEvent('publicDataChanged',ck)}

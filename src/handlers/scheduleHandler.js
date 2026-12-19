@@ -56,13 +56,15 @@ function fromBinoId(binoId) {
 /**
  * Resolves current and next class periods according to Asia/Tashkent time
  */
-function getPeriodNowAndNext() {
+function getPeriodNowAndNext(nowMinsOverride = null, dayOfWeekOverride = null) {
   const tzDate = getTashkentDate();
-  let dayOfWeek = getTashkentDayOfWeek();
-  const nowMins = tzDate.getHours() * 60 + tzDate.getMinutes();
+  const dayOfWeek = dayOfWeekOverride !== null ? dayOfWeekOverride : getTashkentDayOfWeek();
+  const nowMins = nowMinsOverride !== null ? nowMinsOverride : (tzDate.getHours() * 60 + tzDate.getMinutes());
 
   if (dayOfWeek === 6) {
     return {
+      state: 'AFTER_HOURS',
+      isBreak: false,
       current: { periodNum: 1, dayIdx: 0, offsetDays: 1, isAfterHours: true },
       next: { periodNum: 1, dayIdx: 0, offsetDays: 1, isAfterHours: true },
     };
@@ -72,33 +74,62 @@ function getPeriodNowAndNext() {
     const nextOffset = dayOfWeek === 5 ? 2 : 1;
     const nextDay = dayOfWeek === 5 ? 0 : dayOfWeek + 1;
     return {
+      state: 'AFTER_HOURS',
+      isBreak: false,
       current: { periodNum: 1, dayIdx: nextDay, offsetDays: nextOffset, isAfterHours: true },
       next: { periodNum: 1, dayIdx: nextDay, offsetDays: nextOffset, isAfterHours: true },
     };
   }
 
-  let currentPeriod = 1;
-  if (nowMins < 560) currentPeriod = 1;
-  else if (nowMins < 650) currentPeriod = 2;
-  else if (nowMins < 740) currentPeriod = 3;
-  else if (nowMins < 860) currentPeriod = 4;
-  else if (nowMins < 950) currentPeriod = 5;
-  else if (nowMins < 1040) currentPeriod = 6;
-  else if (nowMins < 1130) currentPeriod = 7;
-  else currentPeriod = 8;
+  // Period schedule windows in minutes from midnight (TSUE 1..8)
+  const windows = [
+    { p: 1, start: 480, end: 560 },  // 08:00-09:20
+    { p: 2, start: 570, end: 650 },  // 09:30-10:50
+    { p: 3, start: 660, end: 740 },  // 11:00-12:20
+    { p: 4, start: 780, end: 860 },  // 13:00-14:20 (after 12:20-13:00 lunch break!)
+    { p: 5, start: 870, end: 950 },  // 14:30-15:50
+    { p: 6, start: 960, end: 1040 }, // 16:00-17:20
+    { p: 7, start: 1050, end: 1130 },// 17:30-18:50
+    { p: 8, start: 1140, end: 1220 },// 19:00-20:20
+  ];
 
+  let activePeriod = null;
+  let nextPeriod = null;
+  let isBreak = false;
+
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i];
+    if (nowMins >= w.start && nowMins <= w.end) {
+      activePeriod = w.p;
+      nextPeriod = w.p < 8 ? w.p + 1 : null;
+      break;
+    }
+    if (nowMins < w.start) {
+      // Before first period or inside a break (e.g. 12:20-13:00 lunch break)
+      isBreak = i > 0;
+      nextPeriod = w.p;
+      break;
+    }
+  }
+
+  const currentPeriod = activePeriod || nextPeriod || 1;
   const currentInfo = { periodNum: currentPeriod, dayIdx: dayOfWeek, offsetDays: 0, isAfterHours: false };
 
   let nextInfo;
-  if (currentPeriod < 8) {
-    nextInfo = { periodNum: currentPeriod + 1, dayIdx: dayOfWeek, offsetDays: 0, isAfterHours: false };
+  if (nextPeriod !== null) {
+    nextInfo = { periodNum: nextPeriod, dayIdx: dayOfWeek, offsetDays: 0, isAfterHours: false };
   } else {
     const nextOffset = dayOfWeek === 5 ? 2 : 1;
     const nextDay = dayOfWeek === 5 ? 0 : dayOfWeek + 1;
     nextInfo = { periodNum: 1, dayIdx: nextDay, offsetDays: nextOffset, isAfterHours: true };
   }
 
-  return { current: currentInfo, next: nextInfo };
+  return {
+    state: activePeriod ? 'IN_PERIOD' : (isBreak ? 'BREAK' : 'BEFORE_CLASSES'),
+    isBreak,
+    current: currentInfo,
+    next: nextInfo,
+  };
 }
 
 /**
@@ -204,6 +235,7 @@ function buildRoomPageKb(periodNum, currentBino, currentPage, totalPages, studen
 }
 
 async function cmdJadval(ctx, options = {}) {
+  const opts = (options && typeof options === 'object') ? options : {};
   await safeAnswerCb(ctx);
   const rawClass = await dbService.getUserClass(ctx.from.id);
   if (!rawClass) {
@@ -212,8 +244,8 @@ async function cmdJadval(ctx, options = {}) {
   }
   const className = edupageService.getCanonicalGroupName(rawClass) || rawClass;
 
-  const currentDay = options.nowOverride
-    ? getTashkentDayOfWeek(options.nowOverride)
+  const currentDay = opts.nowOverride
+    ? getTashkentDayOfWeek(opts.nowOverride)
     : getTashkentDayOfWeek();
 
   let observanceBanner = '';
@@ -224,7 +256,7 @@ async function cmdJadval(ctx, options = {}) {
       { chatId: ctx.chat?.id, isGroup: ctx.chat?.type !== 'private' }
     );
     if (holidaysEnabled) {
-      const todayIso = holidayService.toTashkentIsoDate(options.nowOverride || new Date());
+      const todayIso = holidayService.toTashkentIsoDate(opts.nowOverride || new Date());
       const todayStatus = await holidayService.getDateStatus(todayIso);
       if (todayStatus.isDayOff && !todayStatus.isSunday) {
         const holidayText = holidayService.formatHolidayGreetingMessage(todayStatus, { groupName: className });
@@ -1022,7 +1054,7 @@ async function onCustomTimeInput(ctx) {
 }
 
 function register(bot) {
-  bot.command('jadval', cmdJadval);
+  bot.command('jadval', (ctx) => cmdJadval(ctx));
   bot.command('hafta', cmdHafta);
   bot.command('xonalar', cmdXonalar);
   bot.command('timetable', cmdTimetable);
@@ -1030,7 +1062,7 @@ function register(bot) {
   bot.command(['settings', 'sozlamalar', 'notify_settings'], cbNotifySettings);
 
   // Reply Keyboard triggers
-  bot.hears('📅 Bugungi jadval', cmdJadval);
+  bot.hears('📅 Bugungi jadval', (ctx) => cmdJadval(ctx));
   bot.hears('🖼 Haftalik jadval', cmdHafta);
   bot.hears('🏢 Bo\'sh xonalar', cmdXonalar);
   bot.hears('⚙️ Guruhni sozlash', cmdTimetableHelp);
@@ -1038,7 +1070,7 @@ function register(bot) {
 
   // Inline Button triggers
   bot.action('schedule_menu', cmdTimetable);
-  bot.action('schedule_today', cmdJadval);
+  bot.action('schedule_today', (ctx) => cmdJadval(ctx));
   bot.action('schedule_week', cmdHafta);
   bot.action('schedule_rooms', cmdXonalar);
   bot.action('schedule_settings', cmdTimetableHelp);

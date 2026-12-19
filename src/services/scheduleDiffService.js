@@ -132,7 +132,14 @@ function diffGroupSchedules(oldSched, newSched) {
 
       for (let i = oldLessons.length - 1; i >= 0; i--) {
         const o = oldLessons[i];
-        const matchIdx = newLessons.findIndex(n => n.subject === o.subject && n.room === o.room && n.teacher === o.teacher);
+        const matchIdx = newLessons.findIndex(
+          n =>
+            n.subject === o.subject &&
+            n.room === o.room &&
+            n.teacher === o.teacher &&
+            (n.subgroup || '') === (o.subgroup || '') &&
+            (n.weekParity || '') === (o.weekParity || '')
+        );
         if (matchIdx !== -1) {
           oldLessons.splice(i, 1);
           newLessons.splice(matchIdx, 1);
@@ -151,6 +158,13 @@ function diffGroupSchedules(oldSched, newSched) {
             changes.push({ kind: 'ROOM', subject: o.subject, from: o.room, to: n.room });
           } else if (o.teacher !== n.teacher) {
             changes.push({ kind: 'TEACHER', subject: o.subject, from: o.teacher, to: n.teacher });
+          }
+          // SCH-003: Track subgroup and weekParity semantic changes
+          if ((o.subgroup || '') !== (n.subgroup || '')) {
+            changes.push({ kind: 'SUBGROUP_CHANGED', subject: o.subject, from: o.subgroup || '', to: n.subgroup || '' });
+          }
+          if ((o.weekParity || '') !== (n.weekParity || '')) {
+            changes.push({ kind: 'WEEK_PARITY_CHANGED', subject: o.subject, from: o.weekParity || '', to: n.weekParity || '' });
           }
           if (changes.length > 0) {
             diffs.push({ type: 'MODIFIED', dayIdx: d, period: p, changes });
@@ -396,7 +410,9 @@ async function dispatchGroupAlerts(groupName, diffs, usersList, currentHash = nu
       }));
       const { ensureQueueResumed } = require('../jobs/queues');
       await ensureQueueResumed(queue, 'broadcastQueue');
-      await queue.addBulk(jobs);
+      for (let i = 0; i < jobs.length; i += 100) {
+        await queue.addBulk(jobs.slice(i, i + 100));
+      }
       queueDelivered = true;
       logger.info(`📢 Queued schedule change alert via BullMQ to ${matchingUsers.length} users of ${canonicalGroupName}`, {
         groupName: canonicalGroupName,
@@ -466,9 +482,8 @@ async function dispatchGroupAlerts(groupName, diffs, usersList, currentHash = nu
     }
   }
 
-  if (global.gc) {
-    try { global.gc(); } catch {}
-  }
+  const ResourceController = require('../infrastructure/resource-budget/ResourceController');
+  ResourceController.maybeTriggerMemoryPressureGc({ reason: 'scheduleDiffService.dispatchGroupAlerts' });
 }
 
 async function notifyGroupScheduleChanged(groupName, newHash) {
@@ -648,6 +663,14 @@ async function checkScheduleChanges(forceOrOptions = false) {
 
     consecutiveTier1Skips = 0;
     deepChecksCount++;
+    // RAM-005: Atomic snapshot swap evicts removed classIds instead of accumulating forever
+    if (nextSnapshots.size > 0) {
+      groupSnapshots.clear();
+      for (const [k, v] of nextSnapshots.entries()) {
+        groupSnapshots.set(k, v);
+      }
+    }
+
     lastDeepCheckAt = Date.now();
     const indexedDb = await edupageService.getIndexedDatabase(true);
     if (!indexedDb?.schedulesByClassId || !indexedDb?.classesById || indexedDb.classesById.size < 50) {
@@ -781,6 +804,7 @@ async function checkScheduleChanges(forceOrOptions = false) {
 
     const changedGroups = [];
     const newHashesForRedis = {};
+    const nextSnapshots = new Map();
 
     let rustBatchMap = null;
     const rustOpts = (typeof forceOrOptions === 'object' && forceOrOptions !== null)
@@ -898,7 +922,7 @@ async function checkScheduleChanges(forceOrOptions = false) {
         changedGroups.push({ classId: cidStr, groupName: canonical, norm, rawNorm, diffs, currentHash, schedule: simplified });
       }
 
-      groupSnapshots.set(cidStr, hasActiveUsers ? {
+      nextSnapshots.set(cidStr, hasActiveUsers ? {
         hash: currentHash,
         schedule: ensureSimplified(),
         groupName: canonical,
@@ -911,6 +935,39 @@ async function checkScheduleChanges(forceOrOptions = false) {
 
       if (hasActiveUsers && hasChanged && redis) {
         redis.set(`cache:schedule:active_snapshot:${norm}`, JSON.stringify(currentSimplified), 'EX', 86400 * 30).catch(() => {});
+      }
+    }
+
+    // SCH-004: Reconcile groups whose schedules disappeared completely from the new snapshot
+    if (isBaselineReady) {
+      for (const [prevClassId, prevSnap] of groupSnapshots.entries()) {
+        if (indexedDb.schedulesByClassId.has(prevClassId)) continue;
+        if (!prevSnap || !prevSnap.hash) continue;
+        const norm = prevSnap.norm || normalizeGroupName(prevSnap.groupName || '');
+        if (norm && usersByGroupNorm.has(norm) && usersByGroupNorm.get(norm).length > 0) {
+          const prevSched = prevSnap.schedule || {};
+          const removedDiffs = diffGroupSchedules(prevSched, {});
+          if (removedDiffs.length > 0 || Object.keys(prevSched).length > 0) {
+            changedGroups.push({
+              classId: String(prevClassId),
+              groupName: prevSnap.groupName || String(prevClassId),
+              norm,
+              rawNorm: norm,
+              reason: 'schedule_removed',
+              diffs: removedDiffs.length > 0 ? removedDiffs : [{ type: 'SCHEDULE_REMOVED' }],
+              currentHash: null,
+              schedule: {},
+            });
+          }
+        }
+      }
+    }
+
+    // RAM-005: Atomic snapshot swap evicts removed classIds instead of accumulating forever
+    if (nextSnapshots.size > 0) {
+      groupSnapshots.clear();
+      for (const [k, v] of nextSnapshots.entries()) {
+        groupSnapshots.set(k, v);
       }
     }
 
@@ -977,9 +1034,8 @@ async function checkScheduleChanges(forceOrOptions = false) {
     lastCheckedAt = Date.now();
     lastCheckStatus = 'ok';
 
-    if (global.gc) {
-      try { global.gc(); } catch {}
-    }
+    const ResourceController = require('../infrastructure/resource-budget/ResourceController');
+    ResourceController.maybeTriggerMemoryPressureGc({ reason: 'scheduleDiffService.checkScheduleChanges' });
 
     return {
       checked: true,

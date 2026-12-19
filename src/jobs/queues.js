@@ -8,6 +8,49 @@ let broadcastQueue;
 let quizTimerQueue;
 let sharedQueueConn = null;
 
+// QUE-12: Distinguish explicit operator pause from crash/deploy pause
+const manualPauseFallback = new Map(); // queueName -> { paused, reason, updatedAt }
+
+function getManualPauseKey(queueName) {
+  return `bullmq:manual_pause:${queueName}`;
+}
+
+async function setManualQueuePause(queueName, paused, reason = '') {
+  if (!queueName) return false;
+  const payload = { paused: Boolean(paused), reason: String(reason || ''), updatedAt: Date.now() };
+  manualPauseFallback.set(queueName, payload);
+  try {
+    if (redisConnection && !redisConnection.isDummy) {
+      const key = getManualPauseKey(queueName);
+      if (paused) {
+        await redisConnection.set?.(key, JSON.stringify(payload), 'EX', 86400 * 7);
+      } else {
+        await redisConnection.del?.(key);
+      }
+    }
+  } catch (err) {
+    logger.debug('setManualQueuePause Redis update failed', { queue: queueName, error: err?.message });
+  }
+  return Boolean(paused);
+}
+
+async function isManualQueuePaused(queueName) {
+  if (!queueName) return false;
+  try {
+    if (redisConnection && !redisConnection.isDummy && typeof redisConnection.get === 'function') {
+      const raw = await redisConnection.get(getManualPauseKey(queueName));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return Boolean(parsed?.paused);
+      }
+      return false;
+    }
+  } catch (err) {
+    logger.debug('isManualQueuePaused Redis read failed, using fallback', { queue: queueName, error: err?.message });
+  }
+  return Boolean(manualPauseFallback.get(queueName)?.paused);
+}
+
 if (!process.env.REDIS_URL || redisConnection.isDummy) {
   const dummyQueue = {
     isDummy: true,
@@ -26,7 +69,10 @@ if (!process.env.REDIS_URL || redisConnection.isDummy) {
     removeOnComplete: { count: 100, age: 3600 }, // Keep last 100 or 1 hour
     removeOnFail: { count: 200, age: 86400 },     // Keep last 200 or 24 hours
   };
-  sharedQueueConn = redisConnection.createWorkerConnection();
+  // QUE-11: Use fail-fast producer connection (maxRetriesPerRequest: 3) for Queue producers
+  sharedQueueConn = typeof redisConnection.createProducerConnection === 'function'
+    ? redisConnection.createProducerConnection()
+    : redisConnection.createWorkerConnection();
   broadcastQueue = new Queue('broadcastQueue', {
     connection: sharedQueueConn,
     defaultJobOptions,
@@ -121,11 +167,15 @@ async function purgeStaleQueuedJobs(queue, queueName = 'queue', options = {}) {
  * Scrubs stale queued jobs before resuming so old queued schedules/alerts never fire.
  * Returns true if the queue was paused and resumed, false otherwise.
  */
-async function ensureQueueResumed(queue, queueName = 'queue') {
+async function ensureQueueResumed(queue, queueName = 'queue', options = {}) {
   if (!queue || queue.isDummy || typeof queue.isPaused !== 'function' || typeof queue.resume !== 'function') {
     return false;
   }
   try {
+    if (!options.force && await isManualQueuePaused(queueName)) {
+      logger.info('BullMQ queue is explicitly paused by operator — skipping auto-resume', { queue: queueName });
+      return false;
+    }
     const paused = await queue.isPaused();
     if (paused) {
       logger.warn('BullMQ queue was globally paused in Redis — auto-resuming', { queue: queueName });
@@ -140,4 +190,12 @@ async function ensureQueueResumed(queue, queueName = 'queue') {
   }
 }
 
-module.exports = { broadcastQueue, quizTimerQueue, sharedQueueConn, ensureQueueResumed, purgeStaleQueuedJobs };
+module.exports = {
+  broadcastQueue,
+  quizTimerQueue,
+  sharedQueueConn,
+  ensureQueueResumed,
+  purgeStaleQueuedJobs,
+  setManualQueuePause,
+  isManualQueuePaused,
+};

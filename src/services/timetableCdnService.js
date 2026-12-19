@@ -223,9 +223,8 @@ async function getOrGenerateTimetablePhoto(telegram, rawClassName, theme = 'dark
       };
     } finally {
       inflightRequests.delete(inflightKey);
-      if (global.gc) {
-        try { global.gc(); } catch {}
-      }
+      const ResourceController = require('../infrastructure/resource-budget/ResourceController');
+      ResourceController.maybeTriggerMemoryPressureGc({ reason: 'timetableCdnService.getOrGenerate' });
     }
   })();
 
@@ -300,7 +299,7 @@ function isTashkentCutoffReached(stopHour = 5) {
  *   - If 1 theme is already uploaded on-demand, generates the missing 2.
  *   - If 2 themes are already uploaded, completes the 3rd.
  *   - If all 3 are fresh, skips immediately (0ms cost).
- *   - Reclaims memory with global.gc() and stops gracefully at stopHourTashkent (05:00).
+ *   - Reclaims memory via ResourceController pressure-gated GC and stops gracefully at stopHourTashkent (05:00).
  *
  * @param {object} telegram Telegraf telegram client
  * @param {object} options { activeOnly: false, delayMs: 2500, stopHourTashkent: null }
@@ -449,9 +448,8 @@ async function prewarmAllTimetables(telegram, options = {}) {
 
             // Immediately dereference buffer and reclaim memory
             imageBuffer = null;
-            if (global.gc) {
-              try { global.gc(); } catch (_) {}
-            }
+            const ResourceController = require('../infrastructure/resource-budget/ResourceController');
+            ResourceController.maybeTriggerMemoryPressureGc({ reason: 'timetableCdnService.prewarm.image' });
 
             if (uploadRes?.fileId) {
               await dbService.upsertTimetableCache({
@@ -487,9 +485,8 @@ async function prewarmAllTimetables(telegram, options = {}) {
 
         // Release schedule reference and trigger gc between groups
         rawSchedule = null;
-        if (global.gc) {
-          try { global.gc(); } catch (_) {}
-        }
+        const ResourceController = require('../infrastructure/resource-budget/ResourceController');
+        ResourceController.maybeTriggerMemoryPressureGc({ reason: 'timetableCdnService.prewarm.group' });
       }
 
       logger.info('🎉 Timetable CDN Background Pre-warm finished!', {

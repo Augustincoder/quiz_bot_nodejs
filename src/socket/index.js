@@ -82,9 +82,13 @@ function initSocket(httpServer) {
           return socket.emit("room:error", { code: 409, message: "Bu xona kodi allaqachon mavjud" });
         }
         room = await roomManager.createRoom(roomCode, userId, 'kahoot');
+        // SOC-01: Explicitly register host as a joined player in the room
+        await roomManager.addPlayer(roomCode, userId, displayName, socket.id);
+        socket.join(roomCode);
         console.log(`[room:create] Kahoot Room ${roomCode} created by ${userId}.`);
         socket.emit("room:created", {
           roomCode,
+          instanceId: room?.instanceId,
           mode: room?.mode || 'kahoot',
           hostId: room?.hostId || userId,
         });
@@ -117,13 +121,8 @@ function initSocket(httpServer) {
         await roomManager.addPlayer(roomCode, idToJoin, cleanName, socket.id);
         socket.join(roomCode);
 
-        socket.emit("room:state", {
-          roomCode: room.roomCode,
-          players: roomManager.serializePlayers(room),
-          mode: 'kahoot',
-          status: room.status,
-          currentIndex: room.currentIndex,
-        });
+        // SOC-02: Send full reconnect snapshot without leaking correctAnswer
+        socket.emit("room:state", roomManager.buildReconnectSnapshot(room, idToJoin));
 
         if (wasReconnecting) {
           io.to(roomCode).emit("room:player_reconnected", {
@@ -171,8 +170,20 @@ function initSocket(httpServer) {
 
         if (isPostgresAvailable()) {
           try {
-            const pgRes = await pgQuery('SELECT * FROM kahoot_questions ORDER BY RANDOM() LIMIT 30');
-            questions = pgRes.rows || [];
+            // PERF-009: Bounded ID sampling instead of ORDER BY RANDOM() full table sort
+            const idRes = await pgQuery('SELECT id FROM kahoot_questions LIMIT 5000');
+            const ids = (idRes.rows || []).map((r) => r.id).filter((id) => id !== undefined && id !== null);
+            if (ids.length > 0) {
+              for (let i = ids.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                const tmp = ids[i];
+                ids[i] = ids[j];
+                ids[j] = tmp;
+              }
+              const sampledIds = ids.slice(0, 30);
+              const pgRes = await pgQuery('SELECT * FROM kahoot_questions WHERE id = ANY($1::bigint[])', [sampledIds]);
+              questions = pgRes.rows || [];
+            }
           } catch (pgErr) {
             logger.warn('kahoot_questions Postgres query error:', { error: pgErr.message });
           }
@@ -207,7 +218,8 @@ function initSocket(httpServer) {
         }
 
         room.questions = flatQuestions;
-        room.currentIndex = 0;
+        room.currentIndex = -1; // SOC-03: 0-based (-1 before first advanceQuestion -> index 0)
+        room.lastActivityAt = Date.now();
         
         console.log(`[room:start] Room ${roomCode}: Loaded ${room.questions.length} Kahoot questions.`);
         advanceQuestion(roomCode);
@@ -232,15 +244,19 @@ function initSocket(httpServer) {
         // Atomic synchronous guard against double-submit (Bug 39 fix)
         if (room.kahootAnswers.has(userId)) return;
         room.kahootAnswers.set(userId, parsedIdx);
+        room.answeredCount = (room.answeredCount || 0) + 1;
+        room.lastActivityAt = Date.now();
 
         if (String(parsedIdx) === String(room.currentAnswer)) {
             const player = room.players.get(userId);
             if (player) player.score += 10;
         }
 
-        // If all active (connected) players answered, cancel active timer and show leaderboard (Bug 38 fix)
-        const activeCount = Array.from(room.players.values()).filter(p => !p.disconnected).length;
-        if (room.kahootAnswers.size >= Math.max(1, activeCount)) {
+        // SOC-04 & SOC-10: Incremental check against round-level participant snapshot
+        const targetCount = (room.roundParticipantIds && room.roundParticipantIds.size > 0)
+          ? room.roundParticipantIds.size
+          : Math.max(1, room.players.size);
+        if (room.answeredCount >= targetCount) {
             showLeaderboard(roomCode, room);
         }
     });
@@ -262,7 +278,8 @@ function initSocket(httpServer) {
       const activePlayersCount = Array.from(room.players.values()).filter(p => !p.disconnected).length;
       const targetCount = activePlayersCount > 0 ? activePlayersCount : room.players.size;
 
-      if (room.leaderboardAcks.size >= targetCount) {
+      if (room.leaderboardAcks.size >= targetCount && room.status === 'leaderboard') {
+         room.status = 'advancing'; // SOC-05: prevent double advance
          if (room.leaderboardTimer) {
            clearTimeout(room.leaderboardTimer);
            room.leaderboardTimer = null;
@@ -273,42 +290,47 @@ function initSocket(httpServer) {
 
     socket.on("disconnect", async () => {
       console.log(`🔴 Socket disconnected: ${socket.id} (User: ${userId})`);
-      for (const room of roomManager.rooms.values()) {
-        const player = room.players.get(userId);
-        if (player && player.socketId === socket.id) {
-          player.disconnected = true;
-          player.disconnectedAt = Date.now();
-          if (player.disconnectTimer) {
-            clearTimeout(player.disconnectTimer);
+      // SOC-09: O(1) reverse lookup instead of scanning every room
+      const mapping = roomManager.unregisterSocket(socket.id);
+      if (!mapping) return;
+      const room = roomManager.rooms.get(mapping.roomCode);
+      if (!room) return;
+      const player = room.players.get(mapping.userId);
+      if (!player || player.socketId !== socket.id) return;
+
+      const expectedInstanceId = room.instanceId;
+      player.disconnected = true;
+      player.disconnectedAt = Date.now();
+      if (player.disconnectTimer) {
+        clearTimeout(player.disconnectTimer);
+      }
+
+      // 10-second grace period for network flap / socket reconnection
+      player.disconnectTimer = setTimeout(async () => {
+        const currentRoom = await roomManager.getRoom(mapping.roomCode);
+        if (!currentRoom || currentRoom.instanceId !== expectedInstanceId) return;
+        const p = currentRoom.players.get(mapping.userId);
+        if (p && p.disconnected) {
+          console.log(`⏱️ Grace period expired for User ${mapping.userId} in Room ${mapping.roomCode}. Removing player.`);
+          const oldHostId = currentRoom.hostId;
+          await roomManager.removePlayer(mapping.roomCode, mapping.userId);
+          const updatedRoom = await roomManager.getRoom(mapping.roomCode);
+          if (updatedRoom && updatedRoom.hostId !== oldHostId) {
+            io.to(mapping.roomCode).emit("room:host_changed", {
+              hostId: updatedRoom.hostId,
+            });
           }
-
-          // 10-second grace period for network flap / socket reconnection
-          player.disconnectTimer = setTimeout(async () => {
-            const currentRoom = await roomManager.getRoom(room.roomCode);
-            const p = currentRoom?.players.get(userId);
-            if (p && p.disconnected) {
-              console.log(`⏱️ Grace period expired for User ${userId} in Room ${room.roomCode}. Removing player.`);
-              const oldHostId = currentRoom?.hostId;
-              await roomManager.removePlayer(room.roomCode, userId);
-              const updatedRoom = await roomManager.getRoom(room.roomCode);
-              if (updatedRoom && updatedRoom.hostId !== oldHostId) {
-                io.to(room.roomCode).emit("room:host_changed", {
-                  hostId: updatedRoom.hostId,
-                });
-              }
-              io.to(room.roomCode).emit("room:player_left", {
-                players: updatedRoom ? roomManager.serializePlayers(updatedRoom) : []
-              });
-            }
-          }, 10000);
-          player.disconnectTimer.unref();
-
-          io.to(room.roomCode).emit("room:player_disconnected", {
-            userId,
-            players: roomManager.serializePlayers(room)
+          io.to(mapping.roomCode).emit("room:player_left", {
+            players: updatedRoom ? roomManager.serializePlayers(updatedRoom) : []
           });
         }
-      }
+      }, 10000);
+      if (player.disconnectTimer.unref) player.disconnectTimer.unref();
+
+      io.to(mapping.roomCode).emit("room:player_disconnected", {
+        userId: mapping.userId,
+        players: roomManager.serializePlayers(room)
+      });
     });
   });
 
