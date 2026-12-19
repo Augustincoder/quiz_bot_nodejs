@@ -116,7 +116,35 @@ const safeStopPoll = async (telegram, chatId, msgId) => {
   }
 };
 
+// QUE-04 / QUE-09: Local timer fallback when Redis/BullMQ is unavailable
+const localQuestionTimers = new Map(); // chatIdStr -> Timeout
+
+function clearLocalQuestionTimer(chatId) {
+  const key = String(chatId);
+  const existing = localQuestionTimers.get(key);
+  if (existing) {
+    clearTimeout(existing);
+    localQuestionTimers.delete(key);
+  }
+}
+
+function scheduleLocalQuestionTimer(chatId, delayMs, onTimeout) {
+  clearLocalQuestionTimer(chatId);
+  if (localQuestionTimers.size > 500) {
+    const oldestKey = localQuestionTimers.keys().next().value;
+    if (oldestKey !== undefined) clearLocalQuestionTimer(oldestKey);
+  }
+  const timer = setTimeout(() => {
+    localQuestionTimers.delete(String(chatId));
+    Promise.resolve(onTimeout()).catch(() => {});
+  }, Math.max(100, Number(delayMs) || 31_000));
+  if (timer.unref) timer.unref();
+  localQuestionTimers.set(String(chatId), timer);
+  return timer;
+}
+
 async function cancelSessionTimer(session, chatId) {
+  clearLocalQuestionTimer(chatId);
   try {
     const { quizTimerQueue } = require("../jobs/queues");
     if (!quizTimerQueue) return;
@@ -746,18 +774,30 @@ async function sendNextQuestion(chatId, telegram) {
 
     const { quizTimerQueue } = require("../jobs/queues");
 
-    try {
-      await quizTimerQueue.add(
-        "timeout",
-        { chatId, expectedIdx: session.qIdx, pollId: msg.poll.id, attemptId: session.attemptId || null },
-        {
-          delay: 31_000,
-          jobId: timerJobId,
-          removeOnComplete: true,
-        },
+    let scheduledInQueue = false;
+    if (quizTimerQueue && !quizTimerQueue.isDummy) {
+      try {
+        await quizTimerQueue.add(
+          "timeout",
+          { chatId, expectedIdx: session.qIdx, pollId: msg.poll.id, attemptId: session.attemptId || null },
+          {
+            delay: 31_000,
+            jobId: timerJobId,
+            removeOnComplete: true,
+          },
+        );
+        scheduledInQueue = true;
+      } catch (timerErr) {
+        console.warn(`[coreQuiz] Failed to schedule timer job for chatId ${chatId}:`, timerErr?.message);
+      }
+    }
+    if (!scheduledInQueue) {
+      const expectedIdx = session.qIdx;
+      const expectedPollId = msg.poll.id;
+      const expectedAttemptId = session.attemptId || null;
+      scheduleLocalQuestionTimer(chatId, 31_000, () =>
+        questionTimeout(chatId, telegram, expectedIdx, expectedPollId, expectedAttemptId)
       );
-    } catch (timerErr) {
-      console.warn(`[coreQuiz] Failed to schedule timer job for chatId ${chatId}:`, timerErr?.message);
     }
   } catch (e) {
     console.error(`sendNextQuestion fatal [${chatId}]:`, e.message);
@@ -1959,6 +1999,9 @@ module.exports = {
   activePollsCache,
   buildFinishButtons,
   cancelSessionTimer,
+  scheduleLocalQuestionTimer,
+  clearLocalQuestionTimer,
+  _localQuestionTimers: localQuestionTimers,
   sweepQuizCaches,
   // 3D Podium & Ephemeral Knowledge Radar
   sortGroupScores,

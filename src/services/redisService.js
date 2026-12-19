@@ -189,6 +189,7 @@ if (!process.env.REDIS_URL) {
   dummy.quit = async () => 'OK';
   dummy.ping = async () => 'PONG';
   dummy.createWorkerConnection = () => null;
+  dummy.createProducerConnection = () => null;
   redisConnection = dummy;
 } else {
   const isSecureRedis = process.env.REDIS_URL.startsWith('rediss://');
@@ -258,6 +259,24 @@ if (!process.env.REDIS_URL) {
       _heartbeatTimer = null;
     }
     return originalQuit();
+  };
+
+  // Dedicated producer connection factory for BullMQ Queue (QUE-11: fail fast instead of hanging)
+  redisConnection.createProducerConnection = () => {
+    const producerClient = new Redis(process.env.REDIS_URL, {
+      ...baseOptions,
+      maxRetriesPerRequest: 3,
+    });
+
+    producerClient.on('error', (err) => {
+      if (isTransientNetworkError(err)) {
+        logger.warn('⚠️ Redis Producer vaqtinchalik uzilish (qayta ulanmoqda):', { error: err.message });
+      } else {
+        logger.error('❌ Redis Producer Xatosi:', { error: err.message });
+      }
+    });
+
+    return producerClient;
   };
 
   // Dedicated worker connection factory for BullMQ (requires maxRetriesPerRequest: null)

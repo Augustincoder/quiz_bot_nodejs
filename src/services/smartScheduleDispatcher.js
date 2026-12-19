@@ -702,6 +702,7 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
       }
     }
 
+    const pendingNoteUpdates = [];
     if (isTimeInWindow('20:30')) {
       const tomorrowNotes = await db.getDueNotesForLesson(null, null, tomorrowIso);
       for (const note of tomorrowNotes) {
@@ -712,20 +713,24 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
           }
         }
         const lockKey = `note_rem:${note.id}:${note.target_date || tomorrowIso}:${note.target_period || 0}:evening`;
-        if (await acquireNotificationLock(lockKey, 43200)) {
-          await db.updateNoteStatus(note.id, null, 'notified_evening');
-          const titleHeader = `🌙 <b>Ertangi dars uchun belgilangan topshiriq:</b>\n` +
-            `📅 <i>${note.target_period}-para (${note.target_start_time || '08:00'})</i>`;
-          if (useQueue) {
+        const titleHeader = `🌙 <b>Ertangi dars uchun belgilangan topshiriq:</b>\n` +
+          `📅 <i>${note.target_period}-para (${note.target_start_time || '08:00'})</i>`;
+        if (useQueue) {
+          if (await acquireNotificationLock(lockKey, 43200)) {
             const recipients = await resolveNoteRecipients(note, subscribers);
+            const targetDateIso = note.target_date || tomorrowIso;
+            const safeJobId = `note_${note.id}_${targetDateIso}_${note.target_period || 0}_evening`.replace(/[^a-zA-Z0-9_-]/g, '_');
             queuedJobs.push({
               name: 'note-reminder',
-              data: { note, recipients, titleHeader, targetDateIso: note.target_date || tomorrowIso, enqueuedAt: Date.now() },
-              opts: { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+              data: { note, recipients, titleHeader, targetDateIso, enqueuedAt: Date.now() },
+              opts: { jobId: safeJobId, attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
             });
-          } else {
-            await deliverNoteReminder(bot, note, subscribers, titleHeader);
+            // QUE-01 / QUE-02: Mark note notified ONLY after enqueue succeeds!
+            pendingNoteUpdates.push({ noteId: note.id, status: 'notified_evening' });
           }
+        } else if (await acquireNotificationLock(lockKey, 43200)) {
+          await deliverNoteReminder(bot, note, subscribers, titleHeader);
+          await db.updateNoteStatus(note.id, null, 'notified_evening');
         }
       }
     }
@@ -734,6 +739,9 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
       await ensureQueueResumed(broadcastQueue, 'broadcastQueue');
       for (let i = 0; i < queuedJobs.length; i += 100) {
         await broadcastQueue.addBulk(queuedJobs.slice(i, i + 100));
+      }
+      for (const upd of pendingNoteUpdates) {
+        await db.updateNoteStatus(upd.noteId, null, upd.status).catch(() => {});
       }
       logger.info('Smart schedule interval tick enqueued jobs via BullMQ', { count: queuedJobs.length });
     }

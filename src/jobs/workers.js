@@ -102,6 +102,10 @@ function initWorkers(bot, scheduleService) {
         ageSec: freshness.ageSec,
         targetDateIso: freshness.targetDateIso,
       });
+      // QUE-10: Account dropped stale broadcast items in progress totals
+      if (job.name === 'send-broadcast-item' && job.data?.broadcastId) {
+        await broadcastProgressService.recordBroadcastOutcome(bot.telegram, job.data.broadcastId, 'failed').catch(() => {});
+      }
       return;
     }
 
@@ -156,7 +160,8 @@ function initWorkers(bot, scheduleService) {
           return 'blocked';
         }
         const retrySec = err?.response?.parameters?.retry_after || err?.parameters?.retry_after;
-        if (retrySec && retrySec <= 30) {
+        // QUE-08: Inline retry only for short waits (<= 5s); longer waits delegate to BullMQ backoff
+        if (retrySec && retrySec <= 5) {
           logger.warn(`Broadcast rate limit hit. Waiting ${retrySec}s`, { userId: uid });
           await new Promise(r => setTimeout(r, (retrySec + 1) * 1000));
           try {
@@ -178,6 +183,7 @@ function initWorkers(bot, scheduleService) {
           }
         } else {
           if (job.id) await releaseDeliveryClaim(job.id, uid);
+          if (retrySec && err && typeof err === 'object') err.retryAfterMs = retrySec * 1000;
           logger.error('Broadcast failed for user, throwing for BullMQ retry', { userId: uid, error: err.message });
           throw err;
         }
@@ -265,8 +271,8 @@ function initWorkers(bot, scheduleService) {
       if (!userId || !message) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
       const scheduleWatcher = require('../services/scheduleWatcherService');
-      await scheduleWatcher.sendHolidayGreetingCard(bot, userId, message, { throwOnTransient: true });
-      if (job.id) await markUserSentInJob(job.id, userId);
+      const ok = await scheduleWatcher.sendHolidayGreetingCard(bot, userId, message, { throwOnTransient: true });
+      if (job.id && ok !== false) await markUserSentInJob(job.id, userId);
       return;
     }
 
@@ -275,8 +281,8 @@ function initWorkers(bot, scheduleService) {
       if (!userId || !message) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
       const weatherAlertDispatcher = require('../services/weatherAlertDispatcher');
-      await weatherAlertDispatcher.sendWeatherAlertMessage(bot, userId, message, { throwOnTransient: true, widgetPayload });
-      if (job.id) await markUserSentInJob(job.id, userId);
+      const ok = await weatherAlertDispatcher.sendWeatherAlertMessage(bot, userId, message, { throwOnTransient: true, widgetPayload });
+      if (job.id && ok !== false) await markUserSentInJob(job.id, userId);
       return;
     }
 
@@ -285,12 +291,12 @@ function initWorkers(bot, scheduleService) {
       if (!userId || !groupName) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
       const scheduleWatcher = require('../services/scheduleWatcherService');
-      await scheduleWatcher.sendDailyBriefingCard(bot, userId, groupName, dayOfWeek, reasonHeader, {
+      const ok = await scheduleWatcher.sendDailyBriefingCard(bot, userId, groupName, dayOfWeek, reasonHeader, {
         throwOnTransient: true,
         weatherFooterHtml,
         weatherDetailsButton,
       });
-      if (job.id) await markUserSentInJob(job.id, userId);
+      if (job.id && ok !== false) await markUserSentInJob(job.id, userId);
       return;
     }
 
@@ -299,8 +305,8 @@ function initWorkers(bot, scheduleService) {
       if (!userId || !nextLesson) return;
       if (job.id && await isUserSentInJob(job.id, userId)) return;
       const scheduleWatcher = require('../services/scheduleWatcherService');
-      await scheduleWatcher.sendPreEndBellAlert(bot, userId, currentLesson, nextLesson, buildingChangeAlertEnabled !== false, { throwOnTransient: true });
-      if (job.id) await markUserSentInJob(job.id, userId);
+      const ok = await scheduleWatcher.sendPreEndBellAlert(bot, userId, currentLesson, nextLesson, buildingChangeAlertEnabled !== false, { throwOnTransient: true });
+      if (job.id && ok !== false) await markUserSentInJob(job.id, userId);
       return;
     }
 

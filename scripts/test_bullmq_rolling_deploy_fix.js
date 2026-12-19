@@ -70,7 +70,7 @@ async function main() {
     const initWorkers = require('../src/jobs/workers');
     const { isJobStale, JOB_MAX_AGE_MS } = initWorkers;
     assert(typeof isJobStale === 'function', 'isJobStale must be exported');
-    assert(JOB_MAX_AGE_MS['pre-end-bell'] === 15 * 60 * 1000);
+    assert(JOB_MAX_AGE_MS['pre-end-bell'] === 5 * 60 * 1000);
     assert(JOB_MAX_AGE_MS['weather-alert'] === 2 * 60 * 60 * 1000);
     assert(JOB_MAX_AGE_MS['smart-briefing'] === 4 * 60 * 60 * 1000);
 
