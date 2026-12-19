@@ -663,13 +663,6 @@ async function checkScheduleChanges(forceOrOptions = false) {
 
     consecutiveTier1Skips = 0;
     deepChecksCount++;
-    // RAM-005: Atomic snapshot swap evicts removed classIds instead of accumulating forever
-    if (nextSnapshots.size > 0) {
-      groupSnapshots.clear();
-      for (const [k, v] of nextSnapshots.entries()) {
-        groupSnapshots.set(k, v);
-      }
-    }
 
     lastDeepCheckAt = Date.now();
     const indexedDb = await edupageService.getIndexedDatabase(true);

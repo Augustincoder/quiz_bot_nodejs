@@ -195,6 +195,11 @@ async function run() {
 
     const diffSrc = fs.readFileSync(path.join(__dirname, '../src/services/scheduleDiffService.js'), 'utf8');
     assert.ok(diffSrc.includes("reason: 'schedule_removed'"), 'scheduleDiffService must reconcile disappeared group schedules');
+
+    // Regression: ensure nextSnapshots is declared BEFORE its first usage (no TDZ ReferenceError)
+    const declIdx = diffSrc.indexOf('const nextSnapshots = new Map()');
+    const firstUseIdx = diffSrc.indexOf('nextSnapshots.');
+    assert.ok(declIdx !== -1 && firstUseIdx > declIdx, 'nextSnapshots must be declared before first access');
   });
 
   console.log(`\n🎉 ALL PHASE 7 SCHEDULE & WEATHER TESTS PASSED (${passed} suites)!`);
