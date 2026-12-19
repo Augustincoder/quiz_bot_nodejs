@@ -267,7 +267,7 @@ async function cbPage(ctx) {
 async function cbStartTest(ctx) {
   await ctx.answerCbQuery().catch(() => { });
   const chatId = ctx.chat.id;
-  const unlock = await mutex.lock(`start_test:${chatId}`);
+  const unlock = await mutex.lock(`poll:${chatId}`);
   const memDb = require("../core/bot").memoryDb;
 
   try {
@@ -381,7 +381,7 @@ async function cbStartTest(ctx) {
 async function cbPostStart(ctx) {
   await ctx.answerCbQuery().catch(() => { });
   const chatId = ctx.chat.id;
-  const unlock = await mutex.lock(`start_test:${chatId}`);
+  const unlock = await mutex.lock(`poll:${chatId}`);
   const suffix = parseSuffix(ctx.callbackQuery.data, "post_start_");
   const parts = suffix.split("_");
   const testId = parseInt(parts[parts.length - 1], 10);
@@ -601,7 +601,7 @@ async function checkActiveTestConflict(ctx, chatId) {
 
 async function startUgcTest(ctx, testDb) {
   const chatId = ctx.chat?.id || ctx.from?.id;
-  const unlock = await mutex.lock(`start_test:${chatId}`);
+  const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     if (await checkActiveTestConflict(ctx, chatId)) return;
 
@@ -1654,7 +1654,7 @@ async function cbPostSubj(ctx) {
 
 async function resumeTestFromShelf(ctx, savedTest) {
   const chatId = ctx.chat.id;
-  const unlock = await mutex.lock(`start_test:${chatId}`);
+  const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     const existing = await sessionService.getActiveTest(chatId);
     if (existing) {
@@ -1860,7 +1860,7 @@ async function cbMarathonContinue(ctx) {
     return ctx.answerCbQuery("✅ Barcha marafon bloklari yakunlangan!", { show_alert: true }).catch(() => {});
   }
 
-  const unlock = await mutex.lock(`start_test:${chatId}`);
+  const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     if (await checkActiveTestConflict(ctx, chatId)) return;
     await safeDelete(ctx);

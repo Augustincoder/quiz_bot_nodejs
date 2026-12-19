@@ -9,6 +9,14 @@ const { safeDelete, escapeHtml, truncateText, naturalSortBlocks } = require('../
 const { createQuizSessionFields, bumpRevision } = require('../domain/quiz/QuizStateMachine');
 const logger = require('../core/logger');
 
+// CON-005: Unified lobby lifecycle states
+const LOBBY_STATES = Object.freeze({
+  OPEN: 'LOBBY_OPEN',
+  STARTING: 'STARTING',
+  RUNNING: 'RUNNING',
+  CANCELLED: 'CANCELLED',
+});
+
 // Kutish zalini chizish (yaratish yoki yangilash) uchun yordamchi funksiya
 async function renderLobby(ctx, chatId, room, messageId = null) {
   const users = Object.values(room.readyUsers);
@@ -166,6 +174,7 @@ async function createLobby(ctx, param) {
   }
 
   const room = {
+    status: LOBBY_STATES.OPEN,
     initiatorId: ctx.from.id,
     initiatorName: ctx.from.first_name || 'Muallif',
     param: param,
@@ -178,17 +187,24 @@ async function createLobby(ctx, param) {
   };
   
   room.readyUsers[ctx.from.id] = room.initiatorName;
-  await sessionService.setWaitingRoom(chatId, room);
+  const unlockLobby = await mutex.lock(`lobby:${chatId}`);
+  try {
+    await sessionService.setWaitingRoom(chatId, room);
+  } finally {
+    unlockLobby();
+  }
   await renderLobby(ctx, chatId, room);
 }
 
 // 2. Qatnashish tugmasi bosilganda
 async function cbRoomReady(ctx) {
   const chatId = ctx.chat.id;
-  const unlock = await mutex.lock(`room_ready:${chatId}`);
+  const unlock = await mutex.lock(`lobby:${chatId}`);
   try {
     const room = await sessionService.getWaitingRoom(chatId);
-    if (!room) return ctx.answerCbQuery('Kutish zali yopilgan!', { show_alert: true }).catch(() => {});
+    if (!room || (room.status && room.status !== LOBBY_STATES.OPEN)) {
+      return ctx.answerCbQuery('Kutish zali yopilgan!', { show_alert: true }).catch(() => {});
+    }
 
     if (room.readyUsers[ctx.from.id]) {
       return ctx.answerCbQuery("✅ Siz allaqachon ro'yxatdasiz!", { show_alert: true }).catch(() => {});
@@ -226,10 +242,10 @@ async function canManageLobbyOrGame(ctx, chatId, userId, initiatorId) {
 // 2.1. Avto-o'tish sozlamasini o'zgartirish (Toggle Auto-Advance)
 async function cbRoomToggleAuto(ctx) {
   const chatId = ctx.chat.id;
-  const unlock = await mutex.lock(`room_ready:${chatId}`);
+  const unlock = await mutex.lock(`lobby:${chatId}`);
   try {
     const room = await sessionService.getWaitingRoom(chatId);
-    if (!room) {
+    if (!room || (room.status && room.status !== LOBBY_STATES.OPEN)) {
       return ctx.answerCbQuery('Kutish zali yopilgan!', { show_alert: true }).catch(() => {});
     }
 
@@ -256,10 +272,18 @@ async function cbRoomToggleAuto(ctx) {
 // 3. Testni boshlash tugmasi bosilganda (Muallif yoki Guruh Admini uchun)
 async function cbRoomStart(ctx) {
   const chatId = ctx.chat.id;
-  const unlock = await mutex.lock(`room_start:${chatId}`);
+  const unlock = await mutex.lock(`lobby:${chatId}`);
+  let room;
+  let messageThreadId;
+  let marathonBlocks = [];
+  let readyUserIds = [];
+  let blockName = '';
+  let lockReleased = false;
   try {
-    const room = await sessionService.getWaitingRoom(chatId);
-    if (!room) return ctx.answerCbQuery('Kutish zali yopilgan!', { show_alert: true }).catch(() => {});
+    room = await sessionService.getWaitingRoom(chatId);
+    if (!room || (room.status && room.status !== LOBBY_STATES.OPEN)) {
+      return ctx.answerCbQuery('Kutish zali yopilgan!', { show_alert: true }).catch(() => {});
+    }
 
     const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from.id, room.initiatorId);
     if (!canManage) {
@@ -270,23 +294,23 @@ async function cbRoomStart(ctx) {
       return ctx.answerCbQuery("⚠️ O'yinni boshlash uchun kamida 2 kishi qo'shilishi kerak!", { show_alert: true }).catch(() => {});
     }
 
+    // CON-005: Atomically transition OPEN -> STARTING and remove waiting room under lobby lock
+    room.status = LOBBY_STATES.STARTING;
     await sessionService.deleteWaitingRoom(chatId);
     const { groupTestCache } = require('./coreQuiz');
     await groupTestCache.delete(chatId);
     const { safeDelete } = require('../core/utils');
     await safeDelete(ctx); // Kutish zali xabarini o'chiramiz
 
-    let marathonBlocks = [];
     let currentBlockIdx = 0;
     let sessionQ = [];
     let testId = '';
-    let blockName = '';
 
     const { prepareShuffledQuestions, deepClone } = require('../core/questionUtils');
     const dbService = require('../services/dbService');
     const { memoryDb: memDb } = require('../core/bot');
 
-    const messageThreadId = room.messageThreadId || ctx.message?.message_thread_id || ctx.callbackQuery?.message?.message_thread_id || null;
+    messageThreadId = room.messageThreadId || ctx.message?.message_thread_id || ctx.callbackQuery?.message?.message_thread_id || null;
 
     if (room.mode === 'marathon') {
       const subjectKey = room.testData.subject;
@@ -330,7 +354,7 @@ async function cbRoomStart(ctx) {
       blockName = room.testData.block_name;
     }
 
-    const readyUserIds = Object.keys(room.readyUsers || {}).map(String);
+    readyUserIds = Object.keys(room.readyUsers || {}).map(String);
     const trackingFields = createQuizSessionFields({ isUgc: !room.isOfficial, segmentStartedAt: Date.now() });
     const totalMarathonQuestions = room.mode === 'marathon'
       ? marathonBlocks.reduce((sum, b) => sum + (Array.isArray(b.questions) ? b.questions.length : 0), 0)
@@ -363,7 +387,7 @@ async function cbRoomStart(ctx) {
       finished: false,
       status: 'running',
       transitionLock: null,
-      questionState: 'RUNNING',
+      questionState: LOBBY_STATES.RUNNING,
       totalMarathonQuestions,
       
       // Marafon uchun maxsus xotira
@@ -373,6 +397,10 @@ async function cbRoomStart(ctx) {
       marathonGlobalScores: {} 
     });
 
+    // CON-002: Release lobby lock BEFORE 3-second countdown and Telegram sendPoll I/O!
+    lockReleased = true;
+    unlock();
+
     const modeLabel = room.mode === 'marathon' ? `🏆 MARAFON: ${marathonBlocks.length} ta blok ketma-ket` : `📝 Bitta Blok: ${blockName}`;
     
     const startMsgOpts = { parse_mode: 'HTML' };
@@ -380,7 +408,7 @@ async function cbRoomStart(ctx) {
 
     const msg = await ctx.telegram.sendMessage(
       chatId,
-      `🚀 <b>Musobaqa boshlanmoqda!</b>\n\n👥 <b>Qatnashchilar:</b> ${Object.keys(room.readyUsers).length} ta\n${modeLabel}\n\n<b>3️⃣</b>`,
+      `🚀 <b>Musobaqa boshlanmoqda!</b>\n\n👥 <b>Qatnashchilar:</b> ${readyUserIds.length} ta\n${modeLabel}\n\n<b>3️⃣</b>`,
       startMsgOpts
     );
 
@@ -388,7 +416,7 @@ async function cbRoomStart(ctx) {
     for (const emoji of ['2️⃣', '1️⃣']) {
       await new Promise(r => setTimeout(r, 1000));
       await ctx.telegram.editMessageText(chatId, msg.message_id, undefined, 
-        `🚀 <b>Musobaqa boshlanmoqda!</b>\n\n👥 <b>Qatnashchilar:</b> ${Object.keys(room.readyUsers).length} ta\n${modeLabel}\n\n<b>${emoji}</b>`, 
+        `🚀 <b>Musobaqa boshlanmoqda!</b>\n\n👥 <b>Qatnashchilar:</b> ${readyUserIds.length} ta\n${modeLabel}\n\n<b>${emoji}</b>`, 
         { parse_mode: 'HTML' }).catch(() => {});
     }
     await new Promise(r => setTimeout(r, 1000));
@@ -401,27 +429,33 @@ async function cbRoomStart(ctx) {
   } catch (e) {
     logger.error('cbRoomStart error:', { error: e.message });
   } finally {
-    unlock();
+    if (!lockReleased) unlock();
   }
 }
 
 // 4. Bekor qilish tugmasi (Muallif yoki Guruh Admini uchun)
 async function cbRoomCancel(ctx) {
   const chatId = ctx.chat.id;
+  const unlock = await mutex.lock(`lobby:${chatId}`);
   try {
     const room = await sessionService.getWaitingRoom(chatId);
-    if (!room) return ctx.answerCbQuery('Kutish zali allaqachon yopilgan.', { show_alert: true }).catch(() => {});
+    if (!room || (room.status && room.status !== LOBBY_STATES.OPEN)) {
+      return ctx.answerCbQuery('Kutish zali allaqachon yopilgan.', { show_alert: true }).catch(() => {});
+    }
 
     const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from.id, room.initiatorId);
     if (!canManage) {
       return ctx.answerCbQuery('⚠️ Faqat test muallifi yoki guruh admini bekor qila oladi!', { show_alert: true }).catch(() => {});
     }
 
+    room.status = LOBBY_STATES.CANCELLED;
     await sessionService.deleteWaitingRoom(chatId);
     await safeDelete(ctx);
     await ctx.reply("❌ Musobaqa bekor qilindi.");
   } catch (e) {
     logger.error('cbRoomCancel error:', { error: e.message });
+  } finally {
+    unlock();
   }
 }
 // 5. Marafonda keyingi blokni boshlash tugmasi (Muallif yoki Guruh Admini uchun)
@@ -470,6 +504,7 @@ async function cbRoomNextBlock(ctx) {
   }
 }
 module.exports = { 
+  LOBBY_STATES,
   createLobby, 
   cbRoomReady, 
   cbRoomToggleAuto,

@@ -112,7 +112,7 @@ async function cbAdaptiveRun(ctx) {
 
   try {
     // Check conflict before slow AI call (lock is NOT held during AI network request)
-    const lockCheck = await mutex.lock(`start_test:${chatId}`);
+    const lockCheck = await mutex.lock(`poll:${chatId}`);
     let hasConflict = false;
     try {
       hasConflict = await checkActiveTestConflict(ctx, chatId);
@@ -189,7 +189,7 @@ async function cbAdaptiveRun(ctx) {
     }
 
     const { initAndStartTest } = require('./quizGame');
-    const unlock = await mutex.lock(`start_test:${chatId}`);
+    const unlock = await mutex.lock(`poll:${chatId}`);
     try {
       if (await checkActiveTestConflict(ctx, chatId)) return;
       await initAndStartTest(chatId, ctx.telegram, subjName, 'adaptive', { questions: validQuestions, block_name: `🎯 AI Adaptiv Test (${validQuestions.length} ta)` }, ctx.from.id, 'private');

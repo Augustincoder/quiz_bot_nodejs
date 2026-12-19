@@ -161,71 +161,64 @@ bot.use(async (ctx, next) => {
   const userId = ctx.from?.id || ctx.chat?.id;
   if (!userId) return next();
 
-  const key = `tg_session:${userId}`;
-  let originalSessionStr = '{"state":null,"data":{}}';
-
+  // CON-003: Single authoritative SessionRepository read/write with Lua CAS
+  const SessionRepository = require("./src/infrastructure/redis/SessionRepository");
+  let loadedSession;
   try {
-    const sessionData = await redisConnection.get(key);
-    if (sessionData) originalSessionStr = sessionData;
+    loadedSession = await SessionRepository.get(userId);
   } catch (err) {
-    logger.error("Session Redis read error:", { error: err.message });
+    logger.error("Session read error:", { error: err.message });
+    loadedSession = SessionRepository.createEmptySession();
   }
-
-  try {
-    ctx.session = JSON.parse(originalSessionStr);
-  } catch {
-    ctx.session = { state: null, data: {} };
-  }
+  const originalState = loadedSession.state ?? null;
+  const originalData = { ...(loadedSession.data || {}) };
+  const originalSessionStr = JSON.stringify({ state: originalState, data: originalData });
+  ctx.session = { state: originalState, data: { ...originalData }, _v: loadedSession._v || 0 };
 
   try {
     await next();
   } finally {
-    // Save session to Redis if modified, or DEL if session was cleared
     try {
       const sess = ctx.session;
       const isEmpty = !sess || (!sess.state && (!sess.data || Object.keys(sess.data).length === 0));
 
       if (isEmpty) {
         if (originalSessionStr !== '{"state":null,"data":{}}' || ctx._lastSyncedSessionStr || ctx._sessionDirty) {
-          await redisConnection.del(key);
+          await SessionRepository.clear(userId);
         }
       } else {
-        const newSessionStr = JSON.stringify(sess);
-        const baseSessionStr = ctx._lastSyncedSessionStr || originalSessionStr;
-        if (baseSessionStr !== newSessionStr) {
-          // Senior-level Atomic CAS Session Write (1 RTT in normal flow, merges only on conflict)
-          if (typeof redisConnection.eval === 'function') {
-            const luaCas = `
-              local cur = redis.call('GET', KEYS[1])
-              if (not cur) or (cur == ARGV[1]) then
-                redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-                return 'OK'
-              else
-                return cur
-              end
-            `;
-            const casRes = await redisConnection.eval(luaCas, 1, key, baseSessionStr, newSessionStr, 86400).catch(() => null);
-            if (casRes && casRes !== 'OK') {
-              try {
-                const latestSess = JSON.parse(casRes);
-                sess.data = { ...(latestSess.data || {}), ...(sess.data || {}) };
-                if (sess.state === JSON.parse(baseSessionStr).state && latestSess.state) {
-                  sess.state = latestSess.state;
-                }
-                await redisConnection.set(key, JSON.stringify(sess), "EX", 86400);
-              } catch {
-                await redisConnection.set(key, newSessionStr, "EX", 86400);
-              }
-            } else if (!casRes) {
-              await redisConnection.set(key, newSessionStr, "EX", 86400);
-            }
-          } else {
-            await redisConnection.set(key, newSessionStr, "EX", 86400);
+        const nextState = sess.state ?? null;
+        const nextData = sess.data || {};
+        const stateChanged = nextState !== originalState;
+        const changedPatch = {};
+        let dataChanged = false;
+        for (const [k, v] of Object.entries(nextData)) {
+          if (JSON.stringify(v) !== JSON.stringify(originalData[k])) {
+            changedPatch[k] = v;
+            dataChanged = true;
           }
+        }
+        for (const k of Object.keys(originalData)) {
+          if (!(k in nextData)) {
+            changedPatch[k] = undefined;
+            dataChanged = true;
+          }
+        }
+        if (stateChanged || dataChanged) {
+          await SessionRepository.mutate(userId, (latest) => {
+            if (stateChanged) latest.state = nextState;
+            if (dataChanged) {
+              latest.data = { ...(latest.data || {}), ...changedPatch };
+              for (const [k, v] of Object.entries(changedPatch)) {
+                if (v === undefined) delete latest.data[k];
+              }
+            }
+            return true;
+          });
         }
       }
     } catch (err) {
-      logger.error("Session Redis write error:", { error: err.message });
+      logger.error("Session write error:", { error: err.message });
     }
   }
 });

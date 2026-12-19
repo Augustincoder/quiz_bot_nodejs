@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("crypto");
 const { Markup } = require("telegraf");
 const dbService = require("../../services/dbService");
 const logger = require("../../core/logger");
@@ -87,6 +88,7 @@ async function cbCreateTest(ctx) {
 async function cbCtNew(ctx) {
   await ctx.answerCbQuery("📍 1-qadamga o'tildi").catch(() => {});
   setState(ctx, States.CREATE_SUBJECT);
+  await updateData(ctx, { draftId: crypto.randomBytes(4).toString("hex") });
   await safeEdit(
     ctx,
     "📍 <b>[1/3] Bosqich: Fan tanlash</b>\n\n━━━━━━━━━━━━━━━━\nYangi fan nomini kiriting.\n\n💡 <i>Masalan: Ona tili, Tarix 1-qism, Kardiologiya</i>\n\n⚠️ Uzunligi: 2–50 belgi.",
@@ -185,7 +187,7 @@ async function cbCtExist(ctx) {
     return ctx.answerCbQuery("❌ Fan topilmadi", { show_alert: true });
 
   await ctx.answerCbQuery(`✅ ${subjectName} tanlandi`).catch(() => {});
-  await updateData(ctx, { subject: subjectName, subject_id: subjectId });
+  await updateData(ctx, { draftId: crypto.randomBytes(4).toString("hex"), subject: subjectName, subject_id: subjectId });
 
   await promptBlockNameOrAutoDocx(ctx, subjectName);
 }

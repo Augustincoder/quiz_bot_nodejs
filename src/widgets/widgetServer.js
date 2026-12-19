@@ -188,45 +188,12 @@ end
 return 0
 `;
 
+const SessionRepository = require('../infrastructure/redis/SessionRepository');
+
 async function updateRedisSessionAtomically(userId, mutator) {
   if (!userId) return null;
-  const redisConnection = require('../services/redisService');
-  const sessionKey = `tg_session:${userId}`;
-
-  return mutex.runExclusive(sessionKey, async (lockCtx) => {
-    const execWithCas = async () => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (lockCtx?.assertActive) lockCtx.assertActive();
-        const raw = await redisConnection.get(sessionKey);
-        const expectedRaw = raw || '';
-        let session = raw ? JSON.parse(raw) : { data: {} };
-        if (!session || typeof session !== 'object') session = { data: {} };
-        if (!session.data || typeof session.data !== 'object') session.data = {};
-
-        const result = await mutator(session);
-        if (result === false) return session;
-        if (lockCtx?.assertActive) lockCtx.assertActive();
-
-        session._v = (Number(session._v) || 0) + 1;
-        const nextRaw = JSON.stringify(session);
-
-        if (!redisConnection.isDummy && typeof redisConnection.eval === 'function') {
-          const ok = Number(await redisConnection.eval(CAS_SESSION_LUA, 1, sessionKey, expectedRaw, nextRaw, 86400));
-          if (ok === 1) return session;
-          // CAS conflict with another instance -> retry cleanly
-          continue;
-        }
-        await redisConnection.set(sessionKey, nextRaw, 'EX', 86400);
-        return session;
-      }
-      throw new Error(`CAS retry limit exceeded for session: ${sessionKey}`);
-    };
-
-    if (!redisConnection.isDummy && typeof mutex.runDistributedExclusive === 'function') {
-      return await mutex.runDistributedExclusive(redisConnection, sessionKey, execWithCas, 10000);
-    }
-    return await execWithCas();
-  });
+  // CON-003: Delegate to single authoritative SessionRepository CAS writer
+  return SessionRepository.mutate(userId, mutator);
 }
 
 /**

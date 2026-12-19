@@ -298,12 +298,12 @@ console.log('  ✅ [PASS] BUG-15: Kahoot socket security, player disconnection, 
 // -------------------------------------------------------------
 console.log('16. Testing BUG-16: Session middleware _lastSyncedSessionStr merger');
 assert(
-  utilsSrc.includes('ctx._lastSyncedSessionStr = serialized'),
+  utilsSrc.includes('ctx._lastSyncedSessionStr = serialized') || utilsSrc.includes('ctx._lastSyncedSessionStr = JSON.stringify(session)'),
   'updateData must track _lastSyncedSessionStr'
 );
 assert(
-  indexSrc.includes('ctx._lastSyncedSessionStr || originalSessionStr'),
-  'index.js session middleware must use _lastSyncedSessionStr as baseline'
+  indexSrc.includes('ctx._lastSyncedSessionStr || originalSessionStr') || indexSrc.includes('SessionRepository.mutate'),
+  'index.js session middleware must use _lastSyncedSessionStr baseline or SessionRepository.mutate'
 );
 console.log('  ✅ [PASS] BUG-16: Session merger prevents resurrecting deleted keys.\n');
 

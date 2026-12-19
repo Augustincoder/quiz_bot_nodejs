@@ -141,13 +141,18 @@ const resetUserFlows = async (userId, ctx) => {
       await pendingStore.del(`note_wiz:${uid}`);
     } catch {}
     try {
+      const SessionRepository = require('../infrastructure/redis/SessionRepository');
+      await SessionRepository.clear(uid);
       const redisConnection = require('../services/redisService');
-      await redisConnection.del(`tg_session:${uid}`);
       await redisConnection.del(`wm_state:${uid}`);
     } catch {}
     try {
       const { clearWmTimer } = require('../handlers/quizGame');
       clearWmTimer(uid);
+    } catch {}
+    try {
+      const { clearUserTextChunks } = require('../handlers/testCreation/questionEditor');
+      clearUserTextChunks(uid);
     } catch {}
     try {
       const { quizOpTracker } = require('../domain/quiz/QuizStateMachine');
@@ -159,15 +164,30 @@ const resetUserFlows = async (userId, ctx) => {
   }
 };
 const updateData = async (ctx, patch) => {
-  if (!ctx.session) ctx.session = {};
+  if (!ctx.session) ctx.session = { state: null, data: {} };
+  const localState = ctx.session.state;
   ctx.session.data = { ...(ctx.session.data || {}), ...patch };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v === undefined) delete ctx.session.data[k];
+  }
   const uid = ctx.from?.id || ctx.chat?.id;
   if (uid) {
     try {
-      const redisConnection = require('../services/redisService');
-      const serialized = JSON.stringify(ctx.session);
-      ctx._lastSyncedSessionStr = serialized;
-      await redisConnection.set(`tg_session:${uid}`, serialized, "EX", 86400);
+      const SessionRepository = require('../infrastructure/redis/SessionRepository');
+      const { session } = await SessionRepository.patchData(uid, patch);
+      if (session) {
+        const mergedData = { ...(session.data || {}), ...ctx.session.data };
+        for (const [k, v] of Object.entries(patch || {})) {
+          if (v === undefined) delete mergedData[k];
+        }
+        ctx.session = {
+          ...ctx.session,
+          ...session,
+          state: localState !== undefined ? localState : (session.state ?? null),
+          data: mergedData,
+        };
+        ctx._lastSyncedSessionStr = JSON.stringify(session);
+      }
     } catch {}
   }
 };

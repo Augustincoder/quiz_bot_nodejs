@@ -539,7 +539,7 @@ async function startSubjectMockExam(ctx, subjectIdOrKey, isOfficial) {
   const mutex = require('../core/mutex');
 
   if (isOfficial) {
-    const unlock = await mutex.lock(`start_test:${chatId}`);
+    const unlock = await mutex.lock(`poll:${chatId}`);
     try {
       if (await checkActiveTestConflict(ctx, chatId)) return;
       return await initAndStartTest(chatId, ctx.telegram, data.subjectKey, 'mock', testData, ctx.from.id, 'private');
@@ -639,7 +639,7 @@ async function startSubjectMarathon(ctx, subjectIdOrKey, isOfficial) {
       marathonBlocks: data.blocks,
       currentBlockIdx: 0,
     };
-    const unlock = await mutex.lock(`start_test:${chatId}`);
+    const unlock = await mutex.lock(`poll:${chatId}`);
     try {
       if (await checkActiveTestConflict(ctx, chatId)) return;
       return await initAndStartTest(chatId, ctx.telegram, data.subjectKey, firstBlock.id, testData, ctx.from.id, 'private');
@@ -858,7 +858,7 @@ async function startSubjectAdaptiveRun(ctx, subjectIdOrKey, isOfficial, count = 
   const mutex = require('../core/mutex');
 
   if (isOfficial) {
-    const unlock = await mutex.lock(`start_test:${chatId}`);
+    const unlock = await mutex.lock(`poll:${chatId}`);
     try {
       if (await checkActiveTestConflict(ctx, chatId)) return;
       return await initAndStartTest(chatId, ctx.telegram, data.subjectKey, 'adaptive', testData, ctx.from.id, 'private');
