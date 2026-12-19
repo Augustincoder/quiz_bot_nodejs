@@ -164,6 +164,39 @@ async function run() {
     assert.strictEqual(classifyLessonAttendance({ subject: 'Moliya', room: '10-207' }), 'PHYSICAL');
   });
 
+  // 6. SCH-008: Observance on Sunday remains a day off via AcademicCalendar
+  await test('SCH-008: holidayService keeps observance on Sunday as day off', async () => {
+    const holidayService = require('../src/services/holidayService');
+    // 2026-12-20 is a Sunday
+    const status = holidayService.evaluateDateStatus('2026-12-20', [
+      { id: 999, type: 'observance', title: 'Test Sunday Observance', emoji: '🎉', start_date: '2026-12-20', end_date: '2026-12-20', is_active: true },
+    ]);
+    assert.strictEqual(status.isSunday, true);
+    assert.strictEqual(status.isObservance, true);
+    assert.strictEqual(status.isDayOff, true, 'Sunday observance must remain isDayOff=true');
+    const nextStudy = holidayService.getNextStudyDay('2026-12-19', [
+      { id: 999, type: 'observance', title: 'Test Sunday Observance', emoji: '🎉', start_date: '2026-12-20', end_date: '2026-12-20', is_active: true },
+    ]);
+    assert.strictEqual(nextStudy.dateIso, '2026-12-21', 'Next study day after Saturday must skip Sunday observance to Monday');
+  });
+
+  // 7. SCH-002/004/007/010 wiring verification
+  await test('SCH-002/004/007/010: AcademicCalendar wired into runtime + String room IDs + removed group reconciliation', async () => {
+    const schedSrc = fs.readFileSync(path.join(__dirname, '../src/services/scheduleService.js'), 'utf8');
+    assert.ok(schedSrc.includes('filterLessonsByWeekParity'), 'scheduleService must filter by week parity');
+    assert.ok(schedSrc.includes('getAcademicWeekParity'), 'scheduleService must compute academic week parity');
+
+    const dispSrc = fs.readFileSync(path.join(__dirname, '../src/services/smartScheduleDispatcher.js'), 'utf8');
+    assert.ok(dispSrc.includes('evaluateAcademicDayStatus'), 'smartScheduleDispatcher must honor AcademicCalendar');
+
+    const idxSrc = fs.readFileSync(path.join(__dirname, '../src/services/edupage/timetableIndexer.js'), 'utf8');
+    assert.ok(idxSrc.includes('set.add(String(rid))'), 'timetableIndexer must normalize room IDs to String');
+    assert.ok(idxSrc.includes('occupied.has(String(id))'), 'timetableIndexer must compare room IDs as String');
+
+    const diffSrc = fs.readFileSync(path.join(__dirname, '../src/services/scheduleDiffService.js'), 'utf8');
+    assert.ok(diffSrc.includes("reason: 'schedule_removed'"), 'scheduleDiffService must reconcile disappeared group schedules');
+  });
+
   console.log(`\n🎉 ALL PHASE 7 SCHEDULE & WEATHER TESTS PASSED (${passed} suites)!`);
 }
 

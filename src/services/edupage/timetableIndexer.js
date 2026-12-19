@@ -331,7 +331,7 @@ function buildIndexedDatabase(raw, defaultNum) {
             set = new Set();
             occupiedBySlot.set(key, set);
           }
-          for (const rid of roomIds) set.add(rid);
+          for (const rid of roomIds) set.add(String(rid));
         }
       }
     }
@@ -344,7 +344,7 @@ function buildIndexedDatabase(raw, defaultNum) {
       const key = `${d}:${p}`;
       const occupied = occupiedBySlot.get(key);
       const empty = roomEntries
-        .filter(([id]) => !occupied || !occupied.has(id))
+        .filter(([id]) => !occupied || !occupied.has(String(id)))
         .map(([, name]) => name.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
       emptyRoomsMatrix.set(key, empty);
     }

@@ -215,6 +215,7 @@ async function runTests() {
     for (const file of fullViews) {
       const html = fs.readFileSync(path.join(viewsDir, file), 'utf8');
       assert.ok(html.includes('prefers-reduced-motion'), `${file} must support prefers-reduced-motion`);
+      assert.ok(!/font-size:\s*(?:9|10|11)(?:\.\d+)?px/i.test(html), `${file} must not use critical font sizes below 12px (UX-13)`);
     }
 
     const inlineViews = ['inlineFlashcard.html', 'inlineDocxHealer.html', 'inlineWeather.html'];

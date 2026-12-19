@@ -302,6 +302,20 @@ async function runTests() {
       pass('DB-10: weatherRepository writes DB-first without poisoning cache on failure');
     }
 
+    // ─── DB-05 & DB-18: Normalized shelf_items dual-write & composite key ───
+    {
+      const testRepo = require('../src/repositories/testRepository');
+      const k1 = testRepo.buildShelfItemKey({ isUgc: false, subjectId: 10, testId: '1' });
+      const k2 = testRepo.buildShelfItemKey({ isUgc: false, subjectId: 20, testId: '1' });
+      const k3 = testRepo.buildShelfItemKey({ isUgc: true, subjectId: 10, testId: '1' });
+      assert.notStrictEqual(k1, k2, 'Same testId in different subjects must have distinct keys');
+      assert.notStrictEqual(k1, k3, 'Official and UGC tests must have distinct keys');
+
+      const repoSrc = require('fs').readFileSync(require.resolve('../src/repositories/testRepository'), 'utf8');
+      assert.ok(repoSrc.includes('INSERT INTO public.shelf_items'), 'saveTestToShelf must dual-write to public.shelf_items');
+      pass('DB-05 & DB-18: shelf_items dual-write & composite shelfItemKey verified');
+    }
+
     console.log(`\n🎉 ALL PHASE 2 DATA INTEGRITY TESTS PASSED (${passed} suites)!`);
   } finally {
     pgMod.isPostgresAvailable = origPg.isPostgresAvailable;

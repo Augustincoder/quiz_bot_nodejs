@@ -12,6 +12,7 @@ const {
 const { generateScheduleImage } = require('./imageService');
 const { TTLMap, getTashkentDayOfWeek, getTashkentDate, timeToMinutes } = require('../core/utils');
 const { PERIOD_INTERVALS } = require('../config/constants');
+const { getAcademicWeekParity, filterLessonsByWeekParity } = require('../domain/schedule/AcademicCalendar');
 const logger = require('../core/logger');
 
 /**
@@ -259,6 +260,10 @@ function getGroupScheduleForDay(className, dayIdx, targetDate = null) {
           isContinuation: Boolean(item.isContinuation),
         });
       }
+    }
+    if (targetDate) {
+      const parity = getAcademicWeekParity(targetDate);
+      return filterLessonsByWeekParity(lessons, parity);
     }
     return lessons;
   } catch (err) {

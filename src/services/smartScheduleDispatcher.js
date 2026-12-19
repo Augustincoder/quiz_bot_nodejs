@@ -7,6 +7,7 @@ const { normalizeGroupName } = require('./edupageService');
 const { escapeHtml, truncateText, TTLMap, timeToMinutes } = require('../core/utils');
 const { acquireDistributedLock, releaseDistributedLock } = require('../core/mutex');
 const holidayService = require('./holidayService');
+const { evaluateAcademicDayStatus } = require('../domain/schedule/AcademicCalendar');
 const featureFlagService = require('./featureFlagService');
 const errorReporter = require('./errorReporterService');
 
@@ -51,6 +52,27 @@ async function acquireNotificationLock(key, ttlSeconds = 72000) {
     }
   }
   return true;
+}
+
+/**
+ * Releases acquired notification locks if enqueueing (addBulk) fails (QUE-01).
+ * @param {string[]} lockKeys
+ */
+async function releaseNotificationLocks(lockKeys) {
+  if (!Array.isArray(lockKeys) || lockKeys.length === 0) return 0;
+  const unique = [...new Set(lockKeys.filter(Boolean))];
+  for (const key of unique) {
+    minuteLocalDedupe.delete(key);
+  }
+  const redis = getRedisClient();
+  if (redis && !redis.isDummy && typeof redis.del === 'function') {
+    try {
+      await redis.del(...unique);
+    } catch (err) {
+      logger.debug('Redis releaseNotificationLocks error:', { count: unique.length, error: err.message });
+    }
+  }
+  return unique.length;
 }
 
 /**
@@ -271,6 +293,11 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
       !redis.isDummy
     );
     const queuedJobs = [];
+    const queuedJobLockKeys = [];
+    const enqueueJobWithLock = (job, lockKey) => {
+      queuedJobs.push(job);
+      queuedJobLockKeys.push(lockKey || null);
+    };
 
     const nowTashkent = options?.nowOverride
       ? edupageService.getTashkentNow(options.nowOverride)
@@ -323,20 +350,31 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
           logger.warn('runSmartScheduleIntervalTick: EduPage indexed database unavailable');
         }
       }
+      const todayAcademic = evaluateAcademicDayStatus(todayIso, {
+        isDayOff: false,
+        isWorkdayOverride: Boolean(todayStatus?.isOverriddenWorkday),
+      });
+      const tomorrowAcademic = evaluateAcademicDayStatus(tomorrowIso, {
+        isDayOff: false,
+        isWorkdayOverride: Boolean(tomorrowStatus?.isOverriddenWorkday),
+      });
+
       const groupTodayScheduleCache = new Map();
       const getCachedTodayLessons = (groupName) => {
-        if (dayOfWeek === 6) return [];
+        if (!todayAcademic.isStudyDay && !todayStatus?.isOverriddenWorkday) return [];
+        const targetDay = dayOfWeek === 6 && todayStatus?.isOverriddenWorkday ? 0 : dayOfWeek;
         if (!groupTodayScheduleCache.has(groupName)) {
-          groupTodayScheduleCache.set(groupName, scheduleService.getGroupScheduleForDay(groupName, dayOfWeek, nowTashkent));
+          groupTodayScheduleCache.set(groupName, scheduleService.getGroupScheduleForDay(groupName, targetDay, nowTashkent));
         }
         return groupTodayScheduleCache.get(groupName);
       };
 
       const groupTomorrowScheduleCache = new Map();
       const getCachedTomorrowLessons = (groupName) => {
-        if (tomorrowDayOfWeek === 6) return [];
+        if (!tomorrowAcademic.isStudyDay && !tomorrowStatus?.isOverriddenWorkday) return [];
+        const targetDay = tomorrowDayOfWeek === 6 && tomorrowStatus?.isOverriddenWorkday ? 0 : tomorrowDayOfWeek;
         if (!groupTomorrowScheduleCache.has(groupName)) {
-          groupTomorrowScheduleCache.set(groupName, scheduleService.getGroupScheduleForDay(groupName, tomorrowDayOfWeek, tomorrowDate));
+          groupTomorrowScheduleCache.set(groupName, scheduleService.getGroupScheduleForDay(groupName, targetDay, tomorrowDate));
         }
         return groupTomorrowScheduleCache.get(groupName);
       };
@@ -720,11 +758,11 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
             const recipients = await resolveNoteRecipients(note, subscribers);
             const targetDateIso = note.target_date || tomorrowIso;
             const safeJobId = `note_${note.id}_${targetDateIso}_${note.target_period || 0}_evening`.replace(/[^a-zA-Z0-9_-]/g, '_');
-            queuedJobs.push({
+            enqueueJobWithLock({
               name: 'note-reminder',
               data: { note, recipients, titleHeader, targetDateIso, enqueuedAt: Date.now() },
               opts: { jobId: safeJobId, attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
-            });
+            }, lockKey);
             // QUE-01 / QUE-02: Mark note notified ONLY after enqueue succeeds!
             pendingNoteUpdates.push({ noteId: note.id, status: 'notified_evening' });
           }
@@ -738,7 +776,13 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
     if (useQueue && queuedJobs.length > 0) {
       await ensureQueueResumed(broadcastQueue, 'broadcastQueue');
       for (let i = 0; i < queuedJobs.length; i += 100) {
-        await broadcastQueue.addBulk(queuedJobs.slice(i, i + 100));
+        try {
+          await broadcastQueue.addBulk(queuedJobs.slice(i, i + 100));
+        } catch (enqueueErr) {
+          // QUE-01: Release locks for uncommitted batches so next tick retries safely
+          await releaseNotificationLocks(queuedJobLockKeys.slice(i)).catch(() => {});
+          throw enqueueErr;
+        }
       }
       for (const upd of pendingNoteUpdates) {
         await db.updateNoteStatus(upd.noteId, null, upd.status).catch(() => {});
@@ -762,4 +806,5 @@ module.exports = {
   deliverNoteReminder,
   resolveNoteRecipients,
   acquireNotificationLock,
+  releaseNotificationLocks,
 };

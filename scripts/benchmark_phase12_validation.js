@@ -42,9 +42,12 @@ async function runBenchmark() {
     const parsed = parseAdaptiveQuestions(rawText, 'hash');
     const durationMs = Number((performance.now() - t0).toFixed(2));
     const memAfter = process.memoryUsage();
+    const parsedCount = Array.isArray(parsed?.valid) ? parsed.valid.length : 0;
     results.measurements.docx300Parse = {
       inputQuestions: 300,
-      parsedCount: Array.isArray(parsed) ? parsed.length : (parsed?.questions?.length ?? 0),
+      parsedCount,
+      invalidCount: Array.isArray(parsed?.invalid) ? parsed.invalid.length : 0,
+      duplicateCount: Array.isArray(parsed?.duplicates) ? parsed.duplicates.length : 0,
       durationMs,
       rssMiB: toMiB(memAfter.rss),
       heapUsedMiB: toMiB(memAfter.heapUsed),
@@ -61,13 +64,11 @@ async function runBenchmark() {
       const indexed = await rustBridge.indexTimetableFromFile(timetablePath, '94', { bypassFlag: true });
       const durationMs = Number((performance.now() - t0).toFixed(2));
       const memAfter = process.memoryUsage();
-      const classesCount =
-        indexed?.classesCount ??
-        indexed?.stats?.classesCount ??
-        Object.keys(indexed?.byClass || indexed?.schedules || indexed?.classes || {}).length ??
-        0;
+      const classesCount = indexed?.schedulesByClassId?.size || 0;
+      const totalClasses = indexed?._classCount || indexed?.classesById?.size || 0;
       results.measurements.rustIndex1398 = {
         classesCount,
+        totalClasses,
         durationMs,
         rssDeltaMiB: toMiB(memAfter.rss - memBefore.rss),
         rssAfterMiB: toMiB(memAfter.rss),
@@ -179,6 +180,8 @@ async function runBenchmark() {
     };
 
     results.slos = {
+      docx300AllParsed: (results.measurements.docx300Parse?.parsedCount ?? 0) === 300,
+      rust1398AllIndexed: (results.measurements.rustIndex1398?.classesCount ?? 0) === 1398,
       normalRssBelow330MiB: toMiB(soakEnd.rss) < 330,
       peakRssBelow420MiB: peakRssMiB < 420,
       eventLoopP95Below50Ms: nsToMs(h.percentile(95)) < 50,

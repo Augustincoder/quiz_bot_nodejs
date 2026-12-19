@@ -5,7 +5,7 @@
 - `npm test` — **Exit 0 (66/66 Node test suites PASS)**
 - `npm run test:rust` — **Exit 0 (100% parity across 1,398 groups + 50x renderer stress PASS)**
 - `cargo test --manifest-path rust-core/Cargo.toml` — **Exit 0 (8/8 Rust unit tests PASS)**
-- `node --expose-gc scripts/benchmark_phase12_validation.js` — **Exit 0 (5/5 SLOs PASS)**
+- `node --expose-gc scripts/benchmark_phase12_validation.js` — **Exit 0 (7/7 SLOs PASS: `parsedCount: 300`, `classesCount: 1398`)**
 
 ---
 
@@ -14,17 +14,17 @@
 | Phase | Test Suite | Audit IDs Covered | Result |
 |---|---|---|---|
 | Phase 1 | `scripts/test_audit_phase1_quiz_correctness.js` | `BUG-001`, `BUG-007`, `BUG-008`, `BUG-012`, `16.3`, `Q-01`..`Q-21` | ✅ PASS |
-| Phase 2 | `scripts/test_audit_phase2_data_integrity.js` | `BUG-002`, `BUG-003`, `BUG-009`, `DB-01`..`DB-18` | ✅ PASS |
+| Phase 2 | `scripts/test_audit_phase2_data_integrity.js` | `BUG-002`, `BUG-003`, `BUG-009`, `DB-01`..`DB-18` (incl. `shelf_items` dual-write & `buildShelfItemKey`) | ✅ PASS |
 | Phase 3 | `scripts/test_audit_phase3_session_concurrency.js` | `CON-001`..`CON-005` | ✅ PASS |
 | Phase 4 | `scripts/test_audit_phase4_ai_docx.js` | `BUG-004`, `BUG-005`, `BUG-006`, `AI-01`..`AI-10`, `DOC-01`..`DOC-10` | ✅ PASS |
-| Phase 5 | `scripts/test_audit_phase5_memory_perf.js` | `RAM-001`..`RAM-010`, `PERF-001`..`PERF-009` | ✅ PASS |
+| Phase 5 | `scripts/test_audit_phase5_memory_perf.js` | `RAM-001`..`RAM-010`, `PERF-001`..`PERF-005`, `PERF-007`..`PERF-009` | ✅ PASS |
 | Phase 6 | `npm run test:rust` + `cargo test` | `RST-05`, `RST-09`, `RST-10`, `RST-13`, `PERF-004`, `BUG-010` | ✅ PASS (8/8 Rust + 100% parity) |
-| Phase 7 | `scripts/test_audit_phase7_schedule_weather.js` | `BUG-010`, `BUG-011`, `SCH-001`..`SCH-010`, `WTH-01`..`WTH-05` | ✅ PASS |
-| Phase 8 | `scripts/test_audit_phase8_queues_reliability.js` | `QUE-01`..`QUE-12` | ✅ PASS |
+| Phase 7 | `scripts/test_audit_phase7_schedule_weather.js` | `BUG-010`, `BUG-011`, `SCH-001`..`SCH-010` (incl. live `AcademicCalendar`, `schedule_removed`, String room IDs), `WTH-01`..`WTH-05` | ✅ PASS |
+| Phase 8 | `scripts/test_audit_phase8_queues_reliability.js` | `QUE-01` (`releaseNotificationLocks`), `QUE-03`..`QUE-12` | ✅ PASS |
 | Phase 9 | `scripts/test_audit_phase9_socket_multiplayer.js` | `SOC-01`..`SOC-13` | ✅ PASS |
-| Phase 10 | `scripts/test_audit_phase10_ui_ux.js` | `UX-01`..`UX-22` (7/7 checks + inline <= 4096B) | ✅ PASS |
+| Phase 10 | `scripts/test_audit_phase10_ui_ux.js` | `UX-01`..`UX-05`, `UX-07`..`UX-09`, `UX-11`..`UX-20` (incl. `>= 12px` font floor & inline <= 4096B) | ✅ PASS |
 | Phase 11 | `scripts/test_audit_phase11_defensive_security.js` | `SEC-01`, `SEC-03`, `SEC-04`, `SEC-07`, `SEC-09` (6/6 checks) | ✅ PASS |
-| Phase 12 | `scripts/benchmark_phase12_validation.js` | Final SLO validation (RSS, heap, event loop, cache bound) | ✅ PASS (5/5 SLOs) |
+| Phase 12 | `scripts/benchmark_phase12_validation.js` | Final SLO validation (300/300 parse, 1398/1398 index, RSS, heap, event loop, cache bound) | ✅ PASS (7/7 SLOs) |
 
 ## 2. Legacy Suites Re-Verified in `npm test` (55+ Existing Suites)
 

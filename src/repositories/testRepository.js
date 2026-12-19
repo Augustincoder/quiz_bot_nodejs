@@ -732,6 +732,29 @@ async function updateUserShelf(userId, shelf) {
           ON CONFLICT (user_id)
           DO UPDATE SET shelf = EXCLUDED.shelf
         `, [uid, JSON.stringify(shelf)]);
+
+        // DB-05: Best-effort dual-write to normalized public.shelf_items table (migration 001)
+        const savedItem = shelf[folderName].find((t) => t && t.shelfItemKey === shelfItemKey);
+        if (savedItem) {
+          try {
+            await pgQuery(`
+              INSERT INTO public.shelf_items (id, user_id, folder_name, item_key, payload, updated_at)
+              VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+              ON CONFLICT (user_id, folder_name, item_key)
+              DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+            `, [
+              savedItem.shelfItemId || crypto.randomUUID(),
+              uid,
+              folderName,
+              shelfItemKey,
+              JSON.stringify(savedItem),
+            ]);
+          } catch (normErr) {
+            if (normErr?.code !== '42P01') {
+              logger.debug('shelf_items dual-write skipped:', { error: normErr.message });
+            }
+          }
+        }
         clearDbError();
         await redis.del(`cache:user_stats:${uid}`).catch(() => {});
         return true;
@@ -751,6 +774,12 @@ async function updateUserShelf(userId, shelf) {
       userRepository.userStatsQueues.delete(uid);
     }
   }
+}
+
+function buildShelfItemKey(testInfo = {}) {
+  const isUgcFlag = Boolean(testInfo.isUgc);
+  const subjectScope = testInfo.subjectId != null ? String(testInfo.subjectId) : String(testInfo.subject || '');
+  return `${isUgcFlag ? 'ugc' : 'official'}:${subjectScope}:${String(testInfo.testId)}`;
 }
 
 async function saveTestToShelf(userId, folderName, testInfo) {
@@ -787,7 +816,7 @@ async function saveTestToShelf(userId, folderName, testInfo) {
       // DB-18: Composite unique key prevents tests with identical testId from different subjects colliding
       const isUgcFlag = Boolean(testInfo.isUgc);
       const subjectScope = testInfo.subjectId != null ? String(testInfo.subjectId) : String(testInfo.subject || '');
-      const shelfItemKey = `${isUgcFlag ? 'ugc' : 'official'}:${subjectScope}:${String(testInfo.testId)}`;
+      const shelfItemKey = buildShelfItemKey(testInfo);
       const existingIdx = shelf[folderName].findIndex((t) => {
         if (!t) return false;
         if (t.shelfItemKey) return t.shelfItemKey === shelfItemKey;
@@ -850,6 +879,29 @@ async function saveTestToShelf(userId, folderName, testInfo) {
           ON CONFLICT (user_id)
           DO UPDATE SET shelf = EXCLUDED.shelf
         `, [uid, JSON.stringify(shelf)]);
+
+        // DB-05: Best-effort dual-write to normalized public.shelf_items table (migration 001)
+        const savedItem = shelf[folderName].find((t) => t && t.shelfItemKey === shelfItemKey);
+        if (savedItem) {
+          try {
+            await pgQuery(`
+              INSERT INTO public.shelf_items (id, user_id, folder_name, item_key, payload, updated_at)
+              VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+              ON CONFLICT (user_id, folder_name, item_key)
+              DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+            `, [
+              savedItem.shelfItemId || crypto.randomUUID(),
+              uid,
+              folderName,
+              shelfItemKey,
+              JSON.stringify(savedItem),
+            ]);
+          } catch (normErr) {
+            if (normErr?.code !== '42P01') {
+              logger.debug('shelf_items dual-write skipped:', { error: normErr.message });
+            }
+          }
+        }
         clearDbError();
       } catch (pgErr) {
         logger.error('saveTestToShelf pg error:', { error: pgErr.message });
@@ -910,6 +962,7 @@ module.exports = {
   getUserShelf,
   updateUserShelf,
   saveTestToShelf,
+  buildShelfItemKey,
   saveToShelf,
   subjectL1Cache,
   userTestL1Cache,

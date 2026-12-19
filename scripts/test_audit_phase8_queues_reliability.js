@@ -131,6 +131,20 @@ async function run() {
     assert.strictEqual(fired2, true, 'Active local fallback timer must fire when Redis unavailable');
   });
 
+  // 6. QUE-01: releaseNotificationLocks rolls back local locks when addBulk fails
+  await test('QUE-01: releaseNotificationLocks clears uncommitted notification locks', async () => {
+    const dispatcher = require('../src/services/smartScheduleDispatcher');
+    const lockKey = `p8_rollback_test_${Date.now()}`;
+    const first = await dispatcher.acquireNotificationLock(lockKey, 600);
+    assert.strictEqual(first, true, 'First lock acquisition must succeed');
+    const second = await dispatcher.acquireNotificationLock(lockKey, 600);
+    assert.strictEqual(second, false, 'Duplicate lock while held must fail');
+    const released = await dispatcher.releaseNotificationLocks([lockKey]);
+    assert.strictEqual(released, 1, 'One lock key must be released');
+    const afterRelease = await dispatcher.acquireNotificationLock(lockKey, 600);
+    assert.strictEqual(afterRelease, true, 'Re-acquisition after rollback must succeed');
+  });
+
   console.log(`\n🎉 ALL PHASE 8 QUEUES & RELIABILITY TESTS PASSED (${passed} suites)!`);
 }
 

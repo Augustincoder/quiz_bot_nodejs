@@ -938,6 +938,31 @@ async function checkScheduleChanges(forceOrOptions = false) {
       }
     }
 
+    // SCH-004: Reconcile groups whose schedules disappeared completely from the new snapshot
+    if (isBaselineReady) {
+      for (const [prevClassId, prevSnap] of groupSnapshots.entries()) {
+        if (indexedDb.schedulesByClassId.has(prevClassId)) continue;
+        if (!prevSnap || !prevSnap.hash) continue;
+        const norm = prevSnap.norm || normalizeGroupName(prevSnap.groupName || '');
+        if (norm && usersByGroupNorm.has(norm) && usersByGroupNorm.get(norm).length > 0) {
+          const prevSched = prevSnap.schedule || {};
+          const removedDiffs = diffGroupSchedules(prevSched, {});
+          if (removedDiffs.length > 0 || Object.keys(prevSched).length > 0) {
+            changedGroups.push({
+              classId: String(prevClassId),
+              groupName: prevSnap.groupName || String(prevClassId),
+              norm,
+              rawNorm: norm,
+              reason: 'schedule_removed',
+              diffs: removedDiffs.length > 0 ? removedDiffs : [{ type: 'SCHEDULE_REMOVED' }],
+              currentHash: null,
+              schedule: {},
+            });
+          }
+        }
+      }
+    }
+
     // RAM-005: Atomic snapshot swap evicts removed classIds instead of accumulating forever
     if (nextSnapshots.size > 0) {
       groupSnapshots.clear();
