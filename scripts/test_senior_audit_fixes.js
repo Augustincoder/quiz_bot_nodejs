@@ -492,7 +492,7 @@ console.log('  ✅ [PASS] Deep Audit: Marathon active session preserved across b
 console.log('26. Testing Shelf 64-byte Safety, Folder Guards & DB Upsert Fallback');
 const shelfSrc = fs.readFileSync(require.resolve('../src/handlers/shelfHandlers'), 'utf8');
 assert(shelfSrc.includes('safeCallbackData'), 'shelfHandlers must use safeCallbackData for dynamic buttons');
-assert(shelfSrc.includes('Buffer.byteLength(folderName, "utf8") > 30'), 'onNewFolderInput must guard folder byte length <= 30');
+assert(shelfSrc.includes('Buffer.byteLength(folderName, "utf8") > 30') || shelfSrc.includes('validateShelfFolderName'), 'onNewFolderInput must guard folder byte length via validateShelfFolderName');
 assert(shelfSrc.includes('String(test.testName || test.name || "Test")'), 'cbOpenFolder must safely handle missing testName without throw');
 
 const dbServiceShelfSrc = fs.readFileSync(require.resolve('../src/services/dbService'), 'utf8');

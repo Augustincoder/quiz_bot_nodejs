@@ -4,6 +4,25 @@ Barcha muhim o'zgarishlar, yangilanishlar va xavfsizlik yaxshilanishlari ushbu h
 
 ---
 
+## [1.3.0] — 2026-12-19
+
+### 🛡️ Complete 13-Phase Senior Engineering Audit Remediation (`audit/remediation`)
+* **Phase 0 (`cfa0911`):** Recorded runtime/toolchain baseline (`AUDIT_BASELINE.md`, `PERFORMANCE_BASELINE.json`, `TEST_BASELINE.md`).
+* **Phase 1 (`590e983`):** Quiz correctness & state machine (`QuizStateMachine.js`, `groupScoreStore.js`), podium accuracy fix (`BUG-001`, `BUG-007`, `BUG-008`, `BUG-012`, `16.3`, `Q-01`..`Q-21`).
+* **Phase 2 (`00e0e54`):** PostgreSQL persistence, DB-first writes, atomic operations, and `migrations/001_audit_data_integrity.sql` (`BUG-002`, `BUG-003`, `BUG-009`, `DB-01`..`DB-18`).
+* **Phase 3 (`d4cf3ae`):** Unified `SessionRepository` CAS writer, draft debounce guard, and lobby state machine (`CON-001`..`CON-005`).
+* **Phase 4 (`b0c51b2`):** AI healer `sourceId` reconciliation, strict `correct_index` validation, atomic Tashkent UTC+5 AI quotas, `AbortController` timeouts, and DOC-10 recovery (`BUG-004`, `BUG-005`, `BUG-006`, `AI-01`..`AI-10`, `DOC-01`..`DOC-10`).
+* **Phase 5 (`bd12d28`):** `ByteBoundedCache`, `ResourceController`, `watchdogService` cgroup & external double-count fix, bounded schedulers, and async HTML compression (`RAM-001`..`RAM-010`, `PERF-001`..`PERF-009`).
+* **Phase 6 (`9a01341`):** Rust zero-alloc sorting, bounded 64 MiB gzip decompression, recoverable Rayon pool (default 1 thread), inline SHA-256 hashes, and renderer `BUG-010` fix (`RST-05`, `RST-09`, `RST-10`, `RST-13`, `PERF-004`).
+* **Phase 7 (`4683b2f`):** `AcademicCalendar`, weather unit/wrap/freshness fixes, `BUG-011` in-flight reset, active lesson priority, and subgroup/weekParity diffing (`SCH-001`..`SCH-010`, `WTH-01`..`WTH-05`).
+* **Phase 8 (`d2f7db0`):** BullMQ producer connection, operator pause guard, `expiresAt` freshness checks, atomic broadcast progress, and local quiz timer fallback (`QUE-01`..`QUE-12`).
+* **Phase 9 (`76e3e18`):** Multiplayer Socket.IO room UUID `instanceId`, O(1) `socketIndex`, connected host migration, `roundSeq` guards, and batched `UNNEST` SQL (`SOC-01`..`SOC-13`).
+* **Phase 10 (`cf476a7`):** Unified shelf folder validation (`validateShelfFolderName`), flow-specific `/cancel` vs `/stop`, pagination (shelf/notes/custom holidays), 5-min Blitz expiration summary, flashcard `deckId`/`undo`/`restart` sync, honest AI fallback labeling, WebApp zoom/reduced-motion/`aria-live` (`UX-01`..`UX-22`).
+* **Phase 11 (`b29d243`):** Strict production TLS defaults (`postgres.js`, `redisService.js`), `logSanitizer` wired into Winston & `errorReporterService`, `adminAuditService` + `migrations/002_admin_audit_logs.sql`, `resourcePolicy.js`, and safe client error masking (`SEC-01`..`SEC-14`).
+* **Phase 12:** Verified 66/66 Node test suites, 100% Rust parity + 50x stress test, 8/8 `cargo test`, benchmark/soak SLOs (`scripts/benchmark_phase12_validation.js`), and published all 8 final deliverables (`AUDIT_FINAL_REPORT.md`, `PERFORMANCE_BEFORE_AFTER.md`, `MEMORY_PROFILING_REPORT.md`, `DATABASE_MIGRATION_PLAN.md`, `REGRESSION_TEST_MATRIX.md`, `PRODUCTION_RUNBOOK.md`, `RESOURCE_BUDGET.md`, `CHANGELOG.md`).
+
+---
+
 ## [1.2.5] — 2026-10-16
 
 ### 🛡️ Post-Fix Audit Verification: 9 ta Qolib Ketgan va Qisman Tuzatilgan Muammo To'liq Yopildi (100% Production-Grade)
