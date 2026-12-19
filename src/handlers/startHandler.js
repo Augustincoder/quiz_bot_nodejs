@@ -251,12 +251,46 @@ async function cmdBackToMainReply(ctx) {
   await cmdStart(ctx);
 }
 
+async function cmdCancel(ctx) {
+  const { getState } = require('../core/utils');
+  const chatId = ctx.chat.id;
+  const userId = ctx.from?.id;
+  const isGroup = ctx.chat.type !== 'private';
+  const currentState = typeof getState === 'function' ? getState(ctx) : null;
+  const hasNonQuizFlow = Boolean(currentState);
+
+  const sessionServiceLocal = require('../services/sessionService');
+  const activeTest = await sessionServiceLocal.getActiveTest(chatId).catch(() => null);
+  const waitingRoom = await sessionServiceLocal.getWaitingRoom(chatId).catch(() => null);
+
+  if (hasNonQuizFlow) {
+    await resetUserFlows(userId, ctx);
+    if (activeTest || waitingRoom) {
+      return ctx.reply(
+        '✅ Joriy jarayon bekor qilindi.\n\nℹ️ Faol testingiz davom etmoqda. Testni to\'xtatish uchun /stop buyrug\'ini bosing.',
+        isGroup ? undefined : backToMainKb()
+      );
+    }
+    return ctx.reply('✅ Joriy jarayon bekor qilindi.', isGroup ? undefined : backToMainKb());
+  }
+
+  if (activeTest || waitingRoom) {
+    return ctx.reply(
+      'ℹ️ Faol testni to\'xtatish uchun /stop buyrug\'idan foydalaning.',
+      isGroup ? undefined : backToMainKb()
+    );
+  }
+
+  return ctx.reply('ℹ️ Hozirda bekor qilinadigan jarayon yo\'q.', isGroup ? undefined : backToMainKb());
+}
+
 function register(bot) {
   bot.start(cmdStart);
-  bot.command(['stop', 'cancel'], cmdStop);
+  bot.command('stop', cmdStop);
+  bot.command('cancel', cmdCancel);
   bot.command('menu', cmdMenu);
   bot.hears('🔙 Asosiy menyu', cmdBackToMainReply);
   bot.action('back_to_main', cbBackToMain);
 }
 
-module.exports = { register, cmdStart, cbStart: cmdStart };
+module.exports = { register, cmdStart, cbStart: cmdStart, cmdCancel, cmdStop };

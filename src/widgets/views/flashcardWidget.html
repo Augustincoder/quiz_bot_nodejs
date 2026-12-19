@@ -2,7 +2,7 @@
 <html lang="uz">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{{TITLE}}</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
@@ -19,6 +19,13 @@
       --accent-amber: #F59E0B;
       --border-hairline: rgba(255, 255, 255, 0.08);
       --specular-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.12);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
     }
     * {
       box-sizing: border-box;
@@ -558,7 +565,7 @@
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
     window.__WIDGET_DATA__ = {{DATA_JSON}};
@@ -678,22 +685,23 @@
       const headIdx = cardQueue[0];
       const currentCard = baseCards[headIdx];
       const realCardIdx = currentCard && currentCard.id !== undefined ? currentCard.id : headIdx;
+      const deckId = data.deckId || '';
 
       if (action === 'known') {
         haptic('impact', 'medium');
-        pushHistory({ action: 'known', cardPos: headIdx });
+        pushHistory({ action: 'known', cardPos: headIdx, cardIdx: realCardIdx });
         learnedCount++;
         cardEl.classList.add('slide-right');
-        sendWidgetQuery('card_action', { cardIdx: realCardIdx, action: 'known' });
+        sendWidgetQuery('card_action', { cardIdx: realCardIdx, action: 'known', deckId });
         setTimeout(() => {
           cardQueue.shift();
           renderCurrentCard();
         }, 250);
       } else {
         haptic('impact', 'light');
-        pushHistory({ action: 'repeat', cardPos: headIdx });
+        pushHistory({ action: 'repeat', cardPos: headIdx, cardIdx: realCardIdx });
         cardEl.classList.add('slide-left');
-        sendWidgetQuery('card_action', { cardIdx: realCardIdx, action: 'repeat' });
+        sendWidgetQuery('card_action', { cardIdx: realCardIdx, action: 'repeat', deckId });
         setTimeout(() => {
           const moved = cardQueue.shift();
           cardQueue.push(moved);
@@ -713,6 +721,7 @@
         cardQueue.unshift(tail !== undefined ? tail : last.cardPos);
       }
       haptic('selection');
+      sendWidgetQuery('card_action', { action: 'undo', cardIdx: last.cardIdx, deckId: data.deckId || '' });
       document.getElementById('card-arena').style.display = 'block';
       document.getElementById('actions-grid').style.display = 'block';
       document.getElementById('finish-screen').classList.remove('active');
@@ -736,6 +745,7 @@
       cardQueue = baseCards.map((_, i) => i);
       learnedCount = 0;
       historyStack = [];
+      sendWidgetQuery('card_action', { action: 'restart', deckId: data.deckId || '' });
       document.getElementById('card-arena').style.display = 'block';
       document.getElementById('actions-grid').style.display = 'block';
       document.getElementById('finish-screen').classList.remove('active');
@@ -837,6 +847,16 @@
         cardEl.style.transition = 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)';
         cardEl.style.transform = cardEl.classList.contains('flipped') ? 'rotateY(180deg)' : '';
       }
+    }, { passive: true });
+
+    cardEl.addEventListener('touchcancel', () => {
+      if (!isDragging) return;
+      isDragging = false;
+      currentDragX = 0;
+      stampKnown.style.opacity = '0';
+      stampRepeat.style.opacity = '0';
+      cardEl.style.transition = 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)';
+      cardEl.style.transform = cardEl.classList.contains('flipped') ? 'rotateY(180deg)' : '';
     }, { passive: true });
 
     // Keyboard Shortcuts

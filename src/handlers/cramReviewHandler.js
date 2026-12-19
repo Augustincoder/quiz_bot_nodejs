@@ -161,9 +161,13 @@ function initFlashcardDeck(questions = []) {
     };
   });
 
+  const crypto = require('crypto');
   const unlearned = cards.map((_, i) => i);
 
   return {
+    deckId: crypto.randomBytes(6).toString('hex'),
+    revision: 1,
+    history: [],
     total: cards.length,
     unlearned,
     learned: [],
@@ -176,14 +180,52 @@ function initFlashcardDeck(questions = []) {
  *
  * - 'known' (Swipe right): moves card index from unlearned to learned.
  * - 'repeat' (Swipe left): keeps card index in unlearned, appending to back of queue.
+ * - 'undo': reverts the last 'known'/'repeat' action using deck.history (UX-17).
+ * - 'restart': resets deck progress to initial state (UX-17).
  *
  * @param {object} deck - Spaced repetition deck
- * @param {'known'|'repeat'} action - User action
+ * @param {'known'|'repeat'|'undo'|'restart'} action - User action
  * @param {number} [cardIdx] - Optional specific card index (defaults to unlearned[0])
  * @returns {object} Updated deck
  */
 function processCardAction(deck, action, cardIdx = null) {
   if (!deck || !Array.isArray(deck.unlearned)) return deck;
+
+  if (!Array.isArray(deck.history)) deck.history = [];
+  if (!Array.isArray(deck.learned)) deck.learned = [];
+
+  if (action === 'restart') {
+    const totalCards = Array.isArray(deck.cards) ? deck.cards.length : Number(deck.total || 0);
+    deck.unlearned = Array.from({ length: totalCards }, (_, i) => i);
+    deck.learned = [];
+    deck.history = [];
+    deck.revision = (deck.revision || 0) + 1;
+    return deck;
+  }
+
+  if (action === 'undo') {
+    let last = deck.history.pop();
+    if (!last && cardIdx !== null && cardIdx !== undefined) {
+      const numericIdx = Number(cardIdx);
+      if (!isNaN(numericIdx) && deck.learned.includes(numericIdx)) {
+        last = { action: 'known', cardIdx: numericIdx };
+      }
+    }
+    if (!last) return deck;
+    if (last.action === 'known') {
+      const learnedPos = deck.learned.indexOf(last.cardIdx);
+      if (learnedPos !== -1) deck.learned.splice(learnedPos, 1);
+      const unlearnedPos = deck.unlearned.indexOf(last.cardIdx);
+      if (unlearnedPos !== -1) deck.unlearned.splice(unlearnedPos, 1);
+      deck.unlearned.unshift(last.cardIdx);
+    } else if (last.action === 'repeat') {
+      const unlearnedPos = deck.unlearned.indexOf(last.cardIdx);
+      if (unlearnedPos !== -1) deck.unlearned.splice(unlearnedPos, 1);
+      deck.unlearned.unshift(last.cardIdx);
+    }
+    deck.revision = (deck.revision || 0) + 1;
+    return deck;
+  }
 
   const targetIdx = cardIdx !== null && cardIdx !== undefined
     ? Number(cardIdx)
@@ -197,25 +239,26 @@ function processCardAction(deck, action, cardIdx = null) {
     if (pos !== -1) {
       deck.unlearned.splice(pos, 1);
     }
-    if (!Array.isArray(deck.learned)) {
-      deck.learned = [];
-    }
     if (!deck.learned.includes(targetIdx)) {
       deck.learned.push(targetIdx);
     }
+    deck.history.push({ action: 'known', cardIdx: targetIdx });
+    if (deck.history.length > 50) deck.history.shift();
+    deck.revision = (deck.revision || 0) + 1;
   } else if (action === 'repeat') {
     // Swipe left: keep in unlearned, appending to the back of deck
     const pos = deck.unlearned.indexOf(targetIdx);
     if (pos !== -1) {
       deck.unlearned.splice(pos, 1);
     }
-    if (Array.isArray(deck.learned)) {
-      const learnedPos = deck.learned.indexOf(targetIdx);
-      if (learnedPos !== -1) {
-        deck.learned.splice(learnedPos, 1);
-      }
+    const learnedPos = deck.learned.indexOf(targetIdx);
+    if (learnedPos !== -1) {
+      deck.learned.splice(learnedPos, 1);
     }
     deck.unlearned.push(targetIdx);
+    deck.history.push({ action: 'repeat', cardIdx: targetIdx });
+    if (deck.history.length > 50) deck.history.shift();
+    deck.revision = (deck.revision || 0) + 1;
   }
 
   return deck;
@@ -262,6 +305,8 @@ function buildFlashcardViewData(deck, subjectName = '', blockName = '') {
   const options = currentCard?.options || [];
 
   return {
+    deckId: deck.deckId || null,
+    revision: deck.revision || 1,
     total,
     learnedCount,
     remainingCount,
@@ -276,6 +321,38 @@ function buildFlashcardViewData(deck, subjectName = '', blockName = '') {
     deck,
     title: subjectName ? `${subjectName} - ${blockName || 'Flashcard'}` : 'Blitz-Flashcard',
   };
+}
+
+/**
+ * Completes a 5-minute Blitz session cleanly when its timer expires (UX-11).
+ * @returns {Promise<boolean>} true if session expired and completion summary was sent
+ */
+async function handleBlitzExpiration(ctx, userKey, session) {
+  if (!session || !session.blitzMode || !session.blitzExpiresAt || Date.now() <= session.blitzExpiresAt) {
+    return false;
+  }
+  session.blitzMode = false;
+  await saveCramSession(userKey, session);
+
+  const viewData = buildFlashcardViewData(session.deck, session.subjectName, session.blockName);
+  const progress = makeProgressBar(viewData.percent);
+  const summaryText =
+    `⏱ <b>5-daqiqalik Blitz yakunlandi!</b>\n\n` +
+    `📚 <b>${escapeHtml(session.subjectName || 'Fan')}</b>` +
+    `${session.blockName ? ` • <i>${escapeHtml(session.blockName)}</i>` : ''}\n` +
+    `✅ O'zlashtirildi: <b>${viewData.learnedCount} / ${viewData.total}</b>\n` +
+    `${progress}`;
+
+  const finishKeyboard = getCramFinishedKeyboard(session.subjectKey, session.testId);
+  if (typeof ctx.answerCbQuery === 'function') {
+    await ctx.answerCbQuery('⏱ 5-daqiqalik Blitz vaqti tugadi!', { show_alert: true }).catch(() => {});
+  }
+  if (typeof safeEdit === 'function' && ctx.callbackQuery) {
+    await safeEdit(ctx, summaryText, { parse_mode: 'HTML', ...finishKeyboard }).catch(() => {});
+  } else if (typeof ctx.reply === 'function') {
+    await ctx.reply(summaryText, { parse_mode: 'HTML', ...finishKeyboard }).catch(() => {});
+  }
+  return true;
 }
 
 /**
@@ -697,8 +774,8 @@ async function cbCramKnown(ctx) {
     return ctx.answerCbQuery('⚠️ Sessiya muddati tugagan.', { show_alert: true }).catch(() => {});
   }
 
-  if (session.blitzMode && session.blitzExpiresAt && Date.now() > session.blitzExpiresAt) {
-    session.blitzMode = false;
+  if (await handleBlitzExpiration(ctx, userKey, session)) {
+    return;
   }
 
   const data = ctx.callbackQuery?.data || '';
@@ -760,8 +837,8 @@ async function cbCramRepeat(ctx) {
     return ctx.answerCbQuery('⚠️ Sessiya muddati tugagan.', { show_alert: true }).catch(() => {});
   }
 
-  if (session.blitzMode && session.blitzExpiresAt && Date.now() > session.blitzExpiresAt) {
-    session.blitzMode = false;
+  if (await handleBlitzExpiration(ctx, userKey, session)) {
+    return;
   }
 
   const data = ctx.callbackQuery?.data || '';
@@ -1038,6 +1115,7 @@ module.exports = {
   extractCorrectAnswerText,
   initFlashcardDeck,
   processCardAction,
+  handleBlitzExpiration,
   buildFlashcardViewData,
   getFlashcardFallbackKeyboard,
   getWidgetInlineKeyboard,

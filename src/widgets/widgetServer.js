@@ -224,8 +224,20 @@ async function executeQueryAction(verifiedToken, action, data) {
 
     case 'card_action': {
       const userId = verifiedToken.userId;
-      const cardAct = data?.action === 'repeat' ? 'repeat' : 'known';
+      const allowedCardActions = new Set(['known', 'repeat', 'undo', 'restart']);
+      const rawAct = String(data?.action || '').trim();
+      if (!allowedCardActions.has(rawAct)) {
+        const badErr = new Error(`Invalid card action: "${rawAct}"`);
+        badErr.status = 400;
+        throw badErr;
+      }
+      const cardAct = rawAct;
       const cardIdx = typeof data?.cardIdx === 'number' ? data.cardIdx : null;
+      const clientDeckId = typeof data?.deckId === 'string' && data.deckId.trim() ? data.deckId.trim() : null;
+      let resultDeckId = clientDeckId;
+      let resultRevision = null;
+      let learnedCount = null;
+      let remainingCount = null;
 
       if (userId) {
         try {
@@ -235,8 +247,22 @@ async function executeQueryAction(verifiedToken, action, data) {
             (typeof cramHandler.getCramSession === 'function' ? await cramHandler.getCramSession(userKey) : null) ||
             cramHandler.cramSessions?.get(userKey);
           if (session && session.deck) {
+            if (clientDeckId && session.deck.deckId && clientDeckId !== session.deck.deckId) {
+              return {
+                action: cardAct,
+                cardIdx,
+                deckId: session.deck.deckId,
+                revision: session.deck.revision || 1,
+                timestamp: Date.now(),
+                status: 'stale_deck',
+              };
+            }
             cramHandler.processCardAction(session.deck, cardAct, cardIdx);
             cramHandler.cramSessions.set(userKey, session);
+            resultDeckId = session.deck.deckId || null;
+            resultRevision = session.deck.revision || 1;
+            learnedCount = Array.isArray(session.deck.learned) ? session.deck.learned.length : 0;
+            remainingCount = Array.isArray(session.deck.unlearned) ? session.deck.unlearned.length : 0;
             try {
               const redis = require('../services/redisService');
               if (redis && typeof redis.set === 'function') {
@@ -250,8 +276,12 @@ async function executeQueryAction(verifiedToken, action, data) {
       }
 
       return {
-        action: data?.action,
-        cardIdx: data?.cardIdx,
+        action: cardAct,
+        cardIdx,
+        deckId: resultDeckId,
+        revision: resultRevision,
+        learnedCount,
+        remainingCount,
         timestamp: Date.now(),
         status: 'saved',
       };
@@ -570,7 +600,7 @@ function renderErrorPage(title, message) {
 <html lang="uz">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${widgetService.escapeHtml(title)}</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>

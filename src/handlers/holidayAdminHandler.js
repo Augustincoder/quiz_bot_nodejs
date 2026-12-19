@@ -281,9 +281,12 @@ async function onHolidayGreetingInput(ctx) {
   }
 }
 
-async function cbAdminCustomList(ctx) {
+const CUSTOM_HOLIDAYS_PAGE_SIZE = 8;
+
+async function cbAdminCustomList(ctx, requestedPage = 0) {
   await safeAnswerCb(ctx);
   try {
+    const { UI_LABELS } = require('../config/uiLabels');
     const entries = await holidayService.listCustomHolidays({ includeInactive: true });
     if (entries.length === 0) {
       return safeEdit(
@@ -291,14 +294,20 @@ async function cbAdminCustomList(ctx) {
         '📋 <b>Maxsus bayram va ta’tillar ro‘yxati bo‘sh.</b>\n\nYuqoridagi tugmalar yoki <code>/tatil</code> orqali qo‘shishingiz mumkin.',
         {
           parse_mode: 'HTML',
-          ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Orqaga', 'admin_holidays_dash')]]),
+          ...Markup.inlineKeyboard([[Markup.button.callback(UI_LABELS.BACK, 'admin_holidays_dash')]]),
         }
       );
     }
 
-    const lines = ['📋 <b>ADMIN BELGILAGAN KUNLAR VA TA’TILLAR</b>', '━━━━━━━━━━━━━━━━━━━━', ''];
+    const totalPages = Math.max(1, Math.ceil(entries.length / CUSTOM_HOLIDAYS_PAGE_SIZE));
+    const page = Math.max(0, Math.min(totalPages - 1, Number(requestedPage) || 0));
+    const start = page * CUSTOM_HOLIDAYS_PAGE_SIZE;
+    const pageEntries = entries.slice(start, start + CUSTOM_HOLIDAYS_PAGE_SIZE);
+
+    const headerSuffix = totalPages > 1 ? ` (${page + 1}/${totalPages})` : '';
+    const lines = [`📋 <b>ADMIN BELGILAGAN KUNLAR VA TA’TILLAR${headerSuffix}</b>`, '━━━━━━━━━━━━━━━━━━━━', ''];
     const rows = [];
-    for (const e of entries.slice(0, 15)) {
+    for (const e of pageEntries) {
       const stateIcon = e.is_active ? '🟢' : '⚪️';
       const typeLabel = e.type === 'override_workday' ? 'O‘qish kuni' : (e.type === 'admin_vacation' ? 'Ta’til' : 'Bayram');
       lines.push(
@@ -312,6 +321,13 @@ async function cbAdminCustomList(ctx) {
         ),
         Markup.button.callback(`🗑 O‘chirish #${e.id}`, safeCallbackData(`adm_hol_del_${e.id}`)),
       ]);
+    }
+    if (totalPages > 1) {
+      const navRow = [];
+      if (page > 0) navRow.push(Markup.button.callback(UI_LABELS.PREV_PAGE, `adm_hol_custom_list_p_${page - 1}`));
+      navRow.push(Markup.button.callback(`📄 ${page + 1}/${totalPages}`, 'noop'));
+      if (page < totalPages - 1) navRow.push(Markup.button.callback(UI_LABELS.NEXT_PAGE, `adm_hol_custom_list_p_${page + 1}`));
+      rows.push(navRow);
     }
     rows.push([Markup.button.callback('🔙 Bayram paneli', 'admin_holidays_dash')]);
 
@@ -556,7 +572,8 @@ function register(bot) {
   bot.action('adm_hol_add_hol', adminGuard((ctx) => startHolidayWizard(ctx, 'admin_holiday')));
   bot.action('adm_hol_add_work', adminGuard((ctx) => startHolidayWizard(ctx, 'override_workday')));
   bot.action('adm_hol_skip_greet', adminGuard((ctx) => saveDraftHoliday(ctx, null, 'first_day')));
-  bot.action('adm_hol_custom_list', adminGuard(cbAdminCustomList));
+  bot.action('adm_hol_custom_list', adminGuard((ctx) => cbAdminCustomList(ctx, 0)));
+  bot.action(/^adm_hol_custom_list_p_(\d+)$/, adminGuard((ctx) => cbAdminCustomList(ctx, parseInt(ctx.match[1], 10))));
   bot.action('adm_hol_year_2026', adminGuard((ctx) => renderYearCalendar(ctx, 2026, true)));
   bot.action('adm_hol_year_2027', adminGuard((ctx) => renderYearCalendar(ctx, 2027, true)));
   bot.action('adm_hol_preview', adminGuard(cbAdminPreviewGreeting));

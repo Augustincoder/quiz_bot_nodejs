@@ -127,6 +127,7 @@ async function cbAdaptiveRun(ctx) {
       .flatMap(r => r.mistakes);
 
     let validQuestions = [];
+    let generationSource = 'diagnostic_pool';
 
     if (mistakes.length > 0) {
       const shuffled  = shuffleArray(mistakes);
@@ -146,6 +147,7 @@ async function cbAdaptiveRun(ctx) {
             q && q.question && Array.isArray(q.options) && q.options.length >= 2
           );
           if (validQuestions.length > 0) {
+            generationSource = 'ai';
             await aiRateLimiter.recordUserUsage(ctx.from.id).catch(() => {});
           }
         } catch (aiErr) {
@@ -157,6 +159,7 @@ async function cbAdaptiveRun(ctx) {
 
       if (!validQuestions.length) {
         validQuestions = shuffled.slice(0, requestedCount);
+        generationSource = 'mistakes_fallback';
       }
     } else {
       // Diagnostic test from available subject questions
@@ -192,7 +195,12 @@ async function cbAdaptiveRun(ctx) {
     const unlock = await mutex.lock(`poll:${chatId}`);
     try {
       if (await checkActiveTestConflict(ctx, chatId)) return;
-      await initAndStartTest(chatId, ctx.telegram, subjName, 'adaptive', { questions: validQuestions, block_name: `🎯 AI Adaptiv Test (${validQuestions.length} ta)` }, ctx.from.id, 'private');
+      const quizLabel = generationSource === 'ai'
+        ? `🤖 AI Adaptiv Test (${validQuestions.length} ta)`
+        : (generationSource === 'mistakes_fallback'
+          ? `🎯 Xatolar ustida ishlash (Klassik, ${validQuestions.length} ta)`
+          : `📊 Diagnostik Test (${validQuestions.length} ta)`);
+      await initAndStartTest(chatId, ctx.telegram, subjName, 'adaptive', { questions: validQuestions, block_name: quizLabel, generationSource }, ctx.from.id, 'private');
     } finally {
       unlock();
     }

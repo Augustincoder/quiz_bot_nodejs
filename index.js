@@ -394,7 +394,7 @@ bot.command("check_schedule", async (ctx) => {
 bot.command("note", (ctx) => handlers.notes.handleNoteCommand(ctx, false));
 bot.command("groupnote", (ctx) => handlers.notes.handleNoteCommand(ctx, true));
 bot.command("mynotes", (ctx) => handlers.notes.handleMyNotesCommand(ctx));
-bot.action(/^(?:no:|ns:|np:|nc:|nd:|nsz:|note_)/, (ctx) => handlers.notes.handleNoteCallback(ctx));
+bot.action(/^(?:no:|ns:|np:|nc:|nd:|nsz:|notes_page:|note_)/, (ctx) => handlers.notes.handleNoteCallback(ctx));
 
 bot.command(["send_schedule_alert", "alert_group"], async (ctx) => {
 

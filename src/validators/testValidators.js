@@ -45,6 +45,35 @@ const QUESTION_STATUS = Object.freeze({
 
 const MAX_DOCX_QUESTIONS = 300;
 
+const SHELF_FOLDER_MIN_LEN = 2;
+const SHELF_FOLDER_MAX_LEN = 25;
+const SHELF_FOLDER_MAX_BYTES = 40;
+
+/**
+ * Unified shelf folder name validator (UX-01).
+ * Shared between UI prompts and backend input validation.
+ * @param {string} rawName
+ * @returns {{ valid: boolean, value: string, error: string | null }}
+ */
+function validateShelfFolderName(rawName) {
+  const value = typeof rawName === 'string' ? rawName.trim() : '';
+  if (value.length < SHELF_FOLDER_MIN_LEN) {
+    return {
+      valid: false,
+      value,
+      error: `⚠️ Papka nomi juda qisqa. Kamida ${SHELF_FOLDER_MIN_LEN} ta belgi kiriting.\n\n💡 Masalan: "Midterm", "5-Bob"`,
+    };
+  }
+  if (value.length > SHELF_FOLDER_MAX_LEN || Buffer.byteLength(value, 'utf8') > SHELF_FOLDER_MAX_BYTES) {
+    return {
+      valid: false,
+      value,
+      error: `⚠️ Papka nomi juda uzun! Iltimos, ${SHELF_FOLDER_MIN_LEN}–${SHELF_FOLDER_MAX_LEN} belgi (${SHELF_FOLDER_MAX_BYTES} bayt) oralig'ida nom kiriting.\n\n💡 Qisqa va tushunarli nom tanlang.`,
+    };
+  }
+  return { valid: true, value, error: null };
+}
+
 function enforceQuestionLimit(questions, max = MAX_DOCX_QUESTIONS) {
   const list = Array.isArray(questions) ? questions : [];
   const safeMax = Number.isInteger(max) && max > 0 ? max : MAX_DOCX_QUESTIONS;
@@ -301,6 +330,10 @@ function extractQuestionCandidates(badText) {
 module.exports = {
   QUESTION_STATUS,
   MAX_DOCX_QUESTIONS,
+  SHELF_FOLDER_MIN_LEN,
+  SHELF_FOLDER_MAX_LEN,
+  SHELF_FOLDER_MAX_BYTES,
+  validateShelfFolderName,
   enforceQuestionLimit,
   SubjectSchema,
   BlockNameSchema,
