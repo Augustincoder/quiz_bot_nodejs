@@ -132,7 +132,14 @@ function diffGroupSchedules(oldSched, newSched) {
 
       for (let i = oldLessons.length - 1; i >= 0; i--) {
         const o = oldLessons[i];
-        const matchIdx = newLessons.findIndex(n => n.subject === o.subject && n.room === o.room && n.teacher === o.teacher);
+        const matchIdx = newLessons.findIndex(
+          n =>
+            n.subject === o.subject &&
+            n.room === o.room &&
+            n.teacher === o.teacher &&
+            (n.subgroup || '') === (o.subgroup || '') &&
+            (n.weekParity || '') === (o.weekParity || '')
+        );
         if (matchIdx !== -1) {
           oldLessons.splice(i, 1);
           newLessons.splice(matchIdx, 1);
@@ -151,6 +158,13 @@ function diffGroupSchedules(oldSched, newSched) {
             changes.push({ kind: 'ROOM', subject: o.subject, from: o.room, to: n.room });
           } else if (o.teacher !== n.teacher) {
             changes.push({ kind: 'TEACHER', subject: o.subject, from: o.teacher, to: n.teacher });
+          }
+          // SCH-003: Track subgroup and weekParity semantic changes
+          if ((o.subgroup || '') !== (n.subgroup || '')) {
+            changes.push({ kind: 'SUBGROUP_CHANGED', subject: o.subject, from: o.subgroup || '', to: n.subgroup || '' });
+          }
+          if ((o.weekParity || '') !== (n.weekParity || '')) {
+            changes.push({ kind: 'WEEK_PARITY_CHANGED', subject: o.subject, from: o.weekParity || '', to: n.weekParity || '' });
           }
           if (changes.length > 0) {
             diffs.push({ type: 'MODIFIED', dayIdx: d, period: p, changes });

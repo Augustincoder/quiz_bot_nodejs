@@ -559,8 +559,26 @@ async function resolveDefaultNum() {
     }
   } catch (err) {
     logger.debug('resolveDefaultNum network probe failed, falling back to cached value', { error: err.message });
+    // SCH-001: Do NOT cache fallback version for 30 minutes on network failure
+    if (!cachedDefaultNum) {
+      cachedDefaultNumTime = 0;
+    }
+  }
+  if (!cachedDefaultNum) {
+    cachedDefaultNumTime = 0;
   }
   return cachedDefaultNum || FALLBACK_DEFAULT_NUM;
+}
+
+// SCH-009: Manual admin upload priority window (default 6h) prevents remote poll from immediately overwriting it
+let manualUploadPriorityUntil = 0;
+
+function setManualUploadOverride(ttlMs = 6 * 60 * 60 * 1000) {
+  manualUploadPriorityUntil = Date.now() + Math.max(0, Number(ttlMs) || 0);
+}
+
+function isManualUploadOverrideActive(now = Date.now()) {
+  return now < manualUploadPriorityUntil;
 }
 
 async function fetchRawTimetable(defaultNum) {
@@ -573,13 +591,16 @@ async function fetchRawTimetableBuffer(defaultNum) {
   return httpPostBuffer('/timetable/server/regulartt.js?__func=regularttGetData', payload, 20000);
 }
 
-async function getOrFetchIndexedData(forceRefresh = false) {
+async function getOrFetchIndexedData(forceRefresh = false, options = {}) {
   const now = Date.now();
 
   if (!forceRefresh && l1IndexedDatabase) {
-    if (now - l1CacheTime >= L1_CACHE_TTL && !isEduPageCircuitOpen()) {
+    if (now - l1CacheTime >= L1_CACHE_TTL && !isEduPageCircuitOpen() && !(isManualUploadOverrideActive(now) && !options?.forceRemote)) {
       revalidateInBackground();
     }
+    return l1IndexedDatabase;
+  }
+  if (isManualUploadOverrideActive(now) && !options?.forceRemote && l1IndexedDatabase) {
     return l1IndexedDatabase;
   }
 
@@ -956,6 +977,8 @@ module.exports = {
   hasClassLessonsOnDay,
   manuallyIngestTimetable,
   getEduPageDiagnosticStatus,
+  setManualUploadOverride,
+  isManualUploadOverrideActive,
   getLastRawTimetableHash: () => lastRawTimetableHash,
   resetRawTimetableHash: () => { lastRawTimetableHash = null; },
 };

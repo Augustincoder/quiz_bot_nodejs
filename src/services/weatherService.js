@@ -24,9 +24,18 @@ const REDIS_KEY_STALE = 'weather:forecast:tashkent:stale';
 const REDIS_FRESH_TTL_SEC = 20 * 60;
 const REDIS_STALE_TTL_SEC = 4 * 60 * 60;
 
-let _l1Cache = null; // { data, freshUntil, staleUntil }
+let _l1Cache = null; // { data, freshUntil, staleUntil, fetchedAt, source }
 let _inFlightFetch = null;
 let _customFetcherForTests = null;
+
+function getWeatherFreshness() {
+  if (!_l1Cache) return { fetchedAt: null, source: 'none', isStale: true };
+  return {
+    fetchedAt: _l1Cache.fetchedAt || null,
+    source: _l1Cache.source || 'l1_cache',
+    isStale: Date.now() >= _l1Cache.freshUntil,
+  };
+}
 
 function getRedisClient() {
   if (!process.env.REDIS_URL) return null;
@@ -92,64 +101,79 @@ async function getTashkentForecast(forceRefresh = false) {
   }
 
   _inFlightFetch = (async () => {
-    const redis = _customFetcherForTests ? null : getRedisClient();
-
-    if (!forceRefresh && redis && typeof redis.get === 'function') {
-      try {
-        const raw = await redis.get(REDIS_KEY_FRESH);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          _l1Cache = {
-            data: parsed,
-            freshUntil: Date.now() + L1_FRESH_TTL_MS,
-            staleUntil: Date.now() + L1_STALE_TTL_MS,
-          };
-          return parsed;
-        }
-      } catch (e) {
-        logger.debug('weatherService Redis fresh read failed', { error: e.message });
-      }
-    }
-
     try {
-      const freshData = await fetchOpenMeteoRaw();
-      const ts = Date.now();
-      _l1Cache = {
-        data: freshData,
-        freshUntil: ts + L1_FRESH_TTL_MS,
-        staleUntil: ts + L1_STALE_TTL_MS,
-      };
-      if (redis && typeof redis.set === 'function') {
-        const serialized = JSON.stringify(freshData);
-        redis.set(REDIS_KEY_FRESH, serialized, 'EX', REDIS_FRESH_TTL_SEC).catch(() => {});
-        redis.set(REDIS_KEY_STALE, serialized, 'EX', REDIS_STALE_TTL_SEC).catch(() => {});
-      }
-      return freshData;
-    } catch (fetchErr) {
-      logger.warn('weatherService fetch failed, attempting stale fallback', { error: fetchErr.message });
-      errorReporter.report(fetchErr, { source: 'weatherService.fetch', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+      const redis = _customFetcherForTests ? null : getRedisClient();
 
-      if (_l1Cache && Date.now() < _l1Cache.staleUntil) {
-        return _l1Cache.data;
-      }
-
-      if (redis && typeof redis.get === 'function') {
+      if (!forceRefresh && redis && typeof redis.get === 'function') {
         try {
-          const staleRaw = await redis.get(REDIS_KEY_STALE);
-          if (staleRaw) {
-            const parsedStale = JSON.parse(staleRaw);
+          const raw = await redis.get(REDIS_KEY_FRESH);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            const fetchedAt = parsed?._meta?.fetchedAt || Date.now();
             _l1Cache = {
-              data: parsedStale,
-              freshUntil: Date.now() + 2 * 60 * 1000,
+              data: parsed,
+              freshUntil: Date.now() + L1_FRESH_TTL_MS,
               staleUntil: Date.now() + L1_STALE_TTL_MS,
+              fetchedAt,
+              source: 'redis_fresh',
             };
-            return parsedStale;
+            return parsed;
           }
-        } catch {}
+        } catch (e) {
+          logger.debug('weatherService Redis fresh read failed', { error: e.message });
+        }
       }
 
-      throw fetchErr;
+      try {
+        const freshData = await fetchOpenMeteoRaw();
+        const ts = Date.now();
+        if (freshData && typeof freshData === 'object') {
+          freshData._meta = { fetchedAt: ts, source: 'live' };
+        }
+        _l1Cache = {
+          data: freshData,
+          freshUntil: ts + L1_FRESH_TTL_MS,
+          staleUntil: ts + L1_STALE_TTL_MS,
+          fetchedAt: ts,
+          source: 'live',
+        };
+        if (redis && typeof redis.set === 'function') {
+          const serialized = JSON.stringify(freshData);
+          redis.set(REDIS_KEY_FRESH, serialized, 'EX', REDIS_FRESH_TTL_SEC).catch(() => {});
+          redis.set(REDIS_KEY_STALE, serialized, 'EX', REDIS_STALE_TTL_SEC).catch(() => {});
+        }
+        return freshData;
+      } catch (fetchErr) {
+        logger.warn('weatherService fetch failed, attempting stale fallback', { error: fetchErr.message });
+        errorReporter.report(fetchErr, { source: 'weatherService.fetch', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+
+        if (_l1Cache && Date.now() < _l1Cache.staleUntil) {
+          _l1Cache.source = 'l1_stale';
+          return _l1Cache.data;
+        }
+
+        if (redis && typeof redis.get === 'function') {
+          try {
+            const staleRaw = await redis.get(REDIS_KEY_STALE);
+            if (staleRaw) {
+              const parsedStale = JSON.parse(staleRaw);
+              const fetchedAt = parsedStale?._meta?.fetchedAt || null;
+              _l1Cache = {
+                data: parsedStale,
+                freshUntil: Date.now() + 2 * 60 * 1000,
+                staleUntil: Date.now() + L1_STALE_TTL_MS,
+                fetchedAt,
+                source: 'redis_stale',
+              };
+              return parsedStale;
+            }
+          } catch {}
+        }
+
+        throw fetchErr;
+      }
     } finally {
+      // BUG-011: Always clear _inFlightFetch even on Redis fresh cache hit!
       _inFlightFetch = null;
     }
   })();
@@ -569,7 +593,7 @@ function formatPreClassWeatherCard(analysis, options = {}) {
   lines.push(
     `🌡 <b>Chiqish vaqtida:</b> <b>${arr.temp}°C</b> (his etilishi: ${arr.feelsLike}°C) — ${escapeHtml(cond.label)}`,
     `🏁 <b>Dars tugashida (${escapeHtml(lastLesson?.endTime || '')}):</b> <b>${dis.temp}°C</b> — ${escapeHtml(dis.condition?.label || '')}`,
-    `💧 <b>Yog‘ingarchilik ehtimoli:</b> ${Math.max(arr.precipProb, dis.precipProb)}% • 💨 <b>Shamol:</b> ${arr.windSpeed} km/s`,
+    `💧 <b>Yog‘ingarchilik ehtimoli:</b> ${Math.max(arr.precipProb, dis.precipProb)}% • 💨 <b>Shamol:</b> ${arr.windSpeed ?? '—'} km/soat`,
     `📊 <b>Kunlik harorat:</b> ${analysis.dayMin}°C ... ${analysis.dayMax}°C`
   );
 
@@ -665,7 +689,7 @@ function formatPreDismissalWeatherCard(analysis, options = {}) {
   lines.push(
     `🌡 <b>Hozir tashqarida:</b> <b>${nowSnap.temp}°C</b> (his etilishi: ${nowSnap.feelsLike}°C) — ${escapeHtml(cond.label)}`,
     `🕒 <b>Kelgan vaqtingizda (${escapeHtml(firstLesson?.startTime || '')}):</b> ${arr.temp}°C`,
-    `💧 <b>Namlik:</b> ${nowSnap.humidity}% • 💨 <b>Shamol:</b> ${nowSnap.windSpeed} km/s`
+    `💧 <b>Namlik:</b> ${nowSnap.humidity ?? '—'}% • 💨 <b>Shamol:</b> ${nowSnap.windSpeed ?? '—'} km/soat`
   );
 
   if (analysis.hazards && analysis.hazards.length > 0) {
@@ -700,7 +724,7 @@ function formatLiveWeatherCard(analysis, options = {}) {
     `☁️ <b>Holat:</b> ${escapeHtml(cond.label)}`,
     `📊 <b>Bugungi diapazon:</b> ${analysis.dayMin}°C ... ${analysis.dayMax}°C`,
     `💧 <b>Namlik:</b> ${cur.humidity}% • 🌧 <b>Yog‘in ehtimoli:</b> ${cur.precipProb}%`,
-    `💨 <b>Shamol:</b> ${cur.windSpeed} km/s (shiddati: ${cur.windGusts} km/s)`,
+    `💨 <b>Shamol:</b> ${cur.windSpeed ?? '—'} km/soat (shiddati: ${cur.windGusts ?? '—'} km/soat)`,
   ];
 
   if (analysis.sunrise && analysis.sunset) {
@@ -737,18 +761,19 @@ function snapTo5MinuteInterval(timeStr) {
   const match = timeStr.trim().match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
   if (!match) return null;
 
-  let hh = parseInt(match[1], 10);
-  const mm = parseInt(match[2], 10);
-  if (hh < 5 || hh > 22) return null;
+  const origH = parseInt(match[1], 10);
+  const origM = parseInt(match[2], 10);
+  if (origH < 5 || origH > 22) return null;
+  const totalMin = origH * 60 + origM;
+  const isExact5 = origM % 5 === 0;
+  const snappedTotal = Math.round(totalMin / 5) * 5;
 
-  const isExact5 = mm % 5 === 0;
-  let finalMM = Math.round(mm / 5) * 5;
-  if (finalMM === 60) {
-    finalMM = 0;
-    hh = Math.min(22, hh + 1);
-  }
+  // WTH-02: Never wrap 22:58 backward to 22:00 — reject out-of-window snapped times cleanly
+  if (snappedTotal < 5 * 60 || snappedTotal > 22 * 60) return null;
 
-  const original = `${String(parseInt(match[1], 10)).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  const hh = Math.floor(snappedTotal / 60);
+  const finalMM = snappedTotal % 60;
+  const original = `${String(origH).padStart(2, '0')}:${String(origM).padStart(2, '0')}`;
   const snappedTime = `${String(hh).padStart(2, '0')}:${String(finalMM).padStart(2, '0')}`;
   return {
     isValid: true,
@@ -1010,6 +1035,7 @@ function makeSafeWeatherWidgetPublicData(widgetPayload = {}) {
 
 module.exports = {
   getTashkentForecast,
+  getWeatherFreshness,
   interpretWmoCode,
   getHourSnapshot,
   detectHazards,
