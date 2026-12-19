@@ -1266,8 +1266,10 @@ async function finishTest(chatId, telegram) {
       const skipped = Math.max(0, totalQuestions - answeredTotal - technicalSkipped);
       const pct = safePercent(session.correct, totalQuestions);
 
+      let statsNotice = "";
       if (answeredTotal > 0) {
-        dbService.updateUserStats(
+        try {
+          const statsOutcome = await dbService.updateUserStats(
             chatId,
             session.correct,
             session.wrong + skipped,
@@ -1280,8 +1282,16 @@ async function finishTest(chatId, telegram) {
               sourceType: isUgc ? 'ugc' : 'official',
               eventId: resultId,
             },
-          )
-          .catch((e) => console.error("Stats update error:", e.message));
+          );
+          if (statsOutcome?.outcome === 'PENDING') {
+            statsNotice = `\n\n⏳ <i>Natijangiz navbatga olindi va baza tiklanishi bilan avtomatik saqlanadi.</i>`;
+          } else if (statsOutcome?.outcome === 'FAILED') {
+            statsNotice = `\n\n⚠️ <i>Natijani bazaga saqlashda vaqtinchalik xatolik yuz berdi.</i>`;
+          }
+        } catch (e) {
+          console.error("Stats update error:", e.message);
+          statsNotice = `\n\n⚠️ <i>Natijani bazaga saqlashda vaqtinchalik xatolik yuz berdi.</i>`;
+        }
       }
 
       if (session.shelfFolder) {
@@ -1343,7 +1353,8 @@ async function finishTest(chatId, telegram) {
         `━━━━━━━━━━━━━━━━\n\n` +
         `🎯 Natija: <b>${pct}%</b> — ${grade(pct)}\n` +
         `⏱ Vaqt: <b>${time}</b>` +
-        funFeedback;
+        funFeedback +
+        statsNotice;
 
       let saveTestId = tId;
       if (saveTestId === "mock" || saveTestId === "adaptive" || saveTestId === "retry") {

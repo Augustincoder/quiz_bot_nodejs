@@ -75,29 +75,68 @@ async function runStage5Tests() {
   // ─── Bug 47: Concurrent User Stats Updates Serialization (INFRA-SIM-02) ───
   await testAsync('Bug 47: userStatsQueues serializes concurrent updateUserStats calls, preventing lost updates', async () => {
     const testUserId = 99912345;
+    const pgMod = require('../src/lib/postgres');
+    const origAvail = pgMod.isPostgresAvailable;
+    const origWithTx = pgMod.withTransaction;
 
-    // Seed mock stats in redis cache
-    const initialStats = {
+    const dbRow = {
+      user_id: String(testUserId),
       tests_completed: 1,
       total_correct: 5,
       total_wrong: 1,
       history: [],
+      shelf: {},
     };
-    await redisConnection.set(`cache:user_stats:${testUserId}`, JSON.stringify(initialStats), 'EX', 300);
+    pgMod.isPostgresAvailable = () => true;
+    pgMod.withTransaction = async (fn) => {
+      const client = {
+        query: async (sql, params) => {
+          const s = String(sql);
+          if (s.includes('SELECT history FROM public.user_stats')) {
+            return { rows: [{ history: dbRow.history }] };
+          }
+          if (s.includes('INSERT INTO user_stats')) {
+            dbRow.tests_completed += 1;
+            dbRow.total_correct += Number(params[5]) || 0;
+            dbRow.total_wrong += Number(params[6]) || 0;
+            dbRow.history = JSON.parse(params[4]);
+            return { rows: [{ ...dbRow }] };
+          }
+          return { rows: [] };
+        },
+      };
+      return fn(client);
+    };
 
-    // Launch two parallel updates simultaneously for the same user
-    const p1 = dbService.updateUserStats(testUserId, 10, 2, 'math', 'test_1', []);
-    const p2 = dbService.updateUserStats(testUserId, 15, 3, 'english', 'test_2', []);
+    try {
+      // Seed mock stats in redis cache
+      const initialStats = {
+        tests_completed: 1,
+        total_correct: 5,
+        total_wrong: 1,
+        history: [],
+      };
+      await redisConnection.set(`cache:user_stats:${testUserId}`, JSON.stringify(initialStats), 'EX', 300);
 
-    await Promise.all([p1, p2]);
+      // Launch two parallel updates simultaneously for the same user
+      const p1 = dbService.updateUserStats(testUserId, 10, 2, 'math', 'test_1', []);
+      const p2 = dbService.updateUserStats(testUserId, 15, 3, 'english', 'test_2', []);
 
-    const updatedRaw = await redisConnection.get(`cache:user_stats:${testUserId}`);
-    const updated = JSON.parse(updatedRaw);
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.strictEqual(r1.outcome, 'COMMITTED');
+      assert.strictEqual(r2.outcome, 'COMMITTED');
 
-    assert.strictEqual(updated.tests_completed, 3, 'Both completed tests must be counted (1 + 1 + 1)');
-    assert.strictEqual(updated.total_correct, 30, 'Both correct score updates must be summed (5 + 10 + 15)');
-    assert.strictEqual(updated.total_wrong, 6, 'Both wrong score updates must be summed (1 + 2 + 3)');
-    assert.strictEqual(dbService._userStatsQueues.has(String(testUserId)), false, 'Queue entry must be cleaned up');
+      const updatedRaw = await redisConnection.get(`cache:user_stats:${testUserId}`);
+      const updated = JSON.parse(updatedRaw);
+
+      assert.strictEqual(updated.tests_completed, 3, 'Both completed tests must be counted (1 + 1 + 1)');
+      assert.strictEqual(updated.total_correct, 30, 'Both correct score updates must be summed (5 + 10 + 15)');
+      assert.strictEqual(updated.total_wrong, 6, 'Both wrong score updates must be summed (1 + 2 + 3)');
+      assert.strictEqual(dbService._userStatsQueues.has(String(testUserId)), false, 'Queue entry must be cleaned up');
+    } finally {
+      pgMod.isPostgresAvailable = origAvail;
+      pgMod.withTransaction = origWithTx;
+    }
   });
 
   // ─── Bug 49 & 50: Mutex Deadlock Prevention, Unref Timers & Map Cleanup ───

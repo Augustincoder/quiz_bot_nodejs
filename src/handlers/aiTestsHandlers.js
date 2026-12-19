@@ -405,18 +405,12 @@ async function cbAiTestsSave(ctx) {
   }
   
   try {
-    // AI testlarni ketma-ket blok ID bilan saqlash (rasmiy bloklar tartibi uchun)
-    const botModule = require('../core/bot');
-    const memDb = botModule.memoryDb || {};
-    const existingTests = Object.keys(memDb[subject] || {})
-      .map(Number)
-      .filter(n => !isNaN(n) && n > 0 && n < 1000000000);
-    const testId = existingTests.length > 0 ? Math.max(...existingTests) + 1 : 1;
-    const success = await dbService.saveOfficialTest(subject, testId, questions);
-    
-    if (!success) {
+    // DB-04: Atomic transaction-scoped advisory lock ID allocation (prevents max+1 race)
+    const allocRes = await dbService.saveOfficialTestAutoId(subject, questions);
+    if (!allocRes?.ok || !allocRes?.testId) {
       return ctx.answerCbQuery("❌ Bazaga saqlashda xatolik.", { show_alert: true }).catch(() => {});
     }
+    const testId = allocRes.testId;
     
     const stats = await getAdminAIStats(ctx.from.id);
     

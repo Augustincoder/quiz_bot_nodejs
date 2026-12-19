@@ -80,7 +80,8 @@ async function cmdStart(ctx) {
       if (shelfTestId === "mock" || shelfTestId === "adaptive" || shelfTestId === "retry") {
         shelfTestId = `${shelfTestId}_${Date.now()}`;
       }
-      await dbService.saveTestToShelf(ctx.from.id, folderName, {
+      // BUG-003: Verify shelf save actually succeeded BEFORE deleting active session
+      const saveResult = await dbService.saveTestToShelf(ctx.from.id, folderName, {
         testId: shelfTestId,
         testName: session.blockName || session.testData?.block_name || "Tugallanmagan test",
         subject: session.subjectKey || "Noma'lum",
@@ -94,6 +95,15 @@ async function cmdStart(ctx) {
           mistakes: session.mistakes || [],
         },
       });
+      if (saveResult !== 'saved' && saveResult !== 'exist') {
+        const { pauseSessionTiming } = require('../domain/quiz/QuizStateMachine');
+        pauseSessionTiming(session);
+        await sessionService.setActiveTest(chatId, session);
+        return ctx.reply(
+          "⚠️ <b>Testni javonga saqlash amalga oshmadi.</b>\n\nProgressingiz xavfsiz saqlab turilibdi — iltimos, birozdan so'ng qayta urinib ko'ring.",
+          { parse_mode: 'HTML' }
+        );
+      }
       savedToShelf = true;
     }
     
