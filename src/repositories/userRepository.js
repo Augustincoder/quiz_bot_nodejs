@@ -23,6 +23,15 @@ const STATS_FETCH_STATUS = Object.freeze({
   UNAVAILABLE: 'Unavailable',
 });
 
+const STATS_PERSIST_OUTCOME = Object.freeze({
+  COMMITTED: 'COMMITTED',
+  PENDING: 'PENDING',
+  FAILED: 'FAILED',
+  DUPLICATE: 'DUPLICATE',
+});
+
+const STATS_OUTBOX_KEY = 'stats:retry_outbox';
+
 // Bounded in-memory caches (24-hour TTL, max 5,000 users)
 const localUserClasses = new TTLMap(24 * 60 * 60 * 1000, 5000);
 const localUserThemes = new TTLMap(24 * 60 * 60 * 1000, 5000);
@@ -117,22 +126,29 @@ async function getUserStatsResult(userId) {
   const uid = String(userId);
   const cacheKey = `cache:user_stats:${uid}`;
   try {
-    const cached = await redis.get(cacheKey);
-    if (cached) {
-      const parsed = JSON.parse(cached);
-      if (parsed && !parsed._unavailable && !parsed._fetchFailed) {
-        return {
-          status: STATS_FETCH_STATUS.SUCCESS,
-          data: {
-            ...parsed,
-            history: Array.isArray(parsed.history) ? parsed.history : [],
-            shelf: parsed.shelf || {},
-            _status: STATS_FETCH_STATUS.SUCCESS,
-            _notFound: false,
-            _unavailable: false,
-            _fetchFailed: false,
-          },
-        };
+    // DB-11: Isolate Redis read error so PostgreSQL fallback always runs
+    if (redis && typeof redis.get === 'function') {
+      try {
+        const cached = await redis.get(cacheKey);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (parsed && !parsed._unavailable && !parsed._fetchFailed) {
+            return {
+              status: STATS_FETCH_STATUS.SUCCESS,
+              data: {
+                ...parsed,
+                history: Array.isArray(parsed.history) ? parsed.history : [],
+                shelf: parsed.shelf || {},
+                _status: STATS_FETCH_STATUS.SUCCESS,
+                _notFound: false,
+                _unavailable: false,
+                _fetchFailed: false,
+              },
+            };
+          }
+        }
+      } catch (redisErr) {
+        logger.warn('getUserStats Redis read failed, falling back to PG', { userId: uid, error: redisErr.message });
       }
     }
 
@@ -150,7 +166,9 @@ async function getUserStatsResult(userId) {
           }
           if (!Array.isArray(data.history)) data.history = [];
           if (!data.shelf) data.shelf = {};
-          await redis.set(cacheKey, JSON.stringify(data), 'EX', 86400).catch(() => {});
+          if (redis && typeof redis.set === 'function') {
+            await redis.set(cacheKey, JSON.stringify(data), 'EX', 86400).catch(() => {});
+          }
           return {
             status: STATS_FETCH_STATUS.SUCCESS,
             data: {
@@ -220,10 +238,26 @@ async function getUsersStatsSummaryByIds(userIds) {
   if (missingIds.length > 0) {
     if (isPostgresAvailable()) {
       try {
-        const res = await pgQuery(
-          'SELECT user_id, tests_completed, total_correct, total_wrong, history FROM user_stats WHERE user_id = ANY($1)',
-          [missingIds]
-        );
+        // DB-12: Fetch only latest history entry for summary views to minimize RAM & wire payload
+        let res;
+        try {
+          res = await pgQuery(
+            `SELECT user_id, tests_completed, total_correct, total_wrong,
+               CASE
+                 WHEN history IS NOT NULL AND history::text != '' AND history::text != 'null'
+                      AND jsonb_typeof(history::jsonb) = 'array' AND jsonb_array_length(history::jsonb) > 0
+                 THEN jsonb_build_array(history::jsonb->0)
+                 ELSE '[]'::jsonb
+               END AS history
+             FROM user_stats WHERE user_id = ANY($1)`,
+            [missingIds]
+          );
+        } catch {
+          res = await pgQuery(
+            'SELECT user_id, tests_completed, total_correct, total_wrong, history FROM user_stats WHERE user_id = ANY($1)',
+            [missingIds]
+          );
+        }
         clearDbError();
         for (const row of res.rows) {
           let history = row.history;
@@ -294,6 +328,9 @@ async function updateUserStats(userId, correct, wrong, subjectKey, testId, mista
       date: new Date().toISOString().slice(0, 16).replace('T', ' '),
       timestamp: Date.now(),
       subject: subjectKey,
+      subjectKey: options.subjectKey ?? (typeof subjectKey === 'string' ? subjectKey : null),
+      subjectId: options.subjectId ?? null,
+      sourceType: options.sourceType || null,
       test_id: testId,
       correct: incCorrect,
       wrong: incWrong,

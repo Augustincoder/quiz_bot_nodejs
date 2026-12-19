@@ -204,6 +204,7 @@ function buildRoomPageKb(periodNum, currentBino, currentPage, totalPages, studen
 }
 
 async function cmdJadval(ctx, options = {}) {
+  const opts = (options && typeof options === 'object') ? options : {};
   await safeAnswerCb(ctx);
   const rawClass = await dbService.getUserClass(ctx.from.id);
   if (!rawClass) {
@@ -212,8 +213,8 @@ async function cmdJadval(ctx, options = {}) {
   }
   const className = edupageService.getCanonicalGroupName(rawClass) || rawClass;
 
-  const currentDay = options.nowOverride
-    ? getTashkentDayOfWeek(options.nowOverride)
+  const currentDay = opts.nowOverride
+    ? getTashkentDayOfWeek(opts.nowOverride)
     : getTashkentDayOfWeek();
 
   let observanceBanner = '';
@@ -224,7 +225,7 @@ async function cmdJadval(ctx, options = {}) {
       { chatId: ctx.chat?.id, isGroup: ctx.chat?.type !== 'private' }
     );
     if (holidaysEnabled) {
-      const todayIso = holidayService.toTashkentIsoDate(options.nowOverride || new Date());
+      const todayIso = holidayService.toTashkentIsoDate(opts.nowOverride || new Date());
       const todayStatus = await holidayService.getDateStatus(todayIso);
       if (todayStatus.isDayOff && !todayStatus.isSunday) {
         const holidayText = holidayService.formatHolidayGreetingMessage(todayStatus, { groupName: className });
@@ -1022,7 +1023,7 @@ async function onCustomTimeInput(ctx) {
 }
 
 function register(bot) {
-  bot.command('jadval', cmdJadval);
+  bot.command('jadval', (ctx) => cmdJadval(ctx));
   bot.command('hafta', cmdHafta);
   bot.command('xonalar', cmdXonalar);
   bot.command('timetable', cmdTimetable);
@@ -1030,7 +1031,7 @@ function register(bot) {
   bot.command(['settings', 'sozlamalar', 'notify_settings'], cbNotifySettings);
 
   // Reply Keyboard triggers
-  bot.hears('📅 Bugungi jadval', cmdJadval);
+  bot.hears('📅 Bugungi jadval', (ctx) => cmdJadval(ctx));
   bot.hears('🖼 Haftalik jadval', cmdHafta);
   bot.hears('🏢 Bo\'sh xonalar', cmdXonalar);
   bot.hears('⚙️ Guruhni sozlash', cmdTimetableHelp);
@@ -1038,7 +1039,7 @@ function register(bot) {
 
   // Inline Button triggers
   bot.action('schedule_menu', cmdTimetable);
-  bot.action('schedule_today', cmdJadval);
+  bot.action('schedule_today', (ctx) => cmdJadval(ctx));
   bot.action('schedule_week', cmdHafta);
   bot.action('schedule_rooms', cmdXonalar);
   bot.action('schedule_settings', cmdTimetableHelp);

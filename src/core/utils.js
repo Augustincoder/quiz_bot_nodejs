@@ -149,6 +149,13 @@ const resetUserFlows = async (userId, ctx) => {
       const { clearWmTimer } = require('../handlers/quizGame');
       clearWmTimer(uid);
     } catch {}
+    try {
+      const { quizOpTracker } = require('../domain/quiz/QuizStateMachine');
+      quizOpTracker.cancelOperations(uid);
+      if (ctx?.chat?.id && String(ctx.chat.id) !== String(uid)) {
+        quizOpTracker.cancelOperations(ctx.chat.id);
+      }
+    } catch {}
   }
 };
 const updateData = async (ctx, patch) => {

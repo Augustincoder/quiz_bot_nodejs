@@ -438,16 +438,26 @@ function initWorkers(bot, scheduleService) {
   const sessionService = require('../services/sessionService');
   const quizTimerWorker = new Worker('quizTimerQueue', async (job) => {
     if (job.data?.isMarathonWait) {
-      const { chatId } = job.data;
+      const { chatId, attemptId, expectedBlockIdx } = job.data;
       const session = await sessionService.getActiveTest(chatId);
-      if (session && session.isMarathon && session.questionState === 'PREPARING') {
+      if (
+        session &&
+        session.isMarathon &&
+        session.questionState === 'PREPARING' &&
+        (!attemptId || !session.attemptId || session.attemptId === attemptId) &&
+        (expectedBlockIdx == null || session.currentBlockIdx === expectedBlockIdx)
+      ) {
+        // Q-13: Set forceStopped & explicit finishReason so next block is never prepared again
+        session.forceStopped = true;
+        session.finishReason = 'MARATHON_WAIT_TIMEOUT';
+        await sessionService.setActiveTest(chatId, session);
         const { finishTest } = require('../handlers/coreQuiz');
         await finishTest(chatId, bot.telegram);
       }
       return;
     }
-    const { chatId, expectedIdx, pollId } = job.data;
-    await quizGame.questionTimeout(chatId, expectedIdx, pollId, bot.telegram);
+    const { chatId, expectedIdx, pollId, attemptId } = job.data;
+    await quizGame.questionTimeout(chatId, expectedIdx, pollId, bot.telegram, attemptId || null);
   }, {
     connection: quizTimerWorkerConn,
     concurrency: 25,

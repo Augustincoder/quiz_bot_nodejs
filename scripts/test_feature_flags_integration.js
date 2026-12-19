@@ -125,7 +125,7 @@ async function runTests() {
   );
   const adminFinishButtons = sentAdminMsg.opts.reply_markup.inline_keyboard.flat();
   assert(
-    adminFinishButtons.some(b => b.callback_data === 'my_group_quiz_result'),
+    adminFinishButtons.some(b => b.callback_data === 'my_group_quiz_result' || String(b.callback_data || '').startsWith('my_group_quiz_result:')),
     'Admin podium MUST contain ephemeral result button (my_group_quiz_result)'
   );
 
@@ -193,7 +193,7 @@ async function runTests() {
   assert(!sentNormalMsgPublic.text.includes('Dilshod'), 'Public podium must hide 4th user');
   const normalFinishButtonsPublic = sentNormalMsgPublic.opts.reply_markup.inline_keyboard.flat();
   assert(
-    normalFinishButtonsPublic.some(b => b.callback_data === 'my_group_quiz_result'),
+    normalFinishButtonsPublic.some(b => b.callback_data === 'my_group_quiz_result' || String(b.callback_data || '').startsWith('my_group_quiz_result:')),
     'Public podium must contain ephemeral button for normal users'
   );
 

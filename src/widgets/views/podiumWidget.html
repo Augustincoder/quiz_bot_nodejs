@@ -571,16 +571,24 @@
       document.getElementById('my-correct').textContent = (personal.correct !== undefined) ? (personal.correct + ' ta') : '-';
       document.getElementById('my-time').textContent = personal.timeFormatted || personal.time || '-';
 
-      const pctVal = personal.accuracy !== undefined
-        ? Number(personal.accuracy)
-        : (personal.correct ? Math.min(100, Number(personal.correct) * 10) : 75);
-      const safePct = Math.max(0, Math.min(100, isNaN(pctVal) ? 0 : pctVal));
-      document.getElementById('accuracy-pct').textContent = safePct + '%';
+      const hasAccuracy = personal.accuracy !== undefined &&
+        personal.accuracy !== null &&
+        personal.accuracy !== '' &&
+        !isNaN(Number(personal.accuracy));
       const circumference = 188.5;
-      const offset = circumference - (safePct / 100) * circumference;
       const ringEl = document.getElementById('accuracy-ring');
-      if (ringEl) {
-        setTimeout(() => { ringEl.style.strokeDashoffset = String(offset); }, 120);
+      if (hasAccuracy) {
+        const safePct = Math.max(0, Math.min(100, Math.round(Number(personal.accuracy))));
+        document.getElementById('accuracy-pct').textContent = safePct + '%';
+        const offset = circumference - (safePct / 100) * circumference;
+        if (ringEl) {
+          setTimeout(() => { ringEl.style.strokeDashoffset = String(offset); }, 120);
+        }
+      } else {
+        document.getElementById('accuracy-pct').textContent = '—';
+        if (ringEl) {
+          ringEl.style.strokeDashoffset = String(circumference);
+        }
       }
 
       if (personal.advice) {

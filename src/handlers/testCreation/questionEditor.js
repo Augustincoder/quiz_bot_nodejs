@@ -348,7 +348,9 @@ async function cbPreviewGrid(ctx, targetPage = null) {
     editing_question_index: undefined,
     fixing_error_index: undefined,
   });
-  const page = targetPage !== null
+  // BUG-012: Telegraf passes `next` function as 2nd arg; only accept non-negative integer
+  const hasExplicitPage = typeof targetPage === "number" && Number.isInteger(targetPage) && targetPage >= 0;
+  const page = hasExplicitPage
     ? targetPage
     : (parseInt(parseSuffix(ctx.callbackQuery?.data, "preview_grid_"), 10) || 0);
   const data = await getData(ctx);

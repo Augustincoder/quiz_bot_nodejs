@@ -14,8 +14,17 @@ const {
 const {
   prepareShuffledQuestions,
   shuffleArray,
-  deepClone,
+  sampleQuestions,
+  isValidQuizQuestion,
 } = require("../core/questionUtils");
+const {
+  QUIZ_STATES,
+  generateOpId,
+  createQuizSessionFields,
+  bumpRevision,
+  pauseSessionTiming,
+  resumeSessionTiming,
+} = require("../domain/quiz/QuizStateMachine");
 const {
   safeEdit,
   safeDelete,
@@ -140,13 +149,22 @@ async function initAndStartTest(
     testData.block_name ||
     (String(testId).startsWith("ugc_") ? "Maxsus Test" : `${testId}-Blok`);
 
+  const isUgc = String(testId).startsWith("ugc_") || Boolean(testData?.creator_id) || Boolean(testData?.subject_id);
+  const trackingFields = createQuizSessionFields({
+    isUgc,
+    segmentStartedAt: chatType === "private" ? null : Date.now(),
+  });
+  const attemptId = trackingFields.attemptId;
+
   await sessionService.setActiveTest(chatId, {
+    ...trackingFields,
     chatType,
     initiatorId,
     subjectKey,
     testId,
     subjectId: testData?.subject_id || null,
     creatorId: testData?.creator_id || null,
+    isUgc,
     blockName: blockName,
     sessionQuestions: sessionQ,
     qIdx: 0,
@@ -161,7 +179,7 @@ async function initAndStartTest(
     finished: false,
     status: "preparing",
     transitionLock: null,
-    questionState: "PREPARING",
+    questionState: QUIZ_STATES.PREPARING,
     isMarathon: Boolean(testData?.isMarathon),
     marathonBlocks: Array.isArray(testData?.marathonBlocks) ? testData.marathonBlocks : [],
     currentBlockIdx: Number(testData?.currentBlockIdx) || 0,
@@ -175,8 +193,8 @@ async function initAndStartTest(
       reply_markup: {
         inline_keyboard: [
           [
-            { text: "▶️ Boshlash", callback_data: "user_ready_start" },
-            { text: "❌ Bekor qilish", callback_data: "force_finish" },
+            { text: "▶️ Boshlash", callback_data: safeCallbackData(`user_ready_start:${attemptId}`, 64) },
+            { text: "❌ Bekor qilish", callback_data: safeCallbackData(`force_finish:${attemptId}`, 64) },
           ],
         ],
       },
@@ -186,6 +204,8 @@ async function initAndStartTest(
     const session = await sessionService.getActiveTest(chatId);
     session.status = "running";
     session.startTime = Date.now();
+    session.segmentStartedAt = Date.now();
+    bumpRevision(session);
     await sessionService.setActiveTest(chatId, session);
     await sendNextQuestion(chatId, telegram);
   }
@@ -307,9 +327,8 @@ async function cbStartTest(ctx) {
             show_alert: true,
           })
           .catch(() => { });
-      const allQs = deepClone(allRaw);
-      shuffleArray(allQs);
-      testData = { questions: allQs.slice(0, 25), block_name: "Aralash Test", subject: subjName };
+      // BUG-001: sampleQuestions returns new uniformly sampled array without mutating global cache
+      testData = { questions: sampleQuestions(allRaw, 25), block_name: "Aralash Test", subject: subjName };
       testId = "mock";
     } else {
       const suffix = parseSuffix(ctx.callbackQuery.data, "start_test_");
@@ -643,12 +662,23 @@ async function cbUgcStart(ctx) {
 
 async function cbUserReadyStart(ctx) {
   const chatId = ctx.chat.id;
-  const unlock = await mutex.lock(`ready_start:${chatId}`);
+  const cbData = String(ctx.callbackQuery?.data || "");
+  const cbMatch = cbData.match(/^user_ready_start:([a-zA-Z0-9_-]+)$/);
+  const cbAttemptId = cbMatch ? cbMatch[1] : null;
+  const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     const session = await sessionService.getActiveTest(chatId);
     if (!session || session.status !== "preparing") {
       return ctx
         .answerCbQuery("⚠️ Test topilmadi yoki allaqachon boshlangan!", {
+          show_alert: true,
+        })
+        .catch(() => { });
+    }
+    // Q-01: Eski "Boshlash" tugmasi yangi preparing sessiyani boshlab yubormasligi kerak
+    if (cbAttemptId && session.attemptId && session.attemptId !== cbAttemptId) {
+      return ctx
+        .answerCbQuery("⚠️ Bu tugma eskirgan testga tegishli.", {
           show_alert: true,
         })
         .catch(() => { });
@@ -662,8 +692,13 @@ async function cbUserReadyStart(ctx) {
     }
 
     await ctx.answerCbQuery().catch(() => { });
+    const now = Date.now();
     session.status = "running";
-    session.startTime = Date.now();
+    session.startTime = now;
+    session.activeElapsedMs = 0;
+    session.segmentStartedAt = now;
+    session.pausedAt = null;
+    bumpRevision(session);
     await sessionService.setActiveTest(chatId, session);
 
     // Fan va blok nomini olish
@@ -730,10 +765,11 @@ async function cbStopTest(ctx) {
     } catch {
       /* silent */
     }
-    session.status = "paused";
+    pauseSessionTiming(session);
     await sessionService.setActiveTest(chatId, session);
     const total = session.sessionQuestions ? session.sessionQuestions.length : 0;
     const answered = session.qIdx || 0;
+    const att = session.attemptId ? `:${session.attemptId}` : "";
 
     const text =
       `⏸ <b>Test to'xtatib turildi (Pauza)!</b>\n\n` +
@@ -744,20 +780,20 @@ async function cbStopTest(ctx) {
       `<i>Nima qilamiz? Quyidagilardan birini tanlang:</i>`;
 
     const buttons = [
-      [Markup.button.callback("▶️ Davom etish", "pause_resume")],
+      [Markup.button.callback("▶️ Davom etish", safeCallbackData(`pause_resume${att}`, 64))],
       [
         Markup.button.callback(
           "🏁 Hozirgi natija bilan yakunlash",
-          "pause_finish",
+          safeCallbackData(`pause_finish${att}`, 64),
         ),
       ],
       [
         Markup.button.callback(
           "📥 Javonga saqlash (Keyin davom etish)",
-          "pause_shelf",
+          safeCallbackData(`pause_shelf${att}`, 64),
         ),
       ],
-      [Markup.button.callback("🗑 Butunlay bekor qilish", "force_finish")],
+      [Markup.button.callback("🗑 Butunlay bekor qilish", safeCallbackData(`force_finish${att}`, 64))],
     ];
 
     if (isCb) {
@@ -778,13 +814,17 @@ async function cbStopTest(ctx) {
 
 // ─── 2. DAVOM ETISH (Resume) ─────────────
 async function cbPauseResume(ctx) {
-  await ctx.answerCbQuery("▶️ Test davom etmoqda...").catch(() => { });
-  
+  const cbData = String(ctx.callbackQuery?.data || "");
+  const cbMatch = cbData.match(/^pause_resume:([a-zA-Z0-9_-]+)$/);
+  const cbAttemptId = cbMatch ? cbMatch[1] : null;
   const chatId = ctx.chat.id;
   const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     const session = await sessionService.getActiveTest(chatId);
     if (session && session.status === 'paused') {
+      if (cbAttemptId && session.attemptId && session.attemptId !== cbAttemptId) {
+        return ctx.answerCbQuery("⚠️ Bu tugma eskirgan testga tegishli.", { show_alert: true }).catch(() => {});
+      }
       if (ctx.chat?.type !== "private") {
         const { canManageLobbyOrGame } = require("./groupQuizLogic");
         const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
@@ -792,14 +832,17 @@ async function cbPauseResume(ctx) {
           return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini davom ettira oladi!", { show_alert: true }).catch(() => {});
         }
       }
+      await ctx.answerCbQuery("▶️ Test davom etmoqda...").catch(() => { });
       await safeDelete(ctx); // Pauza menyusini o'chiramiz
-      session.status = 'running';
-      session.consecutiveTimeouts = 0;
+      resumeSessionTiming(session);
       await sessionService.setActiveTest(chatId, session);
       const { sendNextQuestion } = require("./coreQuiz");
       await sendNextQuestion(chatId, ctx.telegram);
     } else if (!session) {
+      await ctx.answerCbQuery().catch(() => { });
       await safeEdit(ctx, "⚠️ Test sessiyasi topilmadi yoki eskirgan.", { parse_mode: "HTML" }).catch(() => {});
+    } else {
+      await ctx.answerCbQuery("⚠️ Bu tugma eskirgan testga tegishli.", { show_alert: true }).catch(() => {});
     }
   } catch (e) {
     console.error("cbPauseResume error:", e.message);
@@ -811,14 +854,18 @@ async function cbPauseResume(ctx) {
 // ─── 3. SHU YERDA YAKUNLASH VA NATIJANI KO'RISH (Finish) ─────────────
 async function cbPauseFinish(ctx) {
   const chatId = ctx.chat.id;
-  if (ctx.chat?.type !== "private") {
-    const session = await sessionService.getActiveTest(chatId);
-    if (session) {
-      const { canManageLobbyOrGame } = require("./groupQuizLogic");
-      const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
-      if (!canManage) {
-        return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini yakunlaya oladi!", { show_alert: true }).catch(() => {});
-      }
+  const cbData = String(ctx.callbackQuery?.data || "");
+  const cbMatch = cbData.match(/^pause_finish:([a-zA-Z0-9_-]+)$/);
+  const cbAttemptId = cbMatch ? cbMatch[1] : null;
+  const session = await sessionService.getActiveTest(chatId);
+  if (cbAttemptId && (!session || (session.attemptId && session.attemptId !== cbAttemptId))) {
+    return ctx.answerCbQuery("⚠️ Bu tugma eskirgan testga tegishli.", { show_alert: true }).catch(() => {});
+  }
+  if (ctx.chat?.type !== "private" && session) {
+    const { canManageLobbyOrGame } = require("./groupQuizLogic");
+    const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
+    if (!canManage) {
+      return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini yakunlaya oladi!", { show_alert: true }).catch(() => {});
     }
   }
   await ctx.answerCbQuery("🏁 Yakunlanmoqda...").catch(() => { });
@@ -831,13 +878,21 @@ async function cbPauseFinish(ctx) {
 
 // ─── 4. JAVONGA SAQLASH UCHUN TAYYORLASH (Shelf) ─────────────
 async function cbPauseShelf(ctx) {
-  await ctx.answerCbQuery("📥 Javon uchun tayyorlanmoqda...").catch(() => { });
+  const cbData = String(ctx.callbackQuery?.data || "");
+  const cbMatch = cbData.match(/^pause_shelf:([a-zA-Z0-9_-]+)$/);
+  const cbAttemptId = cbMatch ? cbMatch[1] : null;
   const chatId = ctx.chat.id;
   const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     const session = await sessionService.getActiveTest(chatId);
 
-    if (!session) return safeEdit(ctx, "⚠️ Faol test topilmadi.");
+    if (!session) {
+      await ctx.answerCbQuery().catch(() => { });
+      return safeEdit(ctx, "⚠️ Faol test topilmadi.");
+    }
+    if (cbAttemptId && session.attemptId && session.attemptId !== cbAttemptId) {
+      return ctx.answerCbQuery("⚠️ Bu tugma eskirgan testga tegishli.", { show_alert: true }).catch(() => {});
+    }
     if (ctx.chat?.type !== "private") {
       const { canManageLobbyOrGame } = require("./groupQuizLogic");
       const canManage = await canManageLobbyOrGame(ctx, chatId, ctx.from?.id, session.initiatorId);
@@ -845,18 +900,23 @@ async function cbPauseShelf(ctx) {
         return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini javonga saqlay oladi!", { show_alert: true }).catch(() => {});
       }
     }
+    await ctx.answerCbQuery("📥 Javon uchun tayyorlanmoqda...").catch(() => { });
 
     // Chala qolgan ma'lumotlarni yig'amiz
     let saveTestId = session.testId;
     if (saveTestId === "mock" || saveTestId === "adaptive" || saveTestId === "retry") {
       saveTestId = `${saveTestId}_${Date.now()}`;
     }
+    const pendingOpId = generateOpId();
     const shelfData = {
+      pendingOpId,
+      attemptId: session.attemptId || null,
       testId: saveTestId,
       testName: session.blockName || "Noma'lum blok",
       subject: session.subjectKey || "Noma'lum fan",
       subjectId: session.subjectId || null,
       creatorId: session.creatorId || null,
+      isUgc: Boolean(session.isUgc),
       questions: session.sessionQuestions || [],
       progress: {
         current_index: session.qIdx || 0,
@@ -865,12 +925,16 @@ async function cbPauseShelf(ctx) {
       },
     };
 
-    // 1. Redisga xavfsiz saqlaymiz
+    // 1. Redisga xavfsiz saqlaymiz (pendingOpId bilan ham)
+    const shelfSerialized = JSON.stringify(shelfData);
     await redisConnection
-      .set(`shelf_pending:${chatId}`, JSON.stringify(shelfData), "EX", 86400)
+      .set(`shelf_pending:${chatId}:${pendingOpId}`, shelfSerialized, "EX", 86400)
+      .catch(() => { });
+    await redisConnection
+      .set(`shelf_pending:${chatId}`, shelfSerialized, "EX", 86400)
       .catch(() => { });
 
-    // 2. Faol testni to'xtatamiz (deleteActiveTest esa executeSave da saqlash tasdiqlanganda o'chiriladi)
+    // 2. Faol testni to'xtatamiz (deleteActiveTest esa executeSave da attemptId mos bo'lsa o'chiriladi)
     if (session.pollId) {
       await sessionService.deletePollChat(session.pollId).catch(() => { });
       session.pollId = null;
@@ -878,11 +942,10 @@ async function cbPauseShelf(ctx) {
     try {
       const { cancelSessionTimer } = require("./coreQuiz");
       await cancelSessionTimer(session, chatId);
-      // Clean up active BullMQ timeout: quizTimerQueue.getJob(`timeout:${chatId}:${session.qIdx}`) handled via cancelSessionTimer
     } catch {
       /* silent */
     }
-    session.status = "paused";
+    pauseSessionTiming(session);
     await sessionService.setActiveTest(chatId, session).catch(() => {});
 
     await safeEdit(
@@ -894,7 +957,7 @@ async function cbPauseShelf(ctx) {
           [
             Markup.button.callback(
               "📥 Tasdiqlash va Javonga saqlash",
-              "shelf_save_init",
+              safeCallbackData(`shelf_save_init:${pendingOpId}`, 64),
             ),
           ],
           [Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")],
@@ -908,15 +971,49 @@ async function cbPauseShelf(ctx) {
 
 // ─── POST-TEST ACTIONS (ERROR REVIEW & MASTERY) ──────────────
 
+async function loadMistakesByResultId(chatId, resultId) {
+  if (resultId) {
+    try {
+      const raw = await redisConnection.get(`mistakes:${chatId}:${resultId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+  }
+  return (await lastMistakesCache.get(chatId)) || [];
+}
+
+async function loadMistakesMetaByResultId(chatId, resultId) {
+  if (resultId) {
+    try {
+      const raw = await redisConnection.get(`mistakes_meta:${chatId}:${resultId}`);
+      if (raw) return JSON.parse(raw);
+    } catch {}
+  }
+  try {
+    const raw = await redisConnection.get(`mistakes_meta:${chatId}`);
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return null;
+}
+
 async function cbReviewMistakes(ctx) {
   await ctx.answerCbQuery().catch(() => { });
 
+  const cbData = String(ctx.callbackQuery?.data || "");
+  let resultId = null;
   let page = 0;
-  // Regex orqali page ni xavfsiz ajratib olamiz
-  const match = ctx.callbackQuery.data.match(/review_mistakes_(\d+)/);
-  if (match) page = parseInt(match[1], 10);
+  const matchScoped = cbData.match(/^review_mistakes:([a-zA-Z0-9_-]+):(\d+)$/);
+  if (matchScoped) {
+    resultId = matchScoped[1];
+    page = parseInt(matchScoped[2], 10);
+  } else {
+    const match = cbData.match(/review_mistakes_(\d+)/);
+    if (match) page = parseInt(match[1], 10);
+  }
 
-  const mistakes = (await lastMistakesCache.get(ctx.chat.id)) || [];
+  const mistakes = await loadMistakesByResultId(ctx.chat.id, resultId);
   if (!mistakes.length) {
     return ctx
       .answerCbQuery("🎉 Bu testda xato yo'q edi!", { show_alert: true })
@@ -946,14 +1043,14 @@ async function cbReviewMistakes(ctx) {
     navRow.push(
       Markup.button.callback(
         "⬅️ Oldingi 5 ta",
-        `review_mistakes_${validPage - 1}`,
+        resultId ? safeCallbackData(`review_mistakes:${resultId}:${validPage - 1}`, 64) : `review_mistakes_${validPage - 1}`,
       ),
     );
   if (validPage < totalPages - 1)
     navRow.push(
       Markup.button.callback(
         "Keyingi 5 ta ➡️",
-        `review_mistakes_${validPage + 1}`,
+        resultId ? safeCallbackData(`review_mistakes:${resultId}:${validPage + 1}`, 64) : `review_mistakes_${validPage + 1}`,
       ),
     );
 
@@ -962,20 +1059,19 @@ async function cbReviewMistakes(ctx) {
   buttons.push([
     Markup.button.callback(
       "🤖 AI Tutor: Shu 5 ta xatoni tahlil qilish",
-      `ai_explain_mistakes_${validPage}`,
+      resultId ? safeCallbackData(`ai_explain_mistakes:${resultId}:${validPage}`, 64) : `ai_explain_mistakes_${validPage}`,
     ),
   ]);
 
-  const metaRaw = await redisConnection.get(`mistakes_meta:${ctx.chat.id}`).catch(() => null);
-  const meta = metaRaw ? JSON.parse(metaRaw) : null;
+  const meta = await loadMistakesMetaByResultId(ctx.chat.id, resultId);
   let backBtn;
-  const { safeCallbackData } = require("../core/utils");
+  const { safeCallbackData: safeCb } = require("../core/utils");
   if (meta?.isUgc) {
     backBtn = meta.subjectId
-      ? Markup.button.callback("🔙 Fan bloklariga qaytish", safeCallbackData(`ugc_subj_${meta.subjectId}`, 64))
+      ? Markup.button.callback("🔙 Fan bloklariga qaytish", safeCb(`ugc_subj_${meta.subjectId}`, 64))
       : Markup.button.callback("🔙 Mening testlarim", "my_tests");
   } else if (meta?.subjectKey && meta.subjectKey !== "main") {
-    backBtn = Markup.button.callback("🔙 Fan menyusiga qaytish", safeCallbackData(`post_subj_${meta.subjectKey}`, 64));
+    backBtn = Markup.button.callback("🔙 Fan menyusiga qaytish", safeCb(`post_subj_${meta.subjectKey}`, 64));
   } else {
     backBtn = Markup.button.callback("🏠 Asosiy Menyu", "post_main");
   }
@@ -994,11 +1090,13 @@ async function cbWorkMistakesMenu(ctx) {
   try {
     await ctx.answerCbQuery().catch(() => { });
 
-    const metaRaw = await redisConnection.get(`mistakes_meta:${ctx.chat.id}`).catch(() => null);
-    const meta = metaRaw ? JSON.parse(metaRaw) : null;
-    const subjectKey = meta?.subjectKey || ctx.callbackQuery.data.replace("wm_menu_", "") || "general";
+    const cbData = String(ctx.callbackQuery?.data || "");
+    const scopedMatch = cbData.match(/^wm_menu:([a-zA-Z0-9_-]+)$/);
+    const resultId = scopedMatch ? scopedMatch[1] : null;
+    const meta = await loadMistakesMetaByResultId(ctx.chat.id, resultId);
+    const subjectKey = meta?.subjectKey || (resultId ? "general" : cbData.replace("wm_menu_", "")) || "general";
 
-    const mistakes = (await lastMistakesCache.get(ctx.chat.id)) || [];
+    const mistakes = await loadMistakesByResultId(ctx.chat.id, resultId);
     if (!mistakes || mistakes.length === 0)
       return ctx
         .answerCbQuery("🎉 Xatolar topilmadi!", { show_alert: true })
@@ -1011,7 +1109,12 @@ async function cbWorkMistakesMenu(ctx) {
       backLabel = meta.subjectId ? "🔙 Fan bloklariga" : "🔙 Mening testlarim";
     }
 
-    const { safeCallbackData } = require("../core/utils");
+    const inlineCb = resultId
+      ? safeCallbackData(`wm_start_inline:${resultId}`, 64)
+      : safeCallbackData(`wm_start_inline_${subjectKey}`, 64);
+    const quizCb = resultId
+      ? safeCallbackData(`wm_start_quiz:${resultId}`, 64)
+      : safeCallbackData(`wm_start_quiz_${subjectKey}`, 64);
 
     await safeEdit(
       ctx,
@@ -1022,13 +1125,13 @@ async function cbWorkMistakesMenu(ctx) {
           [
             Markup.button.callback(
               "🕹 Interaktiv Rejim",
-              safeCallbackData(`wm_start_inline_${subjectKey}`, 64),
+              inlineCb,
             ),
           ],
           [
             Markup.button.callback(
               "📊 Klassik Quiz",
-              safeCallbackData(`wm_start_quiz_${subjectKey}`, 64),
+              quizCb,
             ),
           ],
           [
@@ -1049,15 +1152,19 @@ async function cbWmStartQuiz(ctx) {
   await ctx.answerCbQuery().catch(() => { });
   const chatId = ctx.chat.id;
 
-  const metaRaw = await redisConnection.get(`mistakes_meta:${chatId}`).catch(() => null);
-  const meta = metaRaw ? JSON.parse(metaRaw) : null;
-  const subjectKey = meta?.subjectKey || ctx.callbackQuery.data.replace("wm_start_quiz_", "") || "general";
+  const cbData = String(ctx.callbackQuery?.data || "");
+  const scopedMatch = cbData.match(/^wm_start_quiz:([a-zA-Z0-9_-]+)$/);
+  const resultId = scopedMatch ? scopedMatch[1] : null;
+  const meta = await loadMistakesMetaByResultId(chatId, resultId);
+  const subjectKey = meta?.subjectKey || (resultId ? "general" : cbData.replace("wm_start_quiz_", "")) || "general";
 
-  const mistakes = (await lastMistakesCache.get(chatId)) || [];
+  const rawMistakes = await loadMistakesByResultId(chatId, resultId);
+  // Q-18: Faqat >= 2 ta yaroqli varianti bo'lgan savollarni qayta ishlashga qo'shamiz
+  const mistakes = rawMistakes.filter((q) => isValidQuizQuestion(q));
 
   // UX Xato: Agar mistakes bo'lmasa bot indamay qolmasligi kerak
   if (!mistakes.length) {
-    return ctx.reply("⚠️ Kechirasiz, xatoliklar ro'yxati xotiradan topilmadi yoki eskirgan.", backToMainKb());
+    return ctx.reply("⚠️ Kechirasiz, yaroqli xatoliklar ro'yxati xotiradan topilmadi yoki eskirgan.", backToMainKb());
   }
 
   await safeDelete(ctx);
@@ -1093,13 +1200,16 @@ async function cbWmStartInline(ctx) {
       .catch(() => { });
     const chatId = ctx.chat.id;
 
-    const metaRaw = await redisConnection.get(`mistakes_meta:${chatId}`).catch(() => null);
-    const meta = metaRaw ? JSON.parse(metaRaw) : null;
-    const subjectKey = meta?.subjectKey || ctx.callbackQuery.data.replace("wm_start_inline_", "") || "general";
+    const cbData = String(ctx.callbackQuery?.data || "");
+    const scopedMatch = cbData.match(/^wm_start_inline:([a-zA-Z0-9_-]+)$/);
+    const resultId = scopedMatch ? scopedMatch[1] : null;
+    const meta = await loadMistakesMetaByResultId(chatId, resultId);
+    const subjectKey = meta?.subjectKey || (resultId ? "general" : cbData.replace("wm_start_inline_", "")) || "general";
 
-    const mistakes = (await lastMistakesCache.get(chatId)) || [];
+    const rawMistakes = await loadMistakesByResultId(chatId, resultId);
+    const mistakes = rawMistakes.filter((q) => q && Array.isArray(q.options) && q.options.filter((o) => String(o ?? "").trim().length > 0).length >= 2);
     if (!mistakes || mistakes.length === 0) {
-      return ctx.answerCbQuery("⚠️ Xatoliklar topilmadi yoki vaqti tugagan!", { show_alert: true }).catch(() => { });
+      return ctx.answerCbQuery("⚠️ Yaroqli xatoliklar topilmadi yoki vaqti tugagan!", { show_alert: true }).catch(() => { });
     }
 
     const stateData = {
@@ -1180,19 +1290,19 @@ async function sendNextInlineMistake(ctx) {
     const q = queue[0];
     const qText = q.question || "Savol matni yo'q";
 
-    // Variantlarni xavfsiz tiklash
-    let options = q.options;
-    let correctIdx = q.correct_index;
+    // Q-18: Variantlari yetarli bo'lmagan savol uchun sun'iy "Variant B" yaratmaymiz — tashlab o'tamiz
+    let options = Array.isArray(q.options)
+      ? q.options.map((o) => String(o ?? "").trim()).filter(Boolean)
+      : [];
+    let correctIdx = typeof q.correct_index === "number" ? q.correct_index : 0;
 
-    if (!options || options.length === 0) {
-      let wrongAns = String(q.wrong_ans || '').trim();
-      if (!wrongAns || wrongAns.includes("Vaqt tugadi")) {
-        wrongAns = "Variant B";
-      }
-      options = [String(q.correct_ans), wrongAns];
-      // Aralashtirish (Shuffle)
-      options.sort(() => Math.random() - 0.5);
-      correctIdx = options.indexOf(String(q.correct_ans));
+    if (options.length < 2) {
+      state.queue.shift();
+      await redisConnection.set(`wm_state:${chatId}`, JSON.stringify(state), "EX", 3600);
+      return sendNextInlineMistake(ctx);
+    }
+    if (correctIdx < 0 || correctIdx >= options.length) {
+      correctIdx = 0;
     }
 
     // Taymerni yangilab saqlaymiz (15 soniya shundan boshlab hisoblanadi)
@@ -1439,12 +1549,15 @@ async function cbWmStop(ctx) {
 // AI Tutor Endi faqat kerakli sahifani tahlil qiladi
 async function cbAiExplainMistakes(ctx) {
   await ctx.answerCbQuery().catch(() => { });
+  const cbData = String(ctx.callbackQuery?.data || "");
+  let resultId = null;
   let page = 0;
-  if (ctx.callbackQuery.data.startsWith("ai_explain_mistakes_")) {
-    page = parseInt(
-      ctx.callbackQuery.data.replace("ai_explain_mistakes_", ""),
-      10,
-    );
+  const scopedMatch = cbData.match(/^ai_explain_mistakes:([a-zA-Z0-9_-]+):(\d+)$/);
+  if (scopedMatch) {
+    resultId = scopedMatch[1];
+    page = parseInt(scopedMatch[2], 10);
+  } else if (cbData.startsWith("ai_explain_mistakes_")) {
+    page = parseInt(cbData.replace("ai_explain_mistakes_", ""), 10);
   }
   const chatId = ctx.from?.id || ctx.chat?.id;
   const userId = ctx.from?.id;
@@ -1454,7 +1567,7 @@ async function cbAiExplainMistakes(ctx) {
     return ctx.answerCbQuery("📊 AI tahlil limitingiz tugagan. Iltimos, keyinroq urinib ko'ring.", { show_alert: true }).catch(() => {});
   }
 
-  const mistakes = (await lastMistakesCache.get(chatId)) || [];
+  const mistakes = await loadMistakesByResultId(chatId, resultId);
   if (!mistakes || mistakes.length === 0) {
     return ctx.answerCbQuery("⚠️ Xatoliklar topilmadi yoki vaqti tugagan!", { show_alert: true }).catch(() => { });
   }
@@ -1575,14 +1688,19 @@ async function resumeTestFromShelf(ctx, savedTest) {
     const correctCount = isCompleted ? 0 : (prog.correct || 0);
     const mistakesList = isCompleted ? [] : (prog.mistakes || []);
 
+    const trackingFields = createQuizSessionFields({
+      isUgc: Boolean(savedTest.isUgc) || String(savedTest.testId).startsWith("ugc_") || Boolean(savedTest.subjectId),
+      segmentStartedAt: Date.now(),
+    });
     await sessionService.setActiveTest(chatId, {
+      ...trackingFields,
       chatType: "private",
       initiatorId: ctx.from.id,
       subjectKey: savedTest.subject,
       testId: savedTest.testId,
       subjectId: savedTest.subjectId || null,
       creatorId: savedTest.creatorId || null,
-      isUgc: Boolean(savedTest.isUgc) || String(savedTest.testId).startsWith("ugc_") || Boolean(savedTest.subjectId),
+      isUgc: trackingFields.sourceType === "ugc",
       shelfFolder: savedTest.folderName || null,
       blockName: savedTest.testName,
       sessionQuestions: isCompleted ? prepareShuffledQuestions(savedTest.questions) : savedTest.questions,
@@ -1625,12 +1743,19 @@ async function resumeTestFromShelf(ctx, savedTest) {
 }
 // ─── MAJBURIY TO'XTATISH (FORCE FINISH) ───
 async function cbForceFinish(ctx) {
-  await ctx.answerCbQuery("🛑 Test yakunlanmoqda...").catch(() => { });
+  const cbData = String(ctx.callbackQuery?.data || "");
+  const cbMatch = cbData.match(/^force_finish:([a-zA-Z0-9_-]+)$/);
+  const cbAttemptId = cbMatch ? cbMatch[1] : null;
   const chatId = ctx.chat.id;
   const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     // 1. Faol test sessiyasini topib, barcha harakatlarni muzlatamiz
     const session = await sessionService.getActiveTest(chatId);
+    if (cbAttemptId && (!session || (session.attemptId && session.attemptId !== cbAttemptId))) {
+      // Q-02: Eski "Bekor qilish" tugmasi yangi faol testni to'xtatib qo'ymasligi kerak
+      return ctx.answerCbQuery("⚠️ Bu tugma eskirgan testga tegishli.", { show_alert: true }).catch(() => {});
+    }
+    await ctx.answerCbQuery("🛑 Test yakunlanmoqda...").catch(() => { });
     if (session) {
       if (ctx.chat?.type !== "private") {
         const { canManageLobbyOrGame } = require("./groupQuizLogic");
@@ -1674,12 +1799,17 @@ async function cbForceFinish(ctx) {
 
 // ─── RESUME TEST ─────────────────────────────────────────────
 async function cbResumeTest(ctx) {
-  await ctx.answerCbQuery("Davom etamiz...").catch(() => {});
+  const cbData = String(ctx.callbackQuery?.data || "");
+  const cbMatch = cbData.match(/^resume_test:([a-zA-Z0-9_-]+)$/);
+  const cbAttemptId = cbMatch ? cbMatch[1] : null;
   const chatId = ctx.chat?.id || ctx.from?.id;
-  
+
   const unlock = await mutex.lock(`poll:${chatId}`);
   try {
     const session = await sessionService.getActiveTest(chatId);
+    if (cbAttemptId && (!session || (session.attemptId && session.attemptId !== cbAttemptId))) {
+      return ctx.answerCbQuery("⚠️ Bu tugma eskirgan testga tegishli.", { show_alert: true }).catch(() => {});
+    }
     if (session && session.status === 'paused') {
       if (ctx.chat?.type !== "private") {
         const { canManageLobbyOrGame } = require("./groupQuizLogic");
@@ -1688,12 +1818,14 @@ async function cbResumeTest(ctx) {
           return ctx.answerCbQuery("⚠️ Guruhda testni faqat tashabbuskor yoki guruh admini davom ettira oladi!", { show_alert: true }).catch(() => {});
         }
       }
+      await ctx.answerCbQuery("Davom etamiz...").catch(() => {});
       await ctx.deleteMessage().catch(() => {});
-      session.status = 'running';
-      session.consecutiveTimeouts = 0;
+      resumeSessionTiming(session);
       await sessionService.setActiveTest(chatId, session);
       const { sendNextQuestion } = require("./coreQuiz");
       await sendNextQuestion(chatId, ctx.telegram);
+    } else {
+      await ctx.answerCbQuery().catch(() => {});
     }
   } catch (e) {
     console.error("cbResumeTest error:", e.message);
@@ -1702,49 +1834,97 @@ async function cbResumeTest(ctx) {
   }
 }
 
+// ─── MARATHON CONTINUATION (Q-12) ─────────────────────────────
+async function cbMarathonContinue(ctx) {
+  await ctx.answerCbQuery("🏃‍♂️ Keyingi marafon bloki yuklanmoqda...").catch(() => {});
+  const chatId = ctx.chat?.id || ctx.from?.id;
+  const cbData = String(ctx.callbackQuery?.data || "");
+  const match = cbData.match(/^marathon_cont_([a-zA-Z0-9_-]+)$/);
+  if (!match) return;
+  const contId = match[1];
+
+  const raw = await redisConnection.get(`marathon_next:${chatId}:${contId}`).catch(() => null);
+  if (!raw) {
+    return ctx.answerCbQuery("⚠️ Marafon davom ettirish havolasi eskirgan.", { show_alert: true }).catch(() => {});
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return ctx.answerCbQuery("⚠️ Marafon ma'lumotlari buzilgan.", { show_alert: true }).catch(() => {});
+  }
+
+  const nextBlock = Array.isArray(payload.marathonBlocks) ? payload.marathonBlocks[payload.nextBlockIdx] : null;
+  if (!nextBlock) {
+    return ctx.answerCbQuery("✅ Barcha marafon bloklari yakunlangan!", { show_alert: true }).catch(() => {});
+  }
+
+  const unlock = await mutex.lock(`start_test:${chatId}`);
+  try {
+    if (await checkActiveTestConflict(ctx, chatId)) return;
+    await safeDelete(ctx);
+    const nextTestId = payload.isOfficial
+      ? (nextBlock.id || nextBlock.test_id)
+      : `ugc_${nextBlock.id || nextBlock.test_id}`;
+    const testData = {
+      ...nextBlock,
+      subject_id: payload.subjectId || nextBlock.subject_id || null,
+      creator_id: payload.creatorId || nextBlock.creator_id || null,
+      isMarathon: true,
+      marathonBlocks: payload.marathonBlocks,
+      currentBlockIdx: payload.nextBlockIdx,
+    };
+    await initAndStartTest(chatId, ctx.telegram, payload.subjectKey, nextTestId, testData, ctx.from.id, "private");
+  } finally {
+    unlock();
+  }
+}
+
 // ─── REGISTER ────────────────────────────────────────────────
 function register(bot) {
-  bot.action("official_tests", cbOfficialTests);
-  bot.action("menu_test", cbOfficialTests);
-  bot.action(/^subj_/, cbSubject);
-  bot.action(/^page_/, cbPage);
-  bot.action(/^start_test_/, cbStartTest);
-  bot.action(/^mock_/, cbStartTest);
-  bot.action(/^ugc_start_/, cbUgcStart);
+  bot.action("official_tests", (ctx) => cbOfficialTests(ctx));
+  bot.action("menu_test", (ctx) => cbOfficialTests(ctx));
+  bot.action(/^subj_/, (ctx) => cbSubject(ctx));
+  bot.action(/^page_/, (ctx) => cbPage(ctx));
+  bot.action(/^start_test_/, (ctx) => cbStartTest(ctx));
+  bot.action(/^mock_/, (ctx) => cbStartTest(ctx));
+  bot.action(/^ugc_start_/, (ctx) => cbUgcStart(ctx));
   bot.action(/^ugc_subj_/, cbUgcSubj);
-  bot.action("room_ready", cbRoomReady);
-  bot.action("room_start", cbRoomStart);
-  bot.action("room_cancel", cbRoomCancel);
+  bot.action("room_ready", (ctx) => cbRoomReady(ctx));
+  bot.action("room_start", (ctx) => cbRoomStart(ctx));
+  bot.action("room_cancel", (ctx) => cbRoomCancel(ctx));
   const groupQuizLogic = require("./groupQuizLogic");
-  bot.action("room_toggle_auto", groupQuizLogic.cbRoomToggleAuto);
-  bot.action("user_ready_start", cbUserReadyStart);
-  bot.action("resume_test", cbResumeTest);
+  bot.action("room_toggle_auto", (ctx) => groupQuizLogic.cbRoomToggleAuto(ctx));
+  bot.action(/^user_ready_start(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbUserReadyStart(ctx));
+  bot.action(/^resume_test(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbResumeTest(ctx));
 
-  bot.action(/^wm_menu_/, cbWorkMistakesMenu);
-  bot.action(/^wm_start_inline_/, cbWmStartInline);
-  bot.action(/^wm_start_quiz_/, cbWmStartQuiz);
-  bot.action(/^wm_ans_/, cbWmAns);
-  bot.action("wm_next", cbWmNext);
+  bot.action(/^wm_menu[_:]/, (ctx) => cbWorkMistakesMenu(ctx));
+  bot.action(/^wm_start_inline[_:]/, (ctx) => cbWmStartInline(ctx));
+  bot.action(/^wm_start_quiz[_:]/, (ctx) => cbWmStartQuiz(ctx));
+  bot.action(/^wm_ans_/, (ctx) => cbWmAns(ctx));
+  bot.action("wm_next", (ctx) => cbWmNext(ctx));
   bot.action("wm_stop", cbWmStop);
 
-  bot.action("post_main", cbPostMain);
-  bot.action(/^post_subj_/, cbPostSubj);
-  bot.action(/^post_start_/, cbPostStart);
-  bot.action(/^adaptive_/, cbAdaptiveTest);
-  bot.action(/^adp_run_/, cbAdaptiveRun);
-  bot.action("room_next_block", cbRoomNextBlock);
+  bot.action("post_main", (ctx) => cbPostMain(ctx));
+  bot.action(/^post_subj_/, (ctx) => cbPostSubj(ctx));
+  bot.action(/^post_start_/, (ctx) => cbPostStart(ctx));
+  bot.action(/^adaptive_/, (ctx) => cbAdaptiveTest(ctx));
+  bot.action(/^adp_run_/, (ctx) => cbAdaptiveRun(ctx));
+  bot.action("room_next_block", (ctx) => cbRoomNextBlock(ctx));
+  bot.action(/^marathon_cont_/, (ctx) => cbMarathonContinue(ctx));
 
-  bot.action("force_finish", cbForceFinish);
-  bot.action("pause_resume", cbPauseResume);
-  bot.action("pause_finish", cbPauseFinish);
-  bot.action("pause_shelf", cbPauseShelf);
+  bot.action(/^force_finish(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbForceFinish(ctx));
+  bot.action(/^pause_resume(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbPauseResume(ctx));
+  bot.action(/^pause_finish(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbPauseFinish(ctx));
+  bot.action(/^pause_shelf(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbPauseShelf(ctx));
 
   // Mistakes review & AI Tutor actions
-  bot.action(/^review_mistakes/, cbReviewMistakes);
-  bot.action(/^ai_explain_mistakes/, cbAiExplainMistakes);
+  bot.action(/^review_mistakes/, (ctx) => cbReviewMistakes(ctx));
+  bot.action(/^ai_explain_mistakes/, (ctx) => cbAiExplainMistakes(ctx));
 
-  // Group quiz results & ephemeral analysis (Telegram 10.4)
-  bot.action("my_group_quiz_result", cbMyGroupQuizResult);
+  // Group quiz results & ephemeral analysis (Telegram 10.4) — wrapped to prevent `next` arg bug (BUG-012)
+  bot.action(/^my_group_quiz_result(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbMyGroupQuizResult(ctx));
 }
 
 module.exports = {
@@ -1754,6 +1934,14 @@ module.exports = {
   handlePollAnswer,
   questionTimeout,
   cbStopTest,
+  cbPauseResume,
+  cbPauseFinish,
+  cbPauseShelf,
+  cbForceFinish,
+  cbResumeTest,
+  cbUserReadyStart,
+  cbStartTest,
+  cbMarathonContinue,
   cbReviewMistakes,
   cbAiExplainMistakes,
   cbAdaptiveTest,

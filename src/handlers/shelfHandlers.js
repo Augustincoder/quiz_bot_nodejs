@@ -20,7 +20,13 @@ async function cbShelfSaveInit(ctx) {
   const chatId = ctx.chat.id;
 
   try {
-    const rawData = await redisConnection.get(`shelf_pending:${chatId}`);
+    // Q-10: Agar tugma pendingOpId bilan bog'langan bo'lsa, aynan shu testni olamiz
+    const cbData = String(ctx.callbackQuery?.data || "");
+    const opMatch = cbData.match(/^shelf_save_init:([a-zA-Z0-9_-]+)$/);
+    const pendingOpId = opMatch ? opMatch[1] : null;
+    const rawData = pendingOpId
+      ? (await redisConnection.get(`shelf_pending:${chatId}:${pendingOpId}`)) || (await redisConnection.get(`shelf_pending:${chatId}`))
+      : await redisConnection.get(`shelf_pending:${chatId}`);
     if (!rawData) {
       return safeEdit(
         ctx, 
@@ -30,6 +36,11 @@ async function cbShelfSaveInit(ctx) {
           ...Markup.inlineKeyboard([[Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")]]) 
         }
       );
+    }
+
+    const { updateData } = require("../core/utils");
+    if (typeof updateData === "function") {
+      await updateData(ctx, { activePendingOpId: pendingOpId || undefined }).catch(() => {});
     }
 
     const data = JSON.parse(rawData);
@@ -136,7 +147,12 @@ async function cbShelfSaveFolder(ctx) {
 async function executeSave(ctx, folderName, msgId) {
   try {
     const chatId = ctx.chat?.id || ctx.from?.id;
-    const rawPending = await redisConnection.get(`shelf_pending:${chatId}`);
+    const { getData } = require("../core/utils");
+    const sessData = typeof getData === "function" ? await getData(ctx).catch(() => ({})) : {};
+    const pendingOpId = sessData?.activePendingOpId || null;
+    const rawPending = pendingOpId
+      ? (await redisConnection.get(`shelf_pending:${chatId}:${pendingOpId}`)) || (await redisConnection.get(`shelf_pending:${chatId}`))
+      : await redisConnection.get(`shelf_pending:${chatId}`);
 
     // Faqat inline tugma ishlatamiz (xatolik bermasligi uchun)
     const inlineMain = Markup.inlineKeyboard([
@@ -176,9 +192,17 @@ async function executeSave(ctx, folderName, msgId) {
         )
         .catch(() => {});
     } else if (result === "saved") {
+      if (pendingOpId || pendingTest.pendingOpId) {
+        const delOpId = pendingOpId || pendingTest.pendingOpId;
+        await redisConnection.del(`shelf_pending:${chatId}:${delOpId}`).catch(() => {});
+      }
       await redisConnection.del(`shelf_pending:${chatId}`).catch(() => {});
       const sessionService = require("../services/sessionService");
-      await sessionService.deleteActiveTest(chatId).catch(() => {});
+      // Q-11: Faqat aynan shu saqlangan testga tegishli faol sessiyani o'chiramiz
+      const currentActive = await sessionService.getActiveTest(chatId).catch(() => null);
+      if (!pendingTest.attemptId || !currentActive?.attemptId || currentActive.attemptId === pendingTest.attemptId) {
+        await sessionService.deleteActiveTest(chatId).catch(() => {});
+      }
       logger.info('shelf:save', { userId: ctx.from.id, folder: folderName });
       await ctx.telegram
         .editMessageText(
@@ -503,7 +527,7 @@ async function cbRunTest(ctx) {
 function register(bot) {
   bot.action("my_shelf", cbMyShelf);
   bot.action("menu_shelf", cbMyShelf);
-  bot.action("shelf_save_init", cbShelfSaveInit);
+  bot.action(/^shelf_save_init(?::([a-zA-Z0-9_-]+))?$/, (ctx) => cbShelfSaveInit(ctx));
   bot.action("sh_new_folder", cbShelfNewFolder);
   bot.action("sh_cancel", cbShCancel);
 
@@ -516,4 +540,4 @@ function register(bot) {
   bot.action(/^sh_run_/, cbRunTest);
 }
 
-module.exports = { register, onNewFolderInput, cbMyShelf };
+module.exports = { register, onNewFolderInput, cbMyShelf, cbShelfSaveInit, executeSave };

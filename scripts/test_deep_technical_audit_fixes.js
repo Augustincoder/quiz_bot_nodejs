@@ -185,7 +185,8 @@ console.log('  ✅ [PASS] BUG-09: Shelf UGC attributes retention verified.\n');
 console.log('10. Testing BUG-10: Preparing session cancel button & auto-clear on new test');
 const quizGameSrc = fs.readFileSync(path.join(__dirname, '../src/handlers/quizGame.js'), 'utf8');
 assert(
-  quizGameSrc.includes('{ text: "❌ Bekor qilish", callback_data: "force_finish" }'),
+  quizGameSrc.includes('{ text: "❌ Bekor qilish", callback_data: "force_finish" }') ||
+  quizGameSrc.includes('force_finish:${attemptId}'),
   'initAndStartTest must include a cancel button (force_finish)'
 );
 const startHandlerSrc = fs.readFileSync(path.join(__dirname, '../src/handlers/startHandler.js'), 'utf8');

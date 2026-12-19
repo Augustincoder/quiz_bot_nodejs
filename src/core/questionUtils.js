@@ -11,23 +11,70 @@ function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
-function shuffleArray(arr) {
+function shuffleArray(arr, rng = Math.random) {
   const a = Array.isArray(arr) ? [...arr] : [];
   for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(rng() * (i + 1));
     [a[i], a[j]] = [a[j], a[i]];
   }
   return a;
 }
 
 /**
+ * Selects up to `count` unique items uniformly using partial Fisher-Yates over indices,
+ * deep-cloning ONLY the selected items to avoid mutating global caches or wasting RAM (BUG-001).
+ */
+function sampleQuestions(arr, count, rng = Math.random) {
+  if (!Array.isArray(arr) || arr.length === 0 || count <= 0) return [];
+  const n = arr.length;
+  const k = Math.min(n, Math.floor(count));
+  const indices = new Array(n);
+  for (let i = 0; i < n; i++) indices[i] = i;
+
+  for (let i = 0; i < k; i++) {
+    const j = i + Math.floor(rng() * (n - i));
+    const tmp = indices[i];
+    indices[i] = indices[j];
+    indices[j] = tmp;
+  }
+
+  const sampled = new Array(k);
+  for (let i = 0; i < k; i++) {
+    sampled[i] = deepClone(arr[indices[i]]);
+  }
+  return sampled;
+}
+
+/**
+ * Checks whether a question object has a non-empty prompt and at least 2 non-empty options (Q-18).
+ */
+function isValidQuizQuestion(q) {
+  if (!q || typeof q !== 'object') return false;
+  if (String(q.question || '').trim().length === 0) return false;
+  if (!Array.isArray(q.options)) return false;
+  let validOpts = 0;
+  for (const opt of q.options) {
+    if (String(opt ?? '').trim().length > 0) validOpts++;
+    if (validOpts >= 2) return true;
+  }
+  return false;
+}
+
+/**
  * Savollarni chuqur nusxalagan holda xavfsiz aralashtiradi.
  * Asl massiv va global test keshiga hech qanday mutatsiya qilmaydi.
  */
-function prepareShuffledQuestions(rawQuestions) {
+function prepareShuffledQuestions(rawQuestions, rng = Math.random) {
   if (!Array.isArray(rawQuestions)) return [];
-  const cloned = deepClone(rawQuestions);
-  const shuffledQ = shuffleArray(cloned);
+  const cloned = deepClone(rawQuestions).map((q, idx) => {
+    if (!q || typeof q !== 'object') return q;
+    const existingId = q.questionId || q.id;
+    return {
+      ...q,
+      questionId: existingId != null && String(existingId).trim() !== '' ? String(existingId) : `q_${idx}`,
+    };
+  });
+  const shuffledQ = shuffleArray(cloned, rng);
   return shuffledQ.map((q) => {
     const rawOptions = Array.isArray(q.options) ? q.options : [];
     const correctIdx = typeof q.correct_index === 'number' ? q.correct_index : 0;
@@ -37,7 +84,7 @@ function prepareShuffledQuestions(rawQuestions) {
       text: String(opt ?? '').trim() || 'Variant',
       isCorrect: idx === correctIdx,
     }));
-    const shuffledTagged = shuffleArray(taggedOptions);
+    const shuffledTagged = shuffleArray(taggedOptions, rng);
     const options = shuffledTagged.map((t) => t.text);
     const newCorrectIdx = shuffledTagged.findIndex((t) => t.isCorrect);
 
@@ -99,6 +146,8 @@ function safeTruncateExplanation(text, maxLen = 200) {
 module.exports = {
   prepareShuffledQuestions,
   shuffleArray,
+  sampleQuestions,
+  isValidQuizQuestion,
   fitsTelegramPoll,
   deepClone,
   safeTruncateExplanation,

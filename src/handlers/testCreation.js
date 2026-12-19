@@ -45,7 +45,7 @@ function register(bot) {
   bot.action("back_to_edit_dash", editorFlow.cbBackToEditDash);
   bot.action("edit_add_q", editorFlow.cbEditAddQ);
   bot.action("back_to_block_prompt", wizardFlow.cbBackToBlockPrompt);
-  bot.action(/^preview_grid_/, editorFlow.cbPreviewGrid);
+  bot.action(/^preview_grid_/, (ctx) => editorFlow.cbPreviewGrid(ctx));
   bot.action(/^preview_q_/, editorFlow.cbPreviewQuestion);
   bot.action(/^del_q_/, editorFlow.cbDeleteQuestion);
   bot.action(/^edit_q_/, editorFlow.cbEditQuestionStart);
@@ -88,7 +88,7 @@ function register(bot) {
   bot.action(/^preview_chunk_/, docxFlow.cbPreviewChunk);
 
   // Docx Healer & Error Recovery Actions
-  bot.action(/^fix_errors_/, docxFlow.cbFixErrors);
+  bot.action(/^fix_errors_/, (ctx) => docxFlow.cbFixErrors(ctx));
   bot.action(/^del_err_/, docxFlow.cbDeleteError);
   bot.action("fix_auto_all", docxFlow.cbFixAutoAll);
   bot.action(/^fix_pick_key_/, docxFlow.cbFixPickKey);

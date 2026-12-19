@@ -66,10 +66,10 @@ async function cmdStart(ctx) {
       await cancelSessionTimer(session, chatId);
     } catch {}
     
-    // Testni o'chirish o'rniga javonga saqlaymiz (faqat boshlangan va preparing bo'lmagan testlar)
+    // Testni o'chirish o'rniga javonga saqlaymiz (Q-07: boshlangan, shu jumladan 1-savoldagi testlar ham saqlanadi)
     if (
       session.status !== 'preparing' &&
-      (session.qIdx > 0 || (session.correct || 0) > 0 || (session.wrong || 0) > 0) &&
+      (session.status === 'running' || session.status === 'paused' || session.qIdx > 0 || (session.correct || 0) > 0 || (session.wrong || 0) > 0) &&
       session.sessionQuestions &&
       session.sessionQuestions.length > 0 &&
       session.qIdx < session.sessionQuestions.length

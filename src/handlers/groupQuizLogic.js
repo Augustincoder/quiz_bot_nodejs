@@ -5,16 +5,24 @@ const mutex = require('../core/mutex');
 const sessionService = require('../services/sessionService');
 const dbService = require('../services/dbService');
 const { resolveShareParam } = require('../services/shareService');
-const { safeDelete, escapeHtml, naturalSortBlocks } = require('../core/utils');
+const { safeDelete, escapeHtml, truncateText, naturalSortBlocks } = require('../core/utils');
+const { createQuizSessionFields, bumpRevision } = require('../domain/quiz/QuizStateMachine');
 const logger = require('../core/logger');
 
 // Kutish zalini chizish (yaratish yoki yangilash) uchun yordamchi funksiya
 async function renderLobby(ctx, chatId, room, messageId = null) {
   const users = Object.values(room.readyUsers);
-  const displayUsers = users.slice(0, 30);
-  let usersList = displayUsers.map((name, i) => `<b>${i + 1}.</b> ${escapeHtml(name)}`).join('\n');
-  if (users.length > 30) {
-    usersList += `\n<i>...va yana ${users.length - 30} nafar qatnashchi</i>`;
+  const lines = [];
+  let len = 0;
+  for (let i = 0; i < Math.min(users.length, 30); i++) {
+    const line = `<b>${i + 1}.</b> ${escapeHtml(truncateText(String(users[i] || 'Talaba'), 36))}`;
+    if (lines.length > 0 && len + line.length + 1 > 3000) break;
+    lines.push(line);
+    len += line.length + 1;
+  }
+  let usersList = lines.join('\n');
+  if (users.length > lines.length) {
+    usersList += `\n<i>...va yana ${users.length - lines.length} nafar qatnashchi</i>`;
   }
   
   if (!usersList) {
@@ -323,9 +331,14 @@ async function cbRoomStart(ctx) {
     }
 
     const readyUserIds = Object.keys(room.readyUsers || {}).map(String);
+    const trackingFields = createQuizSessionFields({ isUgc: !room.isOfficial, segmentStartedAt: Date.now() });
+    const totalMarathonQuestions = room.mode === 'marathon'
+      ? marathonBlocks.reduce((sum, b) => sum + (Array.isArray(b.questions) ? b.questions.length : 0), 0)
+      : sessionQ.length;
 
     // O'yin sessiyasini yaratamiz
     await sessionService.setActiveTest(chatId, {
+      ...trackingFields,
       chatType: 'group',
       initiatorId: room.initiatorId,
       creatorId: room.testData?.creator_id || null,
@@ -351,6 +364,7 @@ async function cbRoomStart(ctx) {
       status: 'running',
       transitionLock: null,
       questionState: 'RUNNING',
+      totalMarathonQuestions,
       
       // Marafon uchun maxsus xotira
       isMarathon: room.mode === 'marathon',
@@ -428,6 +442,8 @@ async function cbRoomNextBlock(ctx) {
      }
 
      session.questionState = "STARTING";
+     session.segmentStartedAt = Date.now();
+     bumpRevision(session);
      await sessionService.setActiveTest(chatId, session);
 
      try {

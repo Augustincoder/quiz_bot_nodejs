@@ -396,7 +396,9 @@ async function cbFixErrors(ctx, targetIdx = null) {
   if (ctx.callbackQuery) {
     await ctx.answerCbQuery().catch(() => {});
   }
-  const idx = targetIdx !== null
+  // BUG-012: Telegraf passes `next` function as 2nd arg; only accept non-negative integer
+  const hasExplicitIdx = typeof targetIdx === "number" && Number.isInteger(targetIdx) && targetIdx >= 0;
+  const idx = hasExplicitIdx
     ? targetIdx
     : (parseInt(parseSuffix(ctx.callbackQuery?.data, "fix_errors_"), 10) || 0);
   const data = await getData(ctx);

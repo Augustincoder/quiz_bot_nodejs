@@ -7,7 +7,8 @@ const dbService         = require('../services/dbService');
 const aiService         = require('../services/aiService');
 const sessionService    = require('../services/sessionService');
 const { safeEdit, parseSuffix } = require('../core/utils');
-const { shuffleArray }   = require('../core/questionUtils');
+const { shuffleArray, sampleQuestions } = require('../core/questionUtils');
+const { matchesSubjectRecord, quizOpTracker } = require('../domain/quiz/QuizStateMachine');
 
 async function cbAdaptiveTest(ctx) {
   await ctx.answerCbQuery().catch(() => {});
@@ -27,8 +28,15 @@ async function cbAdaptiveTest(ctx) {
 
   try {
     const stats    = await dbService.getUserStats(ctx.from.id);
+    const isUgc = !SUBJECTS[subjectKey] && !isNaN(numericId) && numericId > 0;
+    const targetSubject = {
+      subjectId: isUgc ? numericId : null,
+      subjectKey: isUgc ? null : subjectKey,
+      title: subjName,
+      sourceType: isUgc ? 'ugc' : 'official',
+    };
     const mistakes = (stats.history || [])
-      .filter(r => (r.subject === subjectKey || r.subjectKey === subjectKey || r.subject === subjName) && r.mistakes?.length)
+      .filter(r => matchesSubjectRecord(r, targetSubject) && r.mistakes?.length)
       .flatMap(r => r.mistakes);
 
     if (!mistakes.length) {
@@ -92,13 +100,30 @@ async function cbAdaptiveRun(ctx) {
   const chatId     = ctx.chat.id;
 
   const { checkActiveTestConflict } = require('./quizGame');
-  const unlock = await mutex.lock(`start_test:${chatId}`);
+  const isUgc = !SUBJECTS[subjectKey] && !isNaN(numericId) && numericId > 0;
+  const targetSubject = {
+    subjectId: isUgc ? numericId : null,
+    subjectKey: isUgc ? null : subjectKey,
+    title: subjName,
+    sourceType: isUgc ? 'ugc' : 'official',
+  };
+  const requestedCount = Number(count) || 10;
+  const opId = quizOpTracker.startOperation(chatId);
+
   try {
-    if (await checkActiveTestConflict(ctx, chatId)) return;
+    // Check conflict before slow AI call (lock is NOT held during AI network request)
+    const lockCheck = await mutex.lock(`start_test:${chatId}`);
+    let hasConflict = false;
+    try {
+      hasConflict = await checkActiveTestConflict(ctx, chatId);
+    } finally {
+      lockCheck();
+    }
+    if (hasConflict) return;
 
     const stats    = await dbService.getUserStats(ctx.from.id);
     const mistakes = (stats.history || [])
-      .filter(r => (r.subject === subjectKey || r.subjectKey === subjectKey || r.subject === subjName) && r.mistakes?.length)
+      .filter(r => matchesSubjectRecord(r, targetSubject) && r.mistakes?.length)
       .flatMap(r => r.mistakes);
 
     let validQuestions = [];
@@ -111,12 +136,12 @@ async function cbAdaptiveRun(ctx) {
 
       if (limitCheck.allowed) {
         const msg = await ctx.reply(
-          `⏳ <i>AI "${subjName}" fanidan sizning zaif joylaringiz asosida ${count} ta maxsus savol tuzmoqda...</i> 🧠`,
+          `⏳ <i>AI "${subjName}" fanidan sizning zaif joylaringiz asosida ${requestedCount} ta maxsus savol tuzmoqda...</i> 🧠`,
           { parse_mode: 'HTML' },
         );
 
         try {
-          const questions = await aiService.generateAdaptiveQuiz(subjName, shuffled, count);
+          const questions = await aiService.generateAdaptiveQuiz(subjName, shuffled, requestedCount);
           validQuestions = (questions || []).filter(q =>
             q && q.question && Array.isArray(q.options) && q.options.length >= 2
           );
@@ -131,7 +156,7 @@ async function cbAdaptiveRun(ctx) {
       }
 
       if (!validQuestions.length) {
-        validQuestions = shuffled.slice(0, count);
+        validQuestions = shuffled.slice(0, requestedCount);
       }
     } else {
       // Diagnostic test from available subject questions
@@ -145,10 +170,15 @@ async function cbAdaptiveRun(ctx) {
       }
 
       if (subjectPool.length > 0) {
-        const shuffled = shuffleArray([...subjectPool]);
-        validQuestions = shuffled.slice(0, count);
+        validQuestions = sampleQuestions(subjectPool, requestedCount);
       }
     }
+
+    // Q-20: Discard if user navigated away while AI was generating
+    if (!quizOpTracker.isOperationCurrent(chatId, opId)) {
+      return;
+    }
+    quizOpTracker.clearOperation(chatId, opId);
 
     if (!validQuestions.length) {
       return ctx.reply("❌ Ushbu fandan test savollari topilmadi!", {
@@ -159,11 +189,15 @@ async function cbAdaptiveRun(ctx) {
     }
 
     const { initAndStartTest } = require('./quizGame');
-    await initAndStartTest(chatId, ctx.telegram, subjName, 'adaptive', { questions: validQuestions, block_name: `🎯 AI Adaptiv Test (${validQuestions.length} ta)` }, ctx.from.id, 'private');
+    const unlock = await mutex.lock(`start_test:${chatId}`);
+    try {
+      if (await checkActiveTestConflict(ctx, chatId)) return;
+      await initAndStartTest(chatId, ctx.telegram, subjName, 'adaptive', { questions: validQuestions, block_name: `🎯 AI Adaptiv Test (${validQuestions.length} ta)` }, ctx.from.id, 'private');
+    } finally {
+      unlock();
+    }
   } catch (e) {
     console.error('cbAdaptiveRun error:', e.message);
-  } finally {
-    unlock();
   }
 }
 
