@@ -10,6 +10,8 @@ const { validateTelegramInitData } = require('../socket/auth');
 const crypto = require('crypto');
 const logger = require('../core/logger');
 const dbService = require('../services/dbService');
+const { recordAdminAction } = require('../services/adminAuditService');
+const { formatClientError } = require('../core/logSanitizer');
 
 const router = express.Router();
 const adminRateLimitMap = new TTLMap(60 * 1000, 5000); // 1 minute window, max 5000 tracked IPs
@@ -273,10 +275,20 @@ router.post('/upload-questions', async (req, res) => {
         return res.status(400).json({ error: 'Noto\'g\'ri rejim (Invalid mode)' });
     }
 
+    await recordAdminAction({
+      actorId: req.adminUser?.id || 'unknown',
+      actorName: req.adminUser?.username || null,
+      action: 'admin_upload_questions',
+      target: mode,
+      authMethod: req.adminUser?.authMethod || null,
+      ip: req.ip,
+      metadata: { count: data.length, mode },
+    });
+
     res.json({ success: true, count: data.length });
   } catch (err) {
     logger.error('Upload Questions API Error:', { error: err.message, mode });
-    res.status(500).json({ error: 'Savollarni yuklashda xatolik yuz berdi' });
+    res.status(500).json({ error: formatClientError(err, 'Savollarni yuklashda xatolik yuz berdi', 500) });
   }
 });
 
@@ -341,6 +353,16 @@ router.post('/timetable/upload', express.json({ limit: '12mb', inflate: true }),
       logger.error('Background schedule watcher error after admin API upload:', { error: err.message });
     });
 
+    await recordAdminAction({
+      actorId: req.adminUser?.id || 'unknown',
+      actorName: req.adminUser?.username || null,
+      action: 'admin_upload_timetable',
+      target: 'timetable',
+      authMethod: req.adminUser?.authMethod || null,
+      ip: req.ip,
+      metadata: { classesCount: result?.classesCount ?? null },
+    });
+
     return res.status(200).json({
       success: true,
       message: 'Timetable successfully uploaded, parsed, and indexed',
@@ -348,7 +370,7 @@ router.post('/timetable/upload', express.json({ limit: '12mb', inflate: true }),
     });
   } catch (err) {
     logger.error('Failed to upload timetable via admin API', { error: err.message });
-    return res.status(400).json({ error: err.message });
+    return res.status(400).json({ error: formatClientError(err, 'Invalid timetable payload', 400) });
   }
 });
 

@@ -1045,11 +1045,13 @@ async function main() {
   app.use(healthRouter);
   app.get("/", (_, res) => res.send("Bot 100% aktiv va ishlab turibdi! 🚀"));
 
-  // Express Global Error Handler
+  // Express Global Error Handler (SEC-09: safe client error responses in production)
   app.use((err, req, res, next) => {
+    const { formatClientError } = require("./src/core/logSanitizer");
+    const status = err?.status || err?.statusCode || 500;
     logger.error("Express Error:", { error: err?.message, stack: err?.stack });
     if (res.headersSent) return next(err);
-    res.status(err.status || 500).json({ error: err.message || "Internal Server Error" });
+    res.status(status).json({ error: formatClientError(err, "Internal Server Error", status) });
   });
 
   initSocket(server);

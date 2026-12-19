@@ -52,6 +52,34 @@ function isPostgresAvailable() {
   return postgresBreaker.isAvailable();
 }
 
+/**
+ * Resolves PostgreSQL SSL configuration with strict defaults in production (SEC-01).
+ * @param {string} connectionString
+ * @param {object} [env]
+ * @returns {object|false}
+ */
+function resolvePostgresSslConfig(connectionString, env = process.env) {
+  const url = String(connectionString || '');
+  const needsSsl =
+    url.includes('sslmode=require') ||
+    url.includes('sslmode=verify-full') ||
+    url.includes('addon.code.run') ||
+    url.includes('northflank.app') ||
+    env.DB_SSL === 'true';
+
+  if (!needsSsl) return false;
+
+  const isProd = env.NODE_ENV === 'production';
+  const rejectUnauthorized = env.DB_SSL_REJECT_UNAUTHORIZED !== undefined
+    ? env.DB_SSL_REJECT_UNAUTHORIZED !== 'false'
+    : isProd;
+
+  return {
+    rejectUnauthorized,
+    ca: env.DB_SSL_CA || undefined,
+  };
+}
+
 if (!databaseUrl) {
   logger.warn('DATABASE_URL is not set in environment. PostgreSQL disabled; running in offline/in-memory mode.');
 } else {
@@ -61,18 +89,14 @@ if (!databaseUrl) {
       normalizedUrl += (normalizedUrl.includes('?') ? '&' : '?') + 'uselibpqcompat=true';
     }
 
-    const rejectUnauthorized = process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true';
-    const needsSsl = normalizedUrl.includes('sslmode=require') || 
-                     normalizedUrl.includes('addon.code.run') || 
-                     normalizedUrl.includes('northflank.app');
-
-    if (needsSsl && !rejectUnauthorized) {
-      logger.warn('PostgreSQL SSL enabled with rejectUnauthorized=false (set DB_SSL_REJECT_UNAUTHORIZED=true and DB_SSL_CA to enforce strict certificate verification).');
+    const sslConfig = resolvePostgresSslConfig(normalizedUrl, process.env);
+    if (sslConfig && !sslConfig.rejectUnauthorized) {
+      logger.warn('SECURITY WARNING: PostgreSQL SSL enabled with rejectUnauthorized=false (set DB_SSL_REJECT_UNAUTHORIZED=true and DB_SSL_CA to enforce strict certificate verification).');
     }
 
     pool = new Pool({
       connectionString: normalizedUrl,
-      ssl: needsSsl ? { rejectUnauthorized, ca: process.env.DB_SSL_CA || undefined } : false,
+      ssl: sslConfig,
       max: parseInt(process.env.DB_POOL_MAX, 10) || 8,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000, // 5s connection timeout
@@ -165,5 +189,6 @@ module.exports = {
   withTransaction,
   isPostgresAvailable,
   isTransientPgError,
+  resolvePostgresSslConfig,
   postgresBreaker,
 };

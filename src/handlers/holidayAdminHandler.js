@@ -581,12 +581,28 @@ function register(bot) {
   bot.action(/^adm_hol_tog_(\d+)$/, adminGuard(async (ctx) => {
     const id = Number(ctx.match[1]);
     await holidayService.toggleCustomHoliday(id);
+    const { recordAdminAction } = require('../services/adminAuditService');
+    await recordAdminAction({
+      actorId: ctx.from?.id,
+      actorName: ctx.from?.username || ctx.from?.first_name,
+      action: 'admin_holiday_toggle',
+      target: String(id),
+      authMethod: 'telegram_bot',
+    });
     return cbAdminCustomList(ctx);
   }));
 
   bot.action(/^adm_hol_del_(\d+)$/, adminGuard(async (ctx) => {
     const id = Number(ctx.match[1]);
     await holidayService.deleteCustomHoliday(id);
+    const { recordAdminAction } = require('../services/adminAuditService');
+    await recordAdminAction({
+      actorId: ctx.from?.id,
+      actorName: ctx.from?.username || ctx.from?.first_name,
+      action: 'admin_holiday_delete',
+      target: String(id),
+      authMethod: 'telegram_bot',
+    });
     return cbAdminCustomList(ctx);
   }));
 

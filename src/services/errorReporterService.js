@@ -1,6 +1,7 @@
 'use strict';
 
 const https = require('https');
+const { sanitizeString, sanitizeObject } = require('../core/logSanitizer');
 
 function getCredentials() {
   const secondBot = process.env.SECOND_BOT || '';
@@ -125,12 +126,12 @@ class ErrorReporterService {
 
     let header = `🚨 <b>[QIZIL LOG / TIZIM XATOLIGI]</b>\n` +
       `📅 <b>Vaqt:</b> <code>${this.escapeHtml(tashkentTime)}</code> (Toshkent)\n` +
-      `🏷 <b>Xabar:</b> <code>${this.escapeHtml(message.slice(0, 400))}</code>\n`;
+      `🏷 <b>Xabar:</b> <code>${this.escapeHtml(sanitizeString(String(message)).slice(0, 400))}</code>\n`;
 
     let metaBlock = '';
     if (Object.keys(extraMeta).length > 0) {
       try {
-        const metaStr = JSON.stringify(extraMeta, null, 2);
+        const metaStr = JSON.stringify(sanitizeObject(extraMeta), null, 2);
         metaBlock = `\n📊 <b>Qo'shimcha ma'lumot:</b>\n<pre>${this.escapeHtml(metaStr.slice(0, 800))}</pre>\n`;
       } catch {
         // Ignore serialization issues
@@ -139,8 +140,8 @@ class ErrorReporterService {
 
     let stackBlock = '';
     if (stack) {
-      // Clean up local path prefix if redundant
-      const cleanStack = String(stack).replace(/\r\n/g, '\n');
+      // Clean up local path prefix if redundant and redact secrets (SEC-03)
+      const cleanStack = sanitizeString(String(stack).replace(/\r\n/g, '\n'));
       stackBlock = `\n📍 <b>Stack Trace:</b>\n<pre>${this.escapeHtml(cleanStack)}</pre>`;
     }
 
@@ -149,7 +150,7 @@ class ErrorReporterService {
     // Hard ceiling enforcement for Telegram 4096 characters limit
     if (fullMessage.length > MAX_TELEGRAM_LEN) {
       const allowedStackLen = Math.max(100, MAX_TELEGRAM_LEN - (header.length + metaBlock.length + 150));
-      const truncatedStack = stack.slice(0, allowedStackLen);
+      const truncatedStack = sanitizeString(String(stack)).slice(0, allowedStackLen);
       stackBlock = `\n📍 <b>Stack Trace:</b>\n<pre>${this.escapeHtml(truncatedStack)}\n... (qisqartirildi)</pre>`;
       fullMessage = `${header}${metaBlock}${stackBlock}`;
 

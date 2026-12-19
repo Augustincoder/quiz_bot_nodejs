@@ -4,6 +4,21 @@ require('dotenv').config();
 const Redis = require('ioredis');
 const logger = require('../core/logger');
 
+/**
+ * Resolves Redis TLS configuration with strict verification by default for rediss:// (SEC-01).
+ * @param {string} redisUrl
+ * @param {object} [env]
+ * @returns {object|undefined}
+ */
+function resolveRedisTlsConfig(redisUrl, env = process.env) {
+  if (!String(redisUrl || '').startsWith('rediss://')) return undefined;
+  const rejectUnauthorized = env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false';
+  return {
+    rejectUnauthorized,
+    ca: env.REDIS_TLS_CA || undefined,
+  };
+}
+
 let redisConnection;
 
 if (!process.env.REDIS_URL) {
@@ -219,9 +234,9 @@ if (!process.env.REDIS_URL) {
   };
 
   if (isSecureRedis) {
-    const rejectUnauthorized = process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false';
-    baseOptions.tls = { rejectUnauthorized };
-    if (!rejectUnauthorized) {
+    const tlsConfig = resolveRedisTlsConfig(process.env.REDIS_URL, process.env);
+    baseOptions.tls = tlsConfig;
+    if (!tlsConfig.rejectUnauthorized) {
       logger.warn('⚠️ SECURITY WARNING: REDIS_TLS_REJECT_UNAUTHORIZED=false. Redis TLS certificate verification is bypassed.');
     }
   }
@@ -297,5 +312,7 @@ if (!process.env.REDIS_URL) {
     return workerClient;
   };
 }
+
+redisConnection.resolveRedisTlsConfig = resolveRedisTlsConfig;
 
 module.exports = redisConnection;

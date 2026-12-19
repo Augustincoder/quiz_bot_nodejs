@@ -778,6 +778,7 @@ router.post(['/query', '/widget/query'], async (req, res) => {
     const result = await executeQueryAction(verified, action, data);
     return res.json({ ok: true, data: result });
   } catch (err) {
+    const { formatClientError } = require('../core/logSanitizer');
     const status = err?.status || err?.statusCode || 500;
     logger.error('[widgetServer] Widget query execution CRITICAL error:', {
       action,
@@ -785,7 +786,7 @@ router.post(['/query', '/widget/query'], async (req, res) => {
       error: err.message,
       stack: err.stack,
     });
-    return res.status(status).json({ ok: false, error: err.message || 'Internal query error' });
+    return res.status(status).json({ ok: false, error: formatClientError(err, 'Internal query error', status) });
   }
 });
 
