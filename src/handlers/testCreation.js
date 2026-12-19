@@ -74,10 +74,13 @@ function register(bot) {
   bot.action("show_status_menu", async (ctx) => {
     await safeAnswerCb(ctx);
     const data = await getData(ctx);
-    if (data.is_auto_docx && data.chunks) {
+    if (data.is_auto_docx && (Array.isArray(data.questions) || data.chunks)) {
+      const chunks = Array.isArray(data.questions)
+        ? docxFlow.computeAutoDocxChunks(data.questions)
+        : data.chunks;
       return docxFlow.showAutoDocxStatusMenu(
         ctx,
-        data.chunks,
+        chunks,
         (data.invalidQs || []).length,
       );
     }

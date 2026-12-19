@@ -465,13 +465,15 @@ async function showCreationStatusMenu(ctx) {
 
 async function cbFinishCreation(ctx) {
   const data = await getData(ctx);
-  const questions = data.questions || [];
-  if (!questions.length)
+  const { MAX_DOCX_QUESTIONS, enforceQuestionLimit } = require("../../validators/testValidators");
+  const rawQuestions = data.questions || [];
+  if (!rawQuestions.length)
     return ctx
       .answerCbQuery("❌ Kamida 1 ta savol qo'shishingiz kerak!", {
         show_alert: true,
       })
       .catch(() => {});
+  const questions = enforceQuestionLimit(rawQuestions, MAX_DOCX_QUESTIONS).questions;
 
   // BUG-009: NEVER report success before database commit completes!
   await ctx.answerCbQuery("⏳ Saqlanmoqda...").catch(() => {});

@@ -369,17 +369,18 @@ async function executeQueryAction(verifiedToken, action, data) {
           healed: fullList.length > 0 ? fullList : rawQuestions,
         };
       } catch (err) {
-        logger.warn('auto_heal_all error in widgetServer, using heuristic fallback:', err?.message);
+        logger.warn('auto_heal_all error in widgetServer, returning unfabricated heuristic fallback:', err?.message);
+        const { extractQuestionCandidates } = require('../validators/testValidators');
         const heuristic = rawQuestions.map((q, i) => {
           const cand = typeof q === 'string'
-            ? require('../validators/testValidators').extractQuestionCandidates(q)
+            ? extractQuestionCandidates(q)
             : q;
           const opts = (cand.options || []).map((o, oi) => ({
             text: typeof o === 'string' ? o : (o.cleanText || o.text || ''),
             cleanText: typeof o === 'string' ? o : (o.cleanText || o.text || ''),
             isCorrect: cand.suggestedCorrectIdx === oi || Boolean(o?.isCorrect),
           }));
-          const hasCorrect = opts.some(o => o.isCorrect);
+          const hasCorrect = opts.some((o) => o.isCorrect);
           return {
             id: i + 1,
             questionText: cand.questionText || cand.raw || 'Savol',
@@ -388,10 +389,11 @@ async function executeQueryAction(verifiedToken, action, data) {
             error: hasCorrect ? 'Tiklandi' : 'Qo‘lda tanlash talab etiladi',
           };
         });
+        const realHealedCount = heuristic.filter((h) => h.options.some((o) => o.isCorrect)).length;
         return {
-          status: 'auto_healed',
-          healedCount: heuristic.length,
-          remainingCount: 0,
+          status: 'heuristic_fallback',
+          healedCount: realHealedCount,
+          remainingCount: heuristic.length - realHealedCount,
           healed: heuristic,
         };
       }
@@ -434,7 +436,9 @@ async function executeQueryAction(verifiedToken, action, data) {
           }
         }
 
+        const { MAX_DOCX_QUESTIONS, enforceQuestionLimit } = require('../validators/testValidators');
         let totalValid = validQuestionsToAdd.length;
+        let droppedByLimit = 0;
         if (userId) {
           try {
             await updateRedisSessionAtomically(userId, (session) => {
@@ -444,24 +448,23 @@ async function executeQueryAction(verifiedToken, action, data) {
                 item => !existingSet.has(`${item.question}::${(item.options || []).join('|')}`)
               );
 
-              const updatedQuestions = [...existingValid, ...deduplicatedNew];
-              session.data.questions = updatedQuestions;
+              // DOC-06: Enforce central 300-question limit post-healing
+              const limited = enforceQuestionLimit([...existingValid, ...deduplicatedNew], MAX_DOCX_QUESTIONS);
+              droppedByLimit = limited.droppedCount;
+              session.data.questions = limited.questions;
               session.data.invalidQs = remainingInvalid;
               delete session.data.fixing_error_index;
               if (session.data.fixedKeysDraft) delete session.data.fixedKeysDraft;
+              // DOC-07: Do not duplicate questions inside session.data.chunks
+              delete session.data.chunks;
 
-              if (session.data.is_auto_docx) {
-                const chunks = [];
-                for (let i = 0; i < updatedQuestions.length; i += 25) {
-                  chunks.push(updatedQuestions.slice(i, i + 25));
-                }
-                session.data.chunks = chunks;
-              }
-
-              totalValid = updatedQuestions.length;
+              totalValid = limited.questions.length;
             });
           } catch (err) {
-            logger.warn('save_docx session update in redis failed/offline:', err?.message);
+            logger.error('save_docx session update in redis failed:', err?.message);
+            const saveErr = new Error("Sessiyani saqlashda xatolik yuz berdi. Qayta urinib ko'ring.");
+            saveErr.status = 503;
+            throw saveErr;
           }
         }
 
@@ -470,6 +473,7 @@ async function executeQueryAction(verifiedToken, action, data) {
           savedCount: validQuestionsToAdd.length,
           remainingCount: remainingInvalid.length,
           totalValid,
+          droppedByLimit,
         };
       });
     }

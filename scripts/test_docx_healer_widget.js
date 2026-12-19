@@ -161,7 +161,7 @@ async function runDocxHealerWidgetTests() {
   assert.strictEqual(updatedSession.data.questions.length, 1, 'Saved questions must be in session.data.questions');
   assert.strictEqual(updatedSession.data.questions[0].question, 'Pul va kredit munosabatlarining asosi nima?');
   assert.strictEqual(updatedSession.data.questions[0].correct_index, 0);
-  assert(Array.isArray(updatedSession.data.chunks), 'Auto-docx chunks must be maintained');
+  assert.strictEqual(updatedSession.data.chunks, undefined, 'DOC-07: chunks must not be duplicated in session JSON');
 
   // 3d: Test delete_question action
   console.log('  3d: Testing delete_question...');

@@ -86,8 +86,8 @@ async function runStage4Tests() {
     assert.strictEqual(testCreation._userTextChunks.has(testUserId), false, 'Buffer must be cleaned up');
   });
 
-  // ─── Bug 44: AI Quiz Sanitization and Validation (CREATE-SIM-02) ───
-  test('Bug 44: sanitizeQuizQuestions fixes 1-based indexing, duplicate options, and out-of-range bounds', () => {
+  // ─── Bug 44: AI Quiz Sanitization and Validation (CREATE-SIM-02 + BUG-004/AI-01) ───
+  test('Bug 44: sanitizeQuizQuestions fixes 1-based indexing, deduplicates options, and rejects out-of-range bounds', () => {
     const rawAiOutput = [
       // 1. 1-based indexing: options length = 4, correct = 4 (should convert to 3)
       {
@@ -95,19 +95,25 @@ async function runStage4Tests() {
         options: ['Mars', 'Venera', 'Saturn', 'Yupiter'],
         correct_index: 4,
       },
-      // 2. Duplicate options (case-insensitive) and out-of-bounds correct index
+      // 2. Duplicate options (case-insensitive) with valid correct_index
       {
         question: 'HTML nima?',
         options: ['Dasturlash tili', 'Belgilash tili', 'belgilash tili', 'Dasturlash Tili'],
+        correct_index: 1,
+      },
+      // 3. Out-of-bounds correct_index must be REJECTED (never coerced to 0)
+      {
+        question: 'Noto\'g\'ri indeksli savol?',
+        options: ['A variant', 'B variant'],
         correct_index: 99,
       },
-      // 3. Question > 300 chars and Option > 100 chars
+      // 4. Question > 300 chars and Option > 100 chars
       {
         question: 'X'.repeat(350),
         options: ['O' + 'y'.repeat(120), 'Oddiy variant'],
         correct_index: 0,
       },
-      // 4. Invalid question (< 2 options)
+      // 5. Invalid question (< 2 options)
       {
         question: 'Yagona variantli savol',
         options: ['Yolg\'iz variant'],
@@ -117,15 +123,15 @@ async function runStage4Tests() {
 
     const cleaned = sanitizeQuizQuestions(rawAiOutput);
 
-    assert.strictEqual(cleaned.length, 3, 'Question with < 2 options must be discarded');
+    assert.strictEqual(cleaned.length, 3, 'Questions with < 2 options or out-of-range correct_index must be rejected');
 
     // Check Question 1 (1-based to 0-based index)
     assert.strictEqual(cleaned[0].correct_index, 3, '1-based index 4 must be converted to 0-based 3');
     assert.strictEqual(validateQuizQuestion(cleaned[0]), true);
 
-    // Check Question 2 (Deduplication and out-of-bounds clamp)
+    // Check Question 2 (Deduplication preserving valid correct answer)
     assert.strictEqual(cleaned[1].options.length, 2, 'Duplicate options must be pruned');
-    assert.strictEqual(cleaned[1].correct_index, 0, 'Out-of-bounds index 99 must clamp to 0');
+    assert.strictEqual(cleaned[1].options[cleaned[1].correct_index], 'Belgilash tili');
     assert.strictEqual(validateQuizQuestion(cleaned[1]), true);
 
     // Check Question 3 (Text length clamping)

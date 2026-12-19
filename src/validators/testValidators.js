@@ -35,47 +35,101 @@ function escapeMarkdown(text) {
   return text.replace(/[_*`\[\\]/g, (m) => '\\' + m);
 }
 
+const QUESTION_STATUS = Object.freeze({
+  VALIDATED: 'VALIDATED',
+  HEURISTIC_RECOVERED: 'HEURISTIC_RECOVERED',
+  AI_SUGGESTED: 'AI_SUGGESTED',
+  NEEDS_REVIEW: 'NEEDS_REVIEW',
+  INVALID: 'INVALID',
+});
+
+const MAX_DOCX_QUESTIONS = 300;
+
+function enforceQuestionLimit(questions, max = MAX_DOCX_QUESTIONS) {
+  const list = Array.isArray(questions) ? questions : [];
+  const safeMax = Number.isInteger(max) && max > 0 ? max : MAX_DOCX_QUESTIONS;
+  if (list.length <= safeMax) {
+    return { questions: list, truncated: false, droppedCount: 0, max: safeMax };
+  }
+  return {
+    questions: list.slice(0, safeMax),
+    truncated: true,
+    droppedCount: list.length - safeMax,
+    max: safeMax,
+  };
+}
+
 /**
- * Strict sanitizer and validator for Quiz Questions (AI generation & imports)
+ * Strict sanitizer and validator for Quiz Questions (AI generation & imports).
  * Guarantees compliance with Telegram Poll limits:
  * - 2 <= options.length <= 10
  * - Deduplicates options case-insensitively
  * - Option text clamped to 100 chars, question clamped to 300 chars
- * - Handles 1-based indexing from AI (converts 1..N to 0..N-1)
- * - Clamps correct_index safely to 0 <= correct_index < options.length
+ * - Handles 1-based indexing from AI ONLY when numCorrect === rawOptions.length (>= 2)
+ * - NEVER silently defaults missing, non-integer, or out-of-range correct_index to 0 (BUG-004 / AI-01)
  */
-function sanitizeQuizQuestions(rawQuestions) {
-  if (!Array.isArray(rawQuestions)) return [];
-  const cleanList = [];
+function sanitizeQuizQuestionsWithReport(rawQuestions) {
+  if (!Array.isArray(rawQuestions)) return { valid: [], needsReview: [] };
+  const valid = [];
+  const needsReview = [];
 
   for (const item of rawQuestions) {
-    if (!item || typeof item !== 'object') continue;
+    const sourceId = (item && typeof item === 'object' && typeof item.sourceId === 'string' && item.sourceId.trim())
+      ? item.sourceId.trim()
+      : null;
+    if (!item || typeof item !== 'object') {
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'invalid_object' });
+      continue;
+    }
+
     let question = String(item.question || '').trim();
-    if (!question) continue;
+    if (!question) {
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'empty_question' });
+      continue;
+    }
     if (question.length > 300) question = question.slice(0, 297) + '...';
 
     const rawOptions = Array.isArray(item.options) ? item.options : [];
-    const seen = new Set();
-    const options = [];
+    if (rawOptions.length < 2) {
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'insufficient_options' });
+      continue;
+    }
 
     const rawCorrect = item.correct_index !== undefined
       ? item.correct_index
       : (item.correct_option_id !== undefined ? item.correct_option_id : item.correct);
 
-    let numCorrect = Number(rawCorrect);
-    if (!Number.isFinite(numCorrect)) numCorrect = 0;
-
-    // Convert 1-based indexing if LLM provided 1..rawOptions.length
-    let targetIdx = numCorrect;
-    if (targetIdx === rawOptions.length && targetIdx > 0 && targetIdx > 1) {
-      targetIdx = targetIdx - 1;
-    } else if (targetIdx < 0 || targetIdx >= rawOptions.length) {
-      targetIdx = 0;
+    if (rawCorrect === undefined || rawCorrect === null || rawCorrect === '') {
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'missing_correct_index' });
+      continue;
     }
+
+    const numCorrect = Number(rawCorrect);
+    if (!Number.isInteger(numCorrect)) {
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'invalid_correct_index_type' });
+      continue;
+    }
+
+    // Convert 1-based indexing ONLY when LLM provided rawOptions.length (>= 2)
+    let targetIdx = numCorrect;
+    if (targetIdx === rawOptions.length && rawOptions.length >= 2) {
+      targetIdx = targetIdx - 1;
+    }
+    if (targetIdx < 0 || targetIdx >= rawOptions.length) {
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'correct_index_out_of_range' });
+      continue;
+    }
+
     let targetOpt = String(rawOptions[targetIdx] ?? '').trim();
+    if (!targetOpt) {
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'empty_correct_option' });
+      continue;
+    }
     if (targetOpt.length > 100) targetOpt = targetOpt.slice(0, 97) + '...';
     const targetCorrectText = targetOpt.toLowerCase();
 
+    const seen = new Set();
+    const options = [];
     for (let idx = 0; idx < rawOptions.length; idx++) {
       let opt = String(rawOptions[idx] || '').trim();
       if (!opt) continue;
@@ -87,23 +141,34 @@ function sanitizeQuizQuestions(rawQuestions) {
       }
     }
 
-    if (options.length < 2) continue; // Minimum 2 options required
+    if (options.length < 2) {
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'insufficient_unique_options' });
+      continue;
+    }
     if (options.length > 10) options.length = 10;
 
-    // Track correct answer text position in deduplicated options
-    let resolvedCorrectIdx = options.findIndex((o) => o.toLowerCase() === targetCorrectText);
+    // Track correct answer text position in deduplicated options; reject if lost
+    const resolvedCorrectIdx = options.findIndex((o) => o.toLowerCase() === targetCorrectText);
     if (resolvedCorrectIdx === -1 || resolvedCorrectIdx >= options.length) {
-      resolvedCorrectIdx = 0;
+      needsReview.push({ sourceId, raw: item, status: QUESTION_STATUS.NEEDS_REVIEW, reason: 'correct_option_lost_after_truncation' });
+      continue;
     }
 
-    cleanList.push({
+    const sanitizedItem = {
       question,
       options,
       correct_index: resolvedCorrectIdx,
       explanation: item.explanation ? safeTruncateExplanation(String(item.explanation), 200) : undefined,
-    });
+    };
+    if (sourceId) sanitizedItem.sourceId = sourceId;
+    valid.push(sanitizedItem);
   }
-  return cleanList;
+
+  return { valid, needsReview };
+}
+
+function sanitizeQuizQuestions(rawQuestions) {
+  return sanitizeQuizQuestionsWithReport(rawQuestions).valid;
 }
 
 function validateQuizQuestion(q) {
@@ -182,11 +247,12 @@ function extractQuestionCandidates(badText) {
   const questionStem = lines
     .slice(0, firstOptIdx)
     .join(' ')
-    .replace(/^(\d+[\)\.]|№\s*\d+[\)\.]?)\s*/, '')
+    .replace(/^\s*(?:savol\s*\d+\s*(?:\.(?!\d)|[\:\)\-])\s*|№\s*\d+(?:\.(?!\d)|[\)\.])?\s*|\d+(?:\.(?!\d)|[\)\:])\s+)/i, '')
     .trim();
 
   const rawOpts = lines.slice(firstOptIdx);
   let suggestedCorrectIdx = -1;
+  const markedIndices = [];
 
   const options = rawOpts.map((line, idx) => {
     let isCorrect = /^[#*+]|\[[xX]\]/.test(line);
@@ -195,8 +261,8 @@ function extractQuestionCandidates(badText) {
       isCorrect = true;
       clean = clean.replace(/^[#*+]\s*/, '').trim();
     }
-    if (isCorrect && suggestedCorrectIdx === -1) {
-      suggestedCorrectIdx = idx;
+    if (isCorrect) {
+      markedIndices.push(idx);
     }
     return {
       index: idx,
@@ -207,9 +273,16 @@ function extractQuestionCandidates(badText) {
     };
   });
 
-  if (suggestedCorrectIdx === -1) {
+  // DOC-02: Multiple correct markers are ambiguous and require manual review
+  const isAmbiguous = markedIndices.length > 1;
+  if (isAmbiguous) {
+    suggestedCorrectIdx = -1;
+    options.forEach((o) => { o.isCorrect = false; });
+  } else if (markedIndices.length === 1) {
+    suggestedCorrectIdx = markedIndices[0];
+  } else {
     const fmt = aiDocxHealer.detectFormattedKey(badText);
-    if (fmt.correctIndex >= 0 && fmt.correctIndex < options.length) {
+    if (fmt.correctIndex >= 0 && fmt.correctIndex < options.length && !fmt.ambiguous) {
       suggestedCorrectIdx = fmt.correctIndex;
       if (options[suggestedCorrectIdx]) {
         options[suggestedCorrectIdx].isCorrect = true;
@@ -221,16 +294,21 @@ function extractQuestionCandidates(badText) {
     questionText: questionStem,
     options,
     suggestedCorrectIdx,
+    ...(isAmbiguous ? { isAmbiguous: true } : {}),
   };
 }
 
 module.exports = {
+  QUESTION_STATUS,
+  MAX_DOCX_QUESTIONS,
+  enforceQuestionLimit,
   SubjectSchema,
   BlockNameSchema,
   validateSubject,
   validateBlockName,
   escapeMarkdown,
   sanitizeQuizQuestions,
+  sanitizeQuizQuestionsWithReport,
   validateQuizQuestion,
   extractQuestionCandidates,
 };

@@ -171,16 +171,26 @@ async function onEssayInput(ctx) {
         const msg = await ctx.reply("⏳ <i>AI Tutor matningizni tekshirmoqda...</i>", { parse_mode: 'HTML' });
 
         try {
-            const analysis = await aiService.analyzeEssay(text);
+            const rawResult = await aiService.analyzeEssay(text);
+            const isTypedResult = rawResult && typeof rawResult === 'object' && 'ok' in rawResult;
+            const analysis = isTypedResult ? (rawResult.text || '') : rawResult;
+            const isSuccess = isTypedResult
+                ? rawResult.ok === true
+                : Boolean(analysis && !analysis.startsWith('⚠️') && !analysis.startsWith('🤖 Kechirasiz'));
+            const wasTruncated = isTypedResult
+                ? Boolean(rawResult.truncated)
+                : text.length > (aiService.MAX_AI_INPUT_CHARS || 15000);
 
             // ✅ Muvaffaqiyatli so'rov — faqat user limitini oshiramiz (global/fn kvota aiService ichida hisoblanadi)
-            const isAiErrorReply = !analysis || analysis.startsWith('⚠️') || analysis.startsWith('🤖 Kechirasiz');
-            if (!isAiErrorReply) {
+            if (isSuccess) {
                 await aiRateLimiter.recordUserUsage(userId).catch(() => {});
             }
 
             const remaining = userCheck.remaining !== undefined ? userCheck.remaining : '∞';
-            const footer = `\n\n📊 Qolgan limitingiz: ${remaining}\n${AI_WARNING_TEXT}`;
+            const truncWarning = wasTruncated
+                ? `\n\n⚠️ <i>Matn ${aiService.MAX_AI_INPUT_CHARS || 15000} belgidan uzun bo'lgani uchun faqat dastlabki qismi tahlil qilindi.</i>`
+                : '';
+            const footer = `${truncWarning}\n\n📊 Qolgan limitingiz: ${remaining}\n${AI_WARNING_TEXT}`;
             const formattedBody = truncateText(`${analysis}${footer}`, 4000);
 
             try {

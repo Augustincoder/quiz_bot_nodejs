@@ -30,11 +30,12 @@ function normalizeQuestionText(text) {
     .toLowerCase()
     // Standardize Uzbek/Russian apostrophes: ‘, ’, `, ՚, ʼ, ' -> '
     .replace(/[\u2018\u2019\u02BC\u0060\u00B4\u201B]/g, "'")
-    // Remove leading numbering (e.g., "1. ", "25) ", "Savol 1: ", "1 - ")
-    // Only strip when accompanied by delimiter symbols like ., ), :, -
-    .replace(/^\s*(?:savol\s*\d+\s*[\:\.\)\-]\s*|\d+[\:\.\)\-]\s*)/i, '')
-    // Remove all punctuation and symbols except essential alphanumeric & apostrophe
-    .replace(/[^\p{L}\p{N}\s']/gu, ' ')
+    // Remove leading numbering while preserving decimals like "1.5" (DOC-04)
+    .replace(/^\s*(?:savol\s*\d+\s*(?:\.(?!\d)|[\:\)\-])\s*|\d+(?:\.(?!\d)|[\:\)\-])\s+)/i, '')
+    // Preserve math & comparison operators so "2 + 2 = 4" vs "2 - 2 = 4" stay distinct (DOC-05)
+    .replace(/([+\-*/=<>^%±×÷≠≤≥√])/g, ' $1 ')
+    // Remove other punctuation except alphanumeric, apostrophe, and math operators
+    .replace(/[^\p{L}\p{N}\s'+\-*/=<>^%±×÷≠≤≥√]/gu, ' ')
     // Collapse all whitespace sequences into a single space
     .replace(/\s+/g, ' ')
     .trim();
@@ -88,6 +89,11 @@ function expandInlineOptions(lines) {
 
     const matches = [...trimmed.matchAll(inlinePattern)];
     if (matches.length >= 2) {
+      // DOC-01: Preserve question stem appearing before the first inline option
+      if (matches[0].index > 0) {
+        const stem = trimmed.substring(0, matches[0].index).trim();
+        if (stem) result.push(stem);
+      }
       // Multiple options detected on one line!
       for (let i = 0; i < matches.length; i++) {
         const start = matches[i].index + (matches[i][0].startsWith(' ') || matches[i][0].startsWith('\t') ? 1 : 0);
@@ -186,13 +192,13 @@ function detectSeparatorsHierarchy(text) {
  * @returns {string[]}
  */
 function splitBlocksByNumberingOrLines(text) {
-  // Check if text has numbered items at start of lines (e.g. "1. ", "2) ", "1-")
-  const numberedPattern = /(?:\r?\n|^)(?=\s*\d+[\)\.\-]\s+)/g;
+  // Check if text has numbered items at start of lines while preserving decimals like "1.5" (DOC-04)
+  const numberedPattern = /(?:\r?\n|^)(?=\s*\d+(?:\.(?!\d)|[\)\-])\s+)/g;
   const numberedMatches = text.match(numberedPattern);
 
   if (numberedMatches && numberedMatches.length >= 2) {
     // Numbered questions detected!
-    const parts = text.split(/(?:\r?\n|^)(?=\s*\d+[\)\.\-]\s+)/);
+    const parts = text.split(/(?:\r?\n|^)(?=\s*\d+(?:\.(?!\d)|[\)\-])\s+)/);
     return parts.map(p => p.trim()).filter(Boolean);
   }
 
@@ -215,6 +221,7 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
   const valid = [];
   const invalid = [];
   const duplicates = [];
+  let ambiguousCount = 0;
 
   if (!text || typeof text !== 'string' || !text.trim()) {
     return {
@@ -292,7 +299,10 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
     }
 
     const questionLines = parts.slice(0, firstOptIdx);
-    let questionText = questionLines.join('\n').replace(/^\s*(?:savol\s*\d+\s*[\:\.\)\-]\s*|\d+[\:\.\)\-]\s*)/i, '').trim();
+    let questionText = questionLines
+      .join('\n')
+      .replace(/^\s*(?:savol\s*\d+\s*(?:\.(?!\d)|[\:\)\-])\s*|\d+(?:\.(?!\d)|[\:\)\-])\s+)/i, '')
+      .trim();
 
     if (!questionText) {
       invalid.push(block.trim());
@@ -329,6 +339,7 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
     }
 
     const opts = [];
+    const correctMatches = [];
     let correctIdx = -1;
 
     for (let i = firstOptIdx; i < parts.length; i++) {
@@ -360,14 +371,14 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
         }
       }
 
-      // 4. Check trailing #, *, + (e.g., "A) Text #", "Text +")
+      // 4. Context-aware trailing #, *, + (DOC-03: do not treat "C++", "A+", "C#" as correct markers)
       if (mode === 'hash' && !isCorrect) {
-        if (optText.endsWith('#') || optText.endsWith('*')) {
+        if ((optText.endsWith('#') && !/\b[A-Za-z]#$/i.test(optText)) || optText.endsWith('*')) {
           isCorrect = true;
           optText = optText.slice(0, -1).trim();
-        } else if (canUsePlusAsAnswerKey && optText.endsWith('+')) {
+        } else if (canUsePlusAsAnswerKey && /\s+\+$/.test(optText)) {
           isCorrect = true;
-          optText = optText.slice(0, -1).trim();
+          optText = optText.replace(/\s+\+$/, '').trim();
         }
       }
 
@@ -379,13 +390,18 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
       if (!optText) continue;
       opts.push(optText);
       if (isCorrect) {
+        correctMatches.push(opts.length - 1);
         correctIdx = opts.length - 1;
       }
     }
 
-    // Apply explicit trailing key if valid
+    // Apply explicit trailing key if valid; DOC-02: multiple inline markers are ambiguous
     if (explicitCorrectIdx >= 0 && explicitCorrectIdx < opts.length) {
       correctIdx = explicitCorrectIdx;
+    } else if (mode === 'hash' && correctMatches.length > 1) {
+      ambiguousCount++;
+      invalid.push(block.trim());
+      continue;
     }
 
     // Ensure option uniqueness (Telegram Poll requirement)
@@ -538,6 +554,7 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
       totalFound: rawBlocks.length,
       validCount: finalValid.length,
       invalidCount: invalid.length,
+      ambiguousCount,
       duplicateCount: duplicates.length,
       hierarchyType: hierarchy.type,
     },

@@ -687,7 +687,62 @@ async function parseDocxQuestions(filePath, mode = 'hash', options = {}) {
   if (text.length > MAX_DOCX_EXTRACTED_CHARS) {
     throw new Error(`DOCX matn hajmi juda katta (${text.length} belgi, max ${MAX_DOCX_EXTRACTED_CHARS}).`);
   }
-  return parseTextQuestions(text, mode, options);
+  const parsed = parseTextQuestions(text, mode, options);
+
+  // DOC-10: Preserve bold/underline/highlight formatting metadata for invalid blocks in hash mode
+  if (mode === 'hash' && Array.isArray(parsed.invalid) && parsed.invalid.length > 0 && typeof mammoth.convertToHtml === 'function') {
+    try {
+      const htmlRes = await mammoth.convertToHtml({ buffer: fileBuf });
+      const html = htmlRes?.value || '';
+      if (html && html.length <= MAX_DOCX_EXTRACTED_CHARS * 2 && /<(?:strong|b|u|mark)[\s>]/i.test(html)) {
+        const aiDocxHealer = require('../services/aiDocxHealer');
+        const { QUESTION_STATUS } = require('../validators/testValidators');
+        const { normalizeQuestionText } = require('./smartQuestionParser');
+        const htmlParas = html
+          .split(/<\/p>/i)
+          .map((p) => p.trim())
+          .filter(Boolean);
+
+        // Group HTML paragraphs into question blocks matching parsed.invalid stems
+        const stillInvalid = [];
+        for (const badBlock of parsed.invalid) {
+          const badLines = String(badBlock || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          if (badLines.length < 3) {
+            stillInvalid.push(badBlock);
+            continue;
+          }
+          const badStemNorm = normalizeQuestionText(badLines[0]);
+          const startIdx = badStemNorm
+            ? htmlParas.findIndex((p) => normalizeQuestionText(aiDocxHealer.stripHtmlTags(p)) === badStemNorm)
+            : -1;
+          if (startIdx === -1 || startIdx + badLines.length > htmlParas.length) {
+            stillInvalid.push(badBlock);
+            continue;
+          }
+          const sliceHtml = htmlParas.slice(startIdx, startIdx + badLines.length).map((p) => `${p}</p>`).join('\n');
+          const detected = aiDocxHealer.detectFormattedKey(sliceHtml);
+          if (!detected.ambiguous && detected.correctIndex >= 0 && detected.correctIndex < badLines.length - 1) {
+            const opts = badLines.slice(1).map((optLine) =>
+              optLine.replace(/^[#*+]?\s*(\[[xX ]\]\s*)?(?:[A-Za-z0-9][\)\.\-]|[•\-\*])\s*/, '').trim() || optLine
+            );
+            parsed.valid.push({
+              question: badLines[0].replace(/^\s*(?:savol\s*\d+\s*(?:\.(?!\d)|[\:\)\-])\s*|\d+(?:\.(?!\d)|[\:\)\-])\s+)/i, '').trim() || badLines[0],
+              options: opts,
+              correct_index: detected.correctIndex,
+              status: QUESTION_STATUS.HEURISTIC_RECOVERED,
+            });
+          } else {
+            stillInvalid.push(badBlock);
+          }
+        }
+        parsed.invalid = stillInvalid;
+      }
+    } catch {
+      // Graceful fallback to raw text result
+    }
+  }
+
+  return parsed;
 }
 
 function parseLegacyTextQuestions(text, mode = 'hash') {

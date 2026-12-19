@@ -47,6 +47,7 @@ const ADMIN_ID = ADMIN_IDS[0] || null;
 const SECOND_BOT = env('SECOND_BOT', '');
 const CARD_NUMBER = env('CARD_NUMBER', '');
 const GEMINI_API_KEY = env('GEMINI_API_KEY', '');
+const GEMINI_MODEL = (env('GEMINI_MODEL') || env('AI_MODEL') || 'gemini-3.1-flash-lite-preview').trim() || 'gemini-3.1-flash-lite-preview';
 const TIMETABLE_STORAGE_CHANNEL_ID = env('TIMETABLE_STORAGE_CHANNEL_ID') ||
   env('CHANNEL_ID') ||
   env('STORAGE_CHANNEL_ID') ||
@@ -97,6 +98,7 @@ module.exports = {
   SECOND_BOT,
   CARD_NUMBER,
   GEMINI_API_KEY,
+  GEMINI_MODEL,
   TIMETABLE_STORAGE_CHANNEL_ID,
   APP_URL,
   normalizePublicUrl,

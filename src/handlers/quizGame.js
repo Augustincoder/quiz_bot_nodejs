@@ -1582,8 +1582,13 @@ async function cbAiExplainMistakes(ctx) {
   );
 
   try {
-    const explanation = await aiService.explainMistakesBatch(currentMistakes);
-    if (explanation && !explanation.startsWith("⚠️") && !explanation.startsWith("🤖 Kechirasiz")) {
+    const rawExplanation = await aiService.explainMistakesBatch(currentMistakes);
+    const isTypedResult = rawExplanation && typeof rawExplanation === 'object' && 'ok' in rawExplanation;
+    const explanation = isTypedResult ? (rawExplanation.text || '') : rawExplanation;
+    const isSuccess = isTypedResult
+      ? rawExplanation.ok === true
+      : Boolean(explanation && !explanation.startsWith("⚠️") && !explanation.startsWith("🤖 Kechirasiz"));
+    if (isSuccess) {
       await aiRateLimiter.recordUserUsage(userId).catch(() => {});
     }
     await safeEdit(

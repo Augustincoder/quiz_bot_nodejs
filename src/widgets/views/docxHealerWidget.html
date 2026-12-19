@@ -646,54 +646,85 @@
         W.HapticFeedback.impactOccurred('medium');
       }
 
-      sendWidgetQuery('auto_heal_all', { questions: questions }, function(res) {
-        btn.innerHTML = '<span>AI Barchasini Avto-Tuzatish</span>';
-        btn.disabled = false;
-
-        if (res && res.data && res.data.healed && res.data.healed.length > 0) {
-          questions = res.data.healed;
-          showToast('Barcha savollar AI orqali tiklandi');
-        } else {
-          questions.forEach(function(q) {
-            if (q.options && q.options.length > 0 && !q.options.some(function(o) { return o.isCorrect; })) {
-              q.options[0].isCorrect = true;
-              q.error = 'Tiklandi';
+      postWidgetQuery('auto_heal_all', { questions: questions })
+        .then(function(res) {
+          if (!res || !res.ok || !res.data || !Array.isArray(res.data.healed)) {
+            showToast("AI savollarni tiklay olmadi. Javoblarni qo‘lda belgilang.");
+            if (W.HapticFeedback && typeof W.HapticFeedback.notificationOccurred === 'function') {
+              W.HapticFeedback.notificationOccurred('warning');
             }
-          });
-          showToast('Savollar muvaffaqiyatli tiklandi');
+            return;
+          }
+          questions = res.data.healed;
+          var healedCount = Number(res.data.healedCount || 0);
+          var remainingCount = Number(res.data.remainingCount || 0);
+          if (healedCount > 0 && remainingCount === 0) {
+            showToast('Barcha savollar (' + healedCount + ' ta) AI orqali tiklandi');
+          } else if (healedCount > 0) {
+            showToast(healedCount + ' ta savol tiklandi, ' + remainingCount + ' ta savolni qo‘lda belgilang');
+          } else {
+            showToast("AI savollarni tiklay olmadi. Javoblarni qo‘lda belgilang.");
+          }
+          if (W.HapticFeedback && typeof W.HapticFeedback.notificationOccurred === 'function') {
+            W.HapticFeedback.notificationOccurred(healedCount > 0 ? 'success' : 'warning');
+          }
+          renderQuestion();
+        })
+        .catch(function() {
+          showToast("AI savollarni tiklay olmadi. Javoblarni qo‘lda belgilang.");
+          if (W.HapticFeedback && typeof W.HapticFeedback.notificationOccurred === 'function') {
+            W.HapticFeedback.notificationOccurred('error');
+          }
+        })
+        .finally(function() {
+          btn.innerHTML = '<span>AI Barchasini Avto-Tuzatish</span>';
+          btn.disabled = false;
+        });
+    }
+
+    async function saveAndComplete() {
+      var btn = document.getElementById('btn-save');
+      var prevLabel = btn ? btn.textContent : 'Saqlash va yakunlash';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Saqlanmoqda...';
+      }
+
+      try {
+        var result = await postWidgetQuery('save_docx', { questions: questions });
+        if (!result || !result.ok || !result.data || result.data.status !== 'completed') {
+          throw new Error('Saqlash tasdiqlanmadi');
         }
+
         if (W.HapticFeedback && typeof W.HapticFeedback.notificationOccurred === 'function') {
           W.HapticFeedback.notificationOccurred('success');
         }
-        renderQuestion();
-      });
-    }
-
-    function saveAndComplete() {
-      var btn = document.getElementById('btn-save');
-      if (btn) btn.textContent = 'Saqlanmoqda...';
-
-      if (W.HapticFeedback && typeof W.HapticFeedback.notificationOccurred === 'function') {
-        W.HapticFeedback.notificationOccurred('success');
-      }
-
-      sendWidgetQuery('save_docx', { questions: questions }, function() {
-        showToast('Muvaffaqiyatli saqlandi');
+        showToast("O‘zgarishlar savatga saqlandi");
         setTimeout(function() {
           if (W.close && typeof W.close === 'function') {
             W.close();
           } else if (window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.close === 'function') {
             window.Telegram.WebApp.close();
           } else {
-            document.body.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:80vh;text-align:center;padding:20px"><h2 style="color:#34D399;margin-bottom:8px">Muvaffaqiyatli Saqlandi</h2><p style="color:var(--text-secondary);font-size:13.5px">O‘zgartirishlar saqlandi. Telegram botga qaytishingiz mumkin.</p></div>';
+            document.body.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:80vh;text-align:center;padding:20px"><h2 style="color:#34D399;margin-bottom:8px">Savatga saqlandi</h2><p style="color:var(--text-secondary);font-size:13.5px">O‘zgartirishlar qoralama (draft) sifatida saqlandi. Testni bazaga yozish uchun Telegram botga qaytib yakunlang.</p></div>';
           }
         }, 320);
-      });
+      } catch (err) {
+        if (W.HapticFeedback && typeof W.HapticFeedback.notificationOccurred === 'function') {
+          W.HapticFeedback.notificationOccurred('error');
+        }
+        showToast("Saqlanmadi. Oynani yopmasdan qayta urinib ko‘ring.");
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = prevLabel;
+        }
+      }
     }
 
-    function sendWidgetQuery(action, actionData, cb) {
+    function postWidgetQuery(action, actionData) {
       var token = '{{TOKEN}}' || rawData.token;
-      fetch('/widget/query', {
+      return fetch('/widget/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: token, action: action, data: actionData })
@@ -707,16 +738,23 @@
         return r.json();
       })
       .then(function(res) {
-        if (res && res.ok === false) {
-          throw new Error(res.error || 'So‘rov muvaffaqiyatsiz');
+        if (!res || res.ok === false) {
+          throw new Error((res && res.error) || 'So‘rov muvaffaqiyatsiz');
         }
-        if (cb) cb(res);
-      })
-      .catch(function(err) {
-        console.error('Widget query network/server error:', err);
-        showToast('Xatolik: ' + (err.message || 'Tarmoq xatosi'));
-        if (cb) cb(null);
+        return res;
       });
+    }
+
+    function sendWidgetQuery(action, actionData, cb) {
+      postWidgetQuery(action, actionData)
+        .then(function(res) {
+          if (cb) cb(res);
+        })
+        .catch(function(err) {
+          console.error('Widget query network/server error:', err);
+          showToast('Xatolik: ' + (err.message || 'Tarmoq xatosi'));
+          if (cb) cb(null);
+        });
     }
 
     var touchStartX = 0;
