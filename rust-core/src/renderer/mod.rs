@@ -884,31 +884,22 @@ pub fn render_schedule_to_png(
             }
 
             let lesson = &lessons[0];
-            let subj_lower = lesson.subject.to_lowercase();
-            let mut span = if lesson.weight > 1 {
-                lesson.weight as usize
-            } else {
-                1
-            };
+            // BUG-010: Never force span=2 by subject name or weight; only merge when the next slot
+            // actually holds the same continuing lesson so distinct subjects are never hidden.
+            let mut span: usize = 1;
 
-            if subj_lower.contains("jismoniy madaniyat") || subj_lower.contains("jismoniy tarbiya") {
-                span = 2;
-            }
-
-            if span == 1 {
-                while p_num + span <= max_period {
-                    let nxt = &grid[day_idx][p_num + span];
-                    if let Some(first_nxt) = nxt.first() {
-                        if first_nxt.subject == lesson.subject
-                            && first_nxt.teacher == lesson.teacher
-                            && first_nxt.room == lesson.room
-                        {
-                            span += 1;
-                            continue;
-                        }
+            while p_num + span <= max_period {
+                let nxt = &grid[day_idx][p_num + span];
+                if let Some(first_nxt) = nxt.first() {
+                    let is_same_lesson = first_nxt.subject == lesson.subject
+                        && first_nxt.teacher == lesson.teacher
+                        && first_nxt.room == lesson.room;
+                    if is_same_lesson {
+                        span += 1;
+                        continue;
                     }
-                    break;
                 }
+                break;
             }
 
             if p_num + span - 1 > max_period {

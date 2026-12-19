@@ -133,6 +133,7 @@ function hydrateIndexedDatabase(rustResult, defaultNum) {
   const classesById = new Map();
   const classesByName = new Map();
   const schedulesByClassId = new Map();
+  const hashesByClassId = new Map();
   const buildingsByClassId = new Map();
   const emptyRoomsMatrix = new Map();
 
@@ -155,6 +156,9 @@ function hydrateIndexedDatabase(rustResult, defaultNum) {
       ? JSON.parse(entry.scheduleJson)
       : entry.schedule;
     schedulesByClassId.set(entry.classId, parsed);
+    if (entry.scheduleHash) {
+      hashesByClassId.set(entry.classId, entry.scheduleHash);
+    }
   }
 
   for (const entry of (rustResult.buildings || [])) {
@@ -173,6 +177,7 @@ function hydrateIndexedDatabase(rustResult, defaultNum) {
     classesByName,
     classNamesList: rustResult.classNamesList || [],
     schedulesByClassId,
+    hashesByClassId,
     buildingsByClassId,
     emptyRoomsMatrix,
     _cardCount: rustResult.cardCount || 0,

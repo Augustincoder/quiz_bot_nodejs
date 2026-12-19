@@ -13,21 +13,31 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::sync::OnceLock;
 
-static INDEXER_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap (RST-13)
+
+static INDEXER_POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+
+/// Recoverable Rayon thread pool initializer defaulting to 1 thread for 0.2 vCPU (RST-10, PERF-004).
+pub fn try_get_pool() -> Result<&'static rayon::ThreadPool, String> {
+    INDEXER_POOL
+        .get_or_init(|| {
+            let threads = std::env::var("RUST_RAYON_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 4);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("quiz-rust-{i}"))
+                .build()
+                .map_err(|e| format!("Failed to create bounded rayon thread pool: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
 
 pub fn get_pool() -> &'static rayon::ThreadPool {
-    INDEXER_POOL.get_or_init(|| {
-        let threads = std::env::var("RUST_RAYON_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2)
-            .clamp(1, 4);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("quiz-rust-{i}"))
-            .build()
-            .expect("Failed to create bounded rayon thread pool")
-    })
+    try_get_pool().expect("bounded rayon pool initialized")
 }
 
 #[napi(object)]
@@ -43,6 +53,7 @@ pub struct ClassRecord {
 pub struct ScheduleEntry {
     pub class_id: String,
     pub schedule_json: String,
+    pub schedule_hash: String,
 }
 
 #[napi(object)]
@@ -205,12 +216,19 @@ fn escape_room_html(name: &str) -> String {
 }
 
 pub fn decode_raw_bytes(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err("EduPage payload exceeds 64MB memory budget".to_string());
+    }
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut out = Vec::with_capacity(bytes.len().saturating_mul(6));
-        decoder
+        let decoder = GzDecoder::new(bytes);
+        let mut bounded = decoder.take(MAX_DECOMPRESSED_BYTES + 1);
+        let mut out = Vec::with_capacity(bytes.len().saturating_mul(6).min(16 * 1024 * 1024));
+        bounded
             .read_to_end(&mut out)
             .map_err(|e| format!("Failed to gunzip EduPage payload: {e}"))?;
+        if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
+            return Err("Decompressed EduPage payload exceeds 64MB memory budget".to_string());
+        }
         serde_json::from_slice(&out).map_err(|e| format!("Failed to parse gunzipped JSON: {e}"))
     } else {
         serde_json::from_slice(bytes).map_err(|e| format!("Failed to parse EduPage JSON: {e}"))
@@ -593,61 +611,65 @@ pub fn index_timetable_from_bytes(
         }
     }
 
-    // Parallel serialize schedules + compute buildings via bounded rayon pool
-    let schedules_and_buildings: Result<Vec<(ScheduleEntry, BuildingEntry)>, String> = get_pool().install(|| {
-        schedules_order
-            .par_iter()
-            .map(|cid| {
-                let sched = schedules_map
-                    .get(cid)
-                    .ok_or_else(|| format!("Missing schedule for classId {cid}"))?;
-                let schedule_json = serde_json::to_string(sched)
-                    .map_err(|e| format!("Failed to serialize schedule for {cid}: {e}"))?;
+    // Compute schedule_json, inline SHA-256 hash (RST-05), and buildings via recoverable pool (RST-10)
+    let build_entry = |cid: &String| -> Result<(ScheduleEntry, BuildingEntry), String> {
+        let sched = schedules_map
+            .get(cid)
+            .ok_or_else(|| format!("Missing schedule for classId {cid}"))?;
+        let schedule_json = serde_json::to_string(sched)
+            .map_err(|e| format!("Failed to serialize schedule for {cid}: {e}"))?;
+        let simplified = simplify_raw_schedule(sched);
+        let schedule_hash = sha256_of_simplified(&simplified)?;
 
-                let mut binos_set: HashSet<String> = HashSet::new();
-                for day_map in sched.values() {
-                    for lessons in day_map.values() {
-                        for l in lessons {
-                            if !l.room.is_empty()
-                                && l.room != "?"
-                                && !l.room.to_lowercase().contains("online")
-                            {
-                                for part in l.room.split(',') {
-                                    if let Some(loc) = parse_room_location(part.trim()) {
-                                        if !loc.bino.is_empty() {
-                                            binos_set.insert(loc.bino);
-                                        }
-                                    }
+        let mut binos_set: HashSet<String> = HashSet::new();
+        for day_map in sched.values() {
+            for lessons in day_map.values() {
+                for l in lessons {
+                    if !l.room.is_empty()
+                        && l.room != "?"
+                        && !l.room.to_lowercase().contains("online")
+                    {
+                        for part in l.room.split(',') {
+                            if let Some(loc) = parse_room_location(part.trim()) {
+                                if !loc.bino.is_empty() {
+                                    binos_set.insert(loc.bino);
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
 
-                let mut binos: Vec<String> = binos_set.into_iter().collect();
-                binos.sort_by(|a, b| {
-                    if a == "Asosiy bino" && b != "Asosiy bino" {
-                        Ordering::Less
-                    } else if b == "Asosiy bino" && a != "Asosiy bino" {
-                        Ordering::Greater
-                    } else {
-                        natural_cmp(a, b)
-                    }
-                });
+        let mut binos: Vec<String> = binos_set.into_iter().collect();
+        binos.sort_by(|a, b| {
+            if a == "Asosiy bino" && b != "Asosiy bino" {
+                Ordering::Less
+            } else if b == "Asosiy bino" && a != "Asosiy bino" {
+                Ordering::Greater
+            } else {
+                natural_cmp(a, b)
+            }
+        });
 
-                Ok((
-                    ScheduleEntry {
-                        class_id: cid.clone(),
-                        schedule_json,
-                    },
-                    BuildingEntry {
-                        class_id: cid.clone(),
-                        buildings: binos,
-                    },
-                ))
-            })
-            .collect()
-    });
+        Ok((
+            ScheduleEntry {
+                class_id: cid.clone(),
+                schedule_json,
+                schedule_hash,
+            },
+            BuildingEntry {
+                class_id: cid.clone(),
+                buildings: binos,
+            },
+        ))
+    };
+
+    let schedules_and_buildings: Result<Vec<(ScheduleEntry, BuildingEntry)>, String> =
+        match try_get_pool() {
+            Ok(pool) => pool.install(|| schedules_order.par_iter().map(build_entry).collect()),
+            Err(_) => schedules_order.iter().map(build_entry).collect(),
+        };
 
     let pairs = schedules_and_buildings?;
     let mut schedules = Vec::with_capacity(pairs.len());
@@ -769,9 +791,16 @@ mod tests {
 
     #[test]
     fn test_bounded_rayon_pool_threads() {
-        let pool = get_pool();
+        let pool = try_get_pool().expect("pool init must succeed");
         let threads = pool.current_num_threads();
         assert!((1..=4).contains(&threads), "Expected 1..=4 threads, got {threads}");
+    }
+
+    #[test]
+    fn test_decode_raw_bytes_rejects_oversized_payload() {
+        let huge = vec![b' '; (MAX_DECOMPRESSED_BYTES as usize) + 1];
+        let res = decode_raw_bytes(&huge);
+        assert!(res.is_err(), "Oversized payload must be rejected cleanly");
     }
 }
 

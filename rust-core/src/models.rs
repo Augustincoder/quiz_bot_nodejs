@@ -86,11 +86,22 @@ pub fn value_to_i32(v: Option<&Value>) -> Option<i32> {
     }
 }
 
-fn lesson_sort_key(l: &SimplifiedLesson) -> String {
-    format!(
-        "{}:{}:{}:{}:{}",
-        l.subject, l.room, l.teacher, l.subgroup, l.week_parity
+/// Zero-allocation tuple comparator (RST-09).
+fn cmp_simplified_lessons(a: &SimplifiedLesson, b: &SimplifiedLesson) -> std::cmp::Ordering {
+    (
+        a.subject.as_str(),
+        a.room.as_str(),
+        a.teacher.as_str(),
+        a.subgroup.as_str(),
+        a.week_parity.as_str(),
     )
+        .cmp(&(
+            b.subject.as_str(),
+            b.room.as_str(),
+            b.teacher.as_str(),
+            b.subgroup.as_str(),
+            b.week_parity.as_str(),
+        ))
 }
 
 /// Extracts a normalized, deterministic representation of a weekly schedule,
@@ -146,7 +157,7 @@ pub fn simplify_schedule_value(schedule: &Value) -> SimplifiedScheduleMap {
                 })
                 .unwrap_or_default();
 
-            list.sort_by(|a, b| lesson_sort_key(a).cmp(&lesson_sort_key(b)));
+            list.sort_by(cmp_simplified_lessons);
             day_map.insert(p_num, list);
         }
 
@@ -177,7 +188,7 @@ pub fn simplify_raw_schedule(raw_sched: &BTreeMap<u32, BTreeMap<u32, Vec<Schedul
                     week_parity: l.week_parity.trim().to_string(),
                 })
                 .collect();
-            list.sort_by(|a, b| lesson_sort_key(a).cmp(&lesson_sort_key(b)));
+            list.sort_by(cmp_simplified_lessons);
             s_day.insert(p, list);
         }
         if !s_day.is_empty() {
