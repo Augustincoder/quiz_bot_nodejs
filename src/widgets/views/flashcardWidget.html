@@ -585,12 +585,14 @@
       ]
     };
 
-    let cards = (deck.cards && deck.cards.length > 0) ? [...deck.cards] : [
+    const baseCards = (deck.cards && deck.cards.length > 0) ? [...deck.cards] : [
       { q: 'Savol namunasi', a: 'To\'g\'ri javob' }
     ];
-    let currentIndex = 0;
+    // RAM-009: Bounded queue of indices (length NEVER exceeds baseCards.length) & capped history stack
+    const MAX_HISTORY = 50;
+    let cardQueue = baseCards.map((_, i) => i);
     let learnedCount = 0;
-    const totalCount = cards.length;
+    const totalCount = baseCards.length;
     let historyStack = [];
     let isAnimating = false;
 
@@ -614,7 +616,7 @@
     }
 
     function renderCurrentCard() {
-      if (currentIndex >= cards.length) {
+      if (cardQueue.length === 0) {
         showFinish();
         return;
       }
@@ -629,16 +631,17 @@
       void cardEl.offsetWidth;
       cardEl.style.transition = '';
 
-      const c = cards[currentIndex];
+      const headIdx = cardQueue[0];
+      const c = baseCards[headIdx];
       frontText.textContent = c.q || c.question || 'Savol';
       currentAnswerText = c.a || c.answer || 'To\'g\'ri javob';
 
-      const numVal = (c.id !== undefined ? Number(c.id) + 1 : currentIndex + 1);
+      const numVal = (c.id !== undefined ? Number(c.id) + 1 : headIdx + 1);
       const cardLabel = pad2(numVal) + ' / ' + pad2(totalCount);
       document.getElementById('card-num-front').textContent = cardLabel;
       document.getElementById('card-num-back').textContent = cardLabel;
 
-      const remaining = Math.max(0, cards.length - currentIndex);
+      const remaining = cardQueue.length;
       statLearned.textContent = learnedCount;
       statRemaining.textContent = remaining;
       statTotal.textContent = totalCount;
@@ -661,31 +664,39 @@
       haptic('selection');
     }
 
+    function pushHistory(entry) {
+      if (historyStack.length >= MAX_HISTORY) {
+        historyStack.shift();
+      }
+      historyStack.push(entry);
+    }
+
     function handleCardAction(action) {
-      if (isAnimating || currentIndex >= cards.length) return;
+      if (isAnimating || cardQueue.length === 0) return;
       isAnimating = true;
 
-      const currentCard = cards[currentIndex];
-      const realCardIdx = currentCard && currentCard.id !== undefined ? currentCard.id : currentIndex;
+      const headIdx = cardQueue[0];
+      const currentCard = baseCards[headIdx];
+      const realCardIdx = currentCard && currentCard.id !== undefined ? currentCard.id : headIdx;
 
       if (action === 'known') {
         haptic('impact', 'medium');
-        historyStack.push({ action: 'known', index: currentIndex });
+        pushHistory({ action: 'known', cardPos: headIdx });
         learnedCount++;
         cardEl.classList.add('slide-right');
         sendWidgetQuery('card_action', { cardIdx: realCardIdx, action: 'known' });
         setTimeout(() => {
-          currentIndex++;
+          cardQueue.shift();
           renderCurrentCard();
         }, 250);
       } else {
         haptic('impact', 'light');
-        historyStack.push({ action: 'repeat', index: currentIndex });
+        pushHistory({ action: 'repeat', cardPos: headIdx });
         cardEl.classList.add('slide-left');
         sendWidgetQuery('card_action', { cardIdx: realCardIdx, action: 'repeat' });
         setTimeout(() => {
-          cards.push(currentCard);
-          currentIndex++;
+          const moved = cardQueue.shift();
+          cardQueue.push(moved);
           renderCurrentCard();
         }, 250);
       }
@@ -696,10 +707,11 @@
       const last = historyStack.pop();
       if (last.action === 'known') {
         learnedCount = Math.max(0, learnedCount - 1);
+        cardQueue.unshift(last.cardPos);
       } else if (last.action === 'repeat') {
-        cards.pop();
+        const tail = cardQueue.pop();
+        cardQueue.unshift(tail !== undefined ? tail : last.cardPos);
       }
-      currentIndex = last.index;
       haptic('selection');
       document.getElementById('card-arena').style.display = 'block';
       document.getElementById('actions-grid').style.display = 'block';
@@ -721,10 +733,9 @@
 
     function restartDeck() {
       haptic('impact', 'medium');
-      currentIndex = 0;
+      cardQueue = baseCards.map((_, i) => i);
       learnedCount = 0;
       historyStack = [];
-      cards = (deck.cards && deck.cards.length > 0) ? [...deck.cards] : [];
       document.getElementById('card-arena').style.display = 'block';
       document.getElementById('actions-grid').style.display = 'block';
       document.getElementById('finish-screen').classList.remove('active');

@@ -732,8 +732,8 @@ async function runSmartScheduleIntervalTick(bot, options = {}) {
 
     if (useQueue && queuedJobs.length > 0) {
       await ensureQueueResumed(broadcastQueue, 'broadcastQueue');
-      for (let i = 0; i < queuedJobs.length; i += 500) {
-        await broadcastQueue.addBulk(queuedJobs.slice(i, i + 500));
+      for (let i = 0; i < queuedJobs.length; i += 100) {
+        await broadcastQueue.addBulk(queuedJobs.slice(i, i + 100));
       }
       logger.info('Smart schedule interval tick enqueued jobs via BullMQ', { count: queuedJobs.length });
     }

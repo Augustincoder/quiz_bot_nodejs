@@ -9,7 +9,19 @@ const { States, setState, clearState, updateData, getData, safeEdit, escapeHtml,
 const logger = require('../core/logger');
 
 // In-flight active request lock to prevent duplicate concurrent AI test generations (Bug 45)
+// In-flight active request lock to prevent duplicate concurrent AI executions (Bug 45, RAM-008)
 const activeAdminAiUsers = new Set();
+
+async function runWithInFlightGuard(activeSet, key, fn) {
+  if (activeSet.has(key)) return { skipped: true };
+  activeSet.add(key);
+  try {
+    const value = await fn();
+    return { skipped: false, value };
+  } finally {
+    activeSet.delete(key);
+  }
+}
 const ADMIN_AI_LIMITS = aiRateLimiter.ADMIN_AI_LIMITS;
 
 async function checkAdminAILimit(adminId) {
@@ -126,44 +138,43 @@ async function onAiTestsText(ctx) {
     return ctx.reply(limitCheck.message, { parse_mode: 'HTML' });
   }
   await aiRateLimiter.recordAdminAIUsage(adminId);
-  activeAdminAiUsers.add(adminId);
-  
-  await updateData(ctx, { ai_test_text: studyText, ai_test_count: count });
-  setState(ctx, States.ADMIN_AI_TESTS_GENERATE);
-  
-  const status = await ctx.reply(
-    `⏳ <b>AI test yaratilmoqda...</b>\n\n📊 Qolgan limit: ${limitCheck.remaining}/${ADMIN_AI_LIMITS.DAILY_LIMIT}`,
-    { parse_mode: 'HTML' }
-  );
-  
-  try {
-    const questions = await aiService.generateQuizFromText(studyText, count);
-    if (!questions || !questions.length) {
-      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ AI test yaratishda xatolik yuz berdi.").catch(() => {});
+
+  await runWithInFlightGuard(activeAdminAiUsers, adminId, async () => {
+    await updateData(ctx, { ai_test_text: studyText, ai_test_count: count });
+    setState(ctx, States.ADMIN_AI_TESTS_GENERATE);
+
+    const status = await ctx.reply(
+      `⏳ <b>AI test yaratilmoqda...</b>\n\n📊 Qolgan limit: ${limitCheck.remaining}/${ADMIN_AI_LIMITS.DAILY_LIMIT}`,
+      { parse_mode: 'HTML' }
+    );
+
+    try {
+      const questions = await aiService.generateQuizFromText(studyText, count);
+      if (!questions || !questions.length) {
+        await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ AI test yaratishda xatolik yuz berdi.").catch(() => {});
+        clearState(ctx);
+        return;
+      }
+
+      await updateData(ctx, { ai_generated_questions: questions });
+      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
+        `✅ <b>AI test yaratildi!</b>\n\n📊 Savollar soni: <b>${questions.length} ta</b>\n\nNima qilamiz?`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback('👁 Ko\'rib chiqish', 'ai_tests_preview')],
+            [Markup.button.callback('💾 Saqlash', 'ai_tests_save')],
+            [Markup.button.callback('🔄 Qayta yaratish', 'ai_tests_regenerate')],
+            [Markup.button.callback('❌ Bekor qilish', 'admin_cancel')],
+          ]),
+        },
+      ).catch(() => {});
+    } catch (e) {
+      logger.error('onAiTestsText error:', { error: e.message });
+      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ Xatolik yuz berdi.").catch(() => {});
       clearState(ctx);
-      return;
     }
-    
-    await updateData(ctx, { ai_generated_questions: questions });
-    await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
-      `✅ <b>AI test yaratildi!</b>\n\n📊 Savollar soni: <b>${questions.length} ta</b>\n\nNima qilamiz?`,
-      {
-        parse_mode: 'HTML',
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback('👁 Ko\'rib chiqish', 'ai_tests_preview')],
-          [Markup.button.callback('💾 Saqlash', 'ai_tests_save')],
-          [Markup.button.callback('🔄 Qayta yaratish', 'ai_tests_regenerate')],
-          [Markup.button.callback('❌ Bekor qilish', 'admin_cancel')],
-        ]),
-      },
-    ).catch(() => {});
-  } catch (e) {
-    logger.error('onAiTestsText error:', { error: e.message });
-    await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ Xatolik yuz berdi.").catch(() => {});
-    clearState(ctx);
-  } finally {
-    activeAdminAiUsers.delete(adminId);
-  }
+  });
 }
 
 // ============================================
@@ -210,53 +221,51 @@ async function onAiTestsImage(ctx) {
   await updateData(ctx, { ai_test_count: count });
   setState(ctx, States.ADMIN_AI_TESTS_GENERATE);
   
-  const status = await ctx.reply(
-    `⏳ <b>AI test yaratilmoqda...</b>\n\n📊 Qolgan limit: ${limitCheck.remaining}/${ADMIN_AI_LIMITS.DAILY_LIMIT}`,
-    { parse_mode: 'HTML' }
-  );
-  
-  activeAdminAiUsers.add(adminId);
-  try {
-    // Rasmni temporary faylga yuklab olish
-    const fileLink = await ctx.telegram.getFileLink(photo[photo.length - 1].file_id);
-    const filePath = require('path').join(require('os').tmpdir(), `ai_test_${ctx.from.id}_${Date.now()}.jpg`);
-    const fs = require('fs');
-
+  await runWithInFlightGuard(activeAdminAiUsers, adminId, async () => {
+    const status = await ctx.reply(
+      `⏳ <b>AI test yaratilmoqda...</b>\n\n📊 Qolgan limit: ${limitCheck.remaining}/${ADMIN_AI_LIMITS.DAILY_LIMIT}`,
+      { parse_mode: 'HTML' }
+    );
     try {
-      await downloadFile(fileLink.href, filePath);
-      const questions = await aiService.generateQuizFromImage(filePath, 'image/jpeg', count);
-      
-      if (!questions || !questions.length) {
-        await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ AI test yaratishda xatolik yuz berdi.").catch(() => {});
-        clearState(ctx);
-        return;
+      // Rasmni temporary faylga yuklab olish
+      const fileLink = await ctx.telegram.getFileLink(photo[photo.length - 1].file_id);
+      const filePath = require('path').join(require('os').tmpdir(), `ai_test_${ctx.from.id}_${Date.now()}.jpg`);
+      const fs = require('fs');
+
+      try {
+        await downloadFile(fileLink.href, filePath);
+        const questions = await aiService.generateQuizFromImage(filePath, 'image/jpeg', count);
+
+        if (!questions || !questions.length) {
+          await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ AI test yaratishda xatolik yuz berdi.").catch(() => {});
+          clearState(ctx);
+          return;
+        }
+
+        await updateData(ctx, { ai_generated_questions: questions });
+        await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
+          `✅ <b>AI test yaratildi!</b>\n\n📊 Savollar soni: <b>${questions.length} ta</b>\n\nNima qilamiz?`,
+          {
+            parse_mode: 'HTML',
+            ...Markup.inlineKeyboard([
+              [Markup.button.callback('👁 Ko\'rib chiqish', 'ai_tests_preview')],
+              [Markup.button.callback('💾 Saqlash', 'ai_tests_save')],
+              [Markup.button.callback('🔄 Qayta yaratish', 'ai_tests_regenerate')],
+              [Markup.button.callback('❌ Bekor qilish', 'admin_cancel')],
+            ]),
+          },
+        ).catch(() => {});
+      } finally {
+        if (filePath) {
+          await fs.promises.unlink(filePath).catch(() => {});
+        }
       }
-      
-      await updateData(ctx, { ai_generated_questions: questions });
-      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
-        `✅ <b>AI test yaratildi!</b>\n\n📊 Savollar soni: <b>${questions.length} ta</b>\n\nNima qilamiz?`,
-        {
-          parse_mode: 'HTML',
-          ...Markup.inlineKeyboard([
-            [Markup.button.callback('👁 Ko\'rib chiqish', 'ai_tests_preview')],
-            [Markup.button.callback('💾 Saqlash', 'ai_tests_save')],
-            [Markup.button.callback('🔄 Qayta yaratish', 'ai_tests_regenerate')],
-            [Markup.button.callback('❌ Bekor qilish', 'admin_cancel')],
-          ]),
-        },
-      ).catch(() => {});
-    } finally {
-      if (filePath) {
-        await fs.promises.unlink(filePath).catch(() => {});
-      }
+    } catch (e) {
+      logger.error('onAiTestsImage error:', { error: e.message });
+      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ Xatolik yuz berdi.").catch(() => {});
+      clearState(ctx);
     }
-  } catch (e) {
-    logger.error('onAiTestsImage error:', { error: e.message });
-    await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ Xatolik yuz berdi.").catch(() => {});
-    clearState(ctx);
-  } finally {
-    activeAdminAiUsers.delete(adminId);
-  }
+  });
 }
 
 // ============================================
@@ -314,61 +323,59 @@ async function onAiTestsAdaptiveCount(ctx) {
   const data = await getData(ctx);
   const userId = data.adaptive_user_id;
   
-  const status = await ctx.reply(
-    `⏳ <b>AI test yaratilmoqda...</b>\n\n📊 Qolgan limit: ${limitCheck.remaining}/${ADMIN_AI_LIMITS.DAILY_LIMIT}`,
-    { parse_mode: 'HTML' }
-  );
-  
-  activeAdminAiUsers.add(adminId);
-  try {
-    // Foydalanuvchi statistikasidan xatolarni olish
-    const userStats = await dbService.getUserStats(userId);
-    if (userStats?._unavailable || userStats?._fetchFailed || userStats?._status === 'Unavailable') {
+  await runWithInFlightGuard(activeAdminAiUsers, adminId, async () => {
+    const status = await ctx.reply(
+      `⏳ <b>AI test yaratilmoqda...</b>\n\n📊 Qolgan limit: ${limitCheck.remaining}/${ADMIN_AI_LIMITS.DAILY_LIMIT}`,
+      { parse_mode: 'HTML' }
+    );
+    try {
+      // Foydalanuvchi statistikasidan xatolarni olish
+      const userStats = await dbService.getUserStats(userId);
+      if (userStats?._unavailable || userStats?._fetchFailed || userStats?._status === 'Unavailable') {
+        await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
+          `⚠️ <b>Ma'lumotlar bazasi vaqtincha ishlamayapti</b>\n\nID: ${userId}\nStatistika yuklanmadi.`,
+          { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Bekor qilish', 'admin_cancel')]]) },
+        ).catch(() => {});
+        clearState(ctx);
+        return;
+      }
+      const mistakes = (userStats?.history || []).flatMap(h => h.mistakes || []);
+
+      if (!mistakes.length) {
+        await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
+          `⚠️ <b>Foydalanuvchida hali xatolar yo'q</b>\n\nID: ${userId}\n\nAdaptiv test yaratish uchun avval foydalanuvchi test yechishi kerak.`,
+          { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Bekor qilish', 'admin_cancel')]]) },
+        ).catch(() => {});
+        clearState(ctx);
+        return;
+      }
+
+      const questions = await aiService.generateAdaptiveQuiz(data.subject, mistakes, count);
+      if (!questions || !questions.length) {
+        await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ AI test yaratishda xatolik yuz berdi.").catch(() => {});
+        clearState(ctx);
+        return;
+      }
+
+      await updateData(ctx, { ai_generated_questions: questions });
       await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
-        `⚠️ <b>Ma'lumotlar bazasi vaqtincha ishlamayapti</b>\n\nID: ${userId}\nStatistika yuklanmadi.`,
-        { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Bekor qilish', 'admin_cancel')]]) },
+        `✅ <b>Adaptiv AI test yaratildi!</b>\n\n📊 Savollar soni: <b>${questions.length} ta</b>\n\nNima qilamiz?`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback('👁 Ko\'rib chiqish', 'ai_tests_preview')],
+            [Markup.button.callback('💾 Saqlash', 'ai_tests_save')],
+            [Markup.button.callback('🔄 Qayta yaratish', 'ai_tests_regenerate')],
+            [Markup.button.callback('❌ Bekor qilish', 'admin_cancel')],
+          ]),
+        },
       ).catch(() => {});
+    } catch (e) {
+      logger.error('onAiTestsAdaptiveCount error:', { error: e.message });
+      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ Xatolik yuz berdi.").catch(() => {});
       clearState(ctx);
-      return;
     }
-    const mistakes = (userStats?.history || []).flatMap(h => h.mistakes || []);
-    
-    if (!mistakes.length) {
-      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
-        `⚠️ <b>Foydalanuvchida hali xatolar yo'q</b>\n\nID: ${userId}\n\nAdaptiv test yaratish uchun avval foydalanuvchi test yechishi kerak.`,
-        { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Bekor qilish', 'admin_cancel')]]) },
-      ).catch(() => {});
-      clearState(ctx);
-      return;
-    }
-    
-    const questions = await aiService.generateAdaptiveQuiz(data.subject, mistakes, count);
-    if (!questions || !questions.length) {
-      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ AI test yaratishda xatolik yuz berdi.").catch(() => {});
-      clearState(ctx);
-      return;
-    }
-    
-    await updateData(ctx, { ai_generated_questions: questions });
-    await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
-      `✅ <b>Adaptiv AI test yaratildi!</b>\n\n📊 Savollar soni: <b>${questions.length} ta</b>\n\nNima qilamiz?`,
-      {
-        parse_mode: 'HTML',
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback('👁 Ko\'rib chiqish', 'ai_tests_preview')],
-          [Markup.button.callback('💾 Saqlash', 'ai_tests_save')],
-          [Markup.button.callback('🔄 Qayta yaratish', 'ai_tests_regenerate')],
-          [Markup.button.callback('❌ Bekor qilish', 'admin_cancel')],
-        ]),
-      },
-    ).catch(() => {});
-  } catch (e) {
-    logger.error('onAiTestsAdaptiveCount error:', { error: e.message });
-    await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ Xatolik yuz berdi.").catch(() => {});
-    clearState(ctx);
-  } finally {
-    activeAdminAiUsers.delete(adminId);
-  }
+  });
 }
 
 // ============================================
@@ -452,62 +459,59 @@ async function cbAiTestsRegenerate(ctx) {
     return ctx.answerCbQuery(limitCheck.message, { show_alert: true }).catch(() => {});
   }
   await aiRateLimiter.recordAdminAIUsage(adminId);
-  activeAdminAiUsers.add(adminId);
+  await runWithInFlightGuard(activeAdminAiUsers, adminId, async () => {
+    const status = await ctx.reply(
+      `⏳ <b>AI test qayta yaratilmoqda...</b>\n\n📊 Qolgan limit: ${limitCheck.remaining}/${ADMIN_AI_LIMITS.DAILY_LIMIT}`,
+      { parse_mode: 'HTML' }
+    );
 
-  const status = await ctx.reply(
-    `⏳ <b>AI test qayta yaratilmoqda...</b>\n\n📊 Qolgan limit: ${limitCheck.remaining}/${ADMIN_AI_LIMITS.DAILY_LIMIT}`,
-    { parse_mode: 'HTML' }
-  );
-  
-  try {
-    let questions = null;
-    const count = data.ai_test_count || 'auto';
-    
-    if (type === 'text') {
-      questions = await aiService.generateQuizFromText(data.ai_test_text, count);
-    } else if (type === 'image') {
-      // Rasmni qayta yuklash kerak bo'ladi, shu sababli oddiygina xabar beramiz
-      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
-        "⚠️ <b>Rasmni qayta yuklang</b>\n\nRasm asosida test qayta yaratish uchun rasmni qayta yuboring.",
-        { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Bekor qilish', 'admin_cancel')]]) },
-      );
-      return;
-    } else if (type === 'adaptive') {
-      const userStats = await dbService.getUserStats(data.adaptive_user_id);
-      if (userStats?._unavailable || userStats?._fetchFailed || userStats?._status === 'Unavailable') {
+    try {
+      let questions = null;
+      const count = data.ai_test_count || 'auto';
+
+      if (type === 'text') {
+        questions = await aiService.generateQuizFromText(data.ai_test_text, count);
+      } else if (type === 'image') {
         await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
-          "⚠️ Ma'lumotlar bazasi bilan aloqa uzilganligi sababli foydalanuvchi statistikasini yuklab bo'lmadi."
-        ).catch(() => {});
+          "⚠️ <b>Rasmni qayta yuklang</b>\n\nRasm asosida test qayta yaratish uchun rasmni qayta yuboring.",
+          { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Bekor qilish', 'admin_cancel')]]) },
+        );
+        return;
+      } else if (type === 'adaptive') {
+        const userStats = await dbService.getUserStats(data.adaptive_user_id);
+        if (userStats?._unavailable || userStats?._fetchFailed || userStats?._status === 'Unavailable') {
+          await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
+            "⚠️ Ma'lumotlar bazasi bilan aloqa uzilganligi sababli foydalanuvchi statistikasini yuklab bo'lmadi."
+          ).catch(() => {});
+          return;
+        }
+        const mistakes = (userStats?.history || []).flatMap(h => h.mistakes || []);
+        questions = await aiService.generateAdaptiveQuiz(subject, mistakes, count);
+      }
+
+      if (!questions || !questions.length) {
+        await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ AI test yaratishda xatolik yuz berdi.").catch(() => {});
         return;
       }
-      const mistakes = (userStats?.history || []).flatMap(h => h.mistakes || []);
-      questions = await aiService.generateAdaptiveQuiz(subject, mistakes, count);
+
+      await updateData(ctx, { ai_generated_questions: questions });
+      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
+        `✅ <b>AI test qayta yaratildi!</b>\n\n📊 Savollar soni: <b>${questions.length} ta</b>\n\nNima qilamiz?`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback('👁 Ko\'rib chiqish', 'ai_tests_preview')],
+            [Markup.button.callback('💾 Saqlash', 'ai_tests_save')],
+            [Markup.button.callback('🔄 Qayta yaratish', 'ai_tests_regenerate')],
+            [Markup.button.callback('❌ Bekor qilish', 'admin_cancel')],
+          ]),
+        },
+      ).catch(() => {});
+    } catch (e) {
+      logger.error('cbAiTestsRegenerate error:', { error: e.message });
+      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ Xatolik yuz berdi.").catch(() => {});
     }
-    
-    if (!questions || !questions.length) {
-      await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ AI test yaratishda xatolik yuz berdi.").catch(() => {});
-      return;
-    }
-    
-    await updateData(ctx, { ai_generated_questions: questions });
-    await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined,
-      `✅ <b>AI test qayta yaratildi!</b>\n\n📊 Savollar soni: <b>${questions.length} ta</b>\n\nNima qilamiz?`,
-      {
-        parse_mode: 'HTML',
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback('👁 Ko\'rib chiqish', 'ai_tests_preview')],
-          [Markup.button.callback('💾 Saqlash', 'ai_tests_save')],
-          [Markup.button.callback('🔄 Qayta yaratish', 'ai_tests_regenerate')],
-          [Markup.button.callback('❌ Bekor qilish', 'admin_cancel')],
-        ]),
-      },
-    ).catch(() => {});
-  } catch (e) {
-    logger.error('cbAiTestsRegenerate error:', { error: e.message });
-    await ctx.telegram.editMessageText(ctx.chat.id, status.message_id, undefined, "❌ Xatolik yuz berdi.").catch(() => {});
-  } finally {
-    activeAdminAiUsers.delete(adminId);
-  }
+  });
 }
 
 // ============================================
@@ -567,4 +571,5 @@ module.exports = {
   cbAdminAiStats,
   getAdminAIStats, // Export for potential monitoring
   _activeAdminAiUsers: activeAdminAiUsers,
+  runWithInFlightGuard,
 };

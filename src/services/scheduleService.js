@@ -35,8 +35,15 @@ function isTimeBetween(targetTime, startTime, endTime) {
   return target >= start && target <= end;
 }
 
-// L1 in-memory cache for rendered weekly PNG images (3 minutes TTL, max 3 items — Telegram CDN handles bulk caching)
-const imageMemoryCache = new TTLMap(3 * 60 * 1000, 3);
+// RAM-002: Byte-bounded L1 in-memory cache for rendered weekly PNG images
+const { ByteBoundedCache } = require('../infrastructure/resource-budget/ByteBoundedCache');
+const imageMemoryCache = new ByteBoundedCache({
+  name: 'scheduleImageMemoryCache',
+  maxEntries: 30,
+  maxSizeBytes: 15 * 1024 * 1024,
+  maxEntryBytes: 3 * 1024 * 1024,
+  ttlMs: 3 * 60 * 1000,
+});
 
 // Singleflight promise map to coalesce concurrent image generations per group & theme
 const imageGenerationInflight = new Map();

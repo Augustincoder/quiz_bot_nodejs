@@ -1450,9 +1450,11 @@ async function finishTest(chatId, telegram) {
         session.currentBlockIdx++;
         const nextBlock = session.marathonBlocks[session.currentBlockIdx];
         const { prepareShuffledQuestions } = require("../core/questionUtils");
-        session.sessionQuestions = prepareShuffledQuestions(
-          nextBlock.questions,
-        );
+        const { loadMarathonBlockQuestions } = require("../domain/quiz/marathonBlockRefs");
+        const nextRawQuestions = await loadMarathonBlockQuestions(nextBlock, {
+          subjectKey: session.subjectKey,
+        });
+        session.sessionQuestions = prepareShuffledQuestions(nextRawQuestions);
         session.testId = nextBlock.id || nextBlock.test_id;
         session.blockName = nextBlock.block_name;
         session.qIdx = 0;

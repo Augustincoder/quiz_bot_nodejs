@@ -675,7 +675,9 @@ async function cbOpenInspector(ctx) {
         fileName: data.block_name || 'test.docx',
       });
 
-      const compression = widgetService.compressWidgetHtml(inlineDocxHtml);
+      const compression = typeof widgetService.compressWidgetHtmlAsync === 'function'
+        ? await widgetService.compressWidgetHtmlAsync(inlineDocxHtml)
+        : widgetService.compressWidgetHtml(inlineDocxHtml);
       if (!compression.valid) {
         logger.warn(`[docxImportFlow] Inline docx widget HTML size (${compression.compressedBytes} bytes compressed) exceeds Telegram 4096-byte limit. Falling back directly to WebApp Inspector.`);
       } else {

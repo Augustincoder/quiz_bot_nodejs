@@ -396,7 +396,9 @@ async function dispatchGroupAlerts(groupName, diffs, usersList, currentHash = nu
       }));
       const { ensureQueueResumed } = require('../jobs/queues');
       await ensureQueueResumed(queue, 'broadcastQueue');
-      await queue.addBulk(jobs);
+      for (let i = 0; i < jobs.length; i += 100) {
+        await queue.addBulk(jobs.slice(i, i + 100));
+      }
       queueDelivered = true;
       logger.info(`📢 Queued schedule change alert via BullMQ to ${matchingUsers.length} users of ${canonicalGroupName}`, {
         groupName: canonicalGroupName,
@@ -466,9 +468,8 @@ async function dispatchGroupAlerts(groupName, diffs, usersList, currentHash = nu
     }
   }
 
-  if (global.gc) {
-    try { global.gc(); } catch {}
-  }
+  const ResourceController = require('../infrastructure/resource-budget/ResourceController');
+  ResourceController.maybeTriggerMemoryPressureGc({ reason: 'scheduleDiffService.dispatchGroupAlerts' });
 }
 
 async function notifyGroupScheduleChanged(groupName, newHash) {
@@ -648,6 +649,14 @@ async function checkScheduleChanges(forceOrOptions = false) {
 
     consecutiveTier1Skips = 0;
     deepChecksCount++;
+    // RAM-005: Atomic snapshot swap evicts removed classIds instead of accumulating forever
+    if (nextSnapshots.size > 0) {
+      groupSnapshots.clear();
+      for (const [k, v] of nextSnapshots.entries()) {
+        groupSnapshots.set(k, v);
+      }
+    }
+
     lastDeepCheckAt = Date.now();
     const indexedDb = await edupageService.getIndexedDatabase(true);
     if (!indexedDb?.schedulesByClassId || !indexedDb?.classesById || indexedDb.classesById.size < 50) {
@@ -781,6 +790,7 @@ async function checkScheduleChanges(forceOrOptions = false) {
 
     const changedGroups = [];
     const newHashesForRedis = {};
+    const nextSnapshots = new Map();
 
     let rustBatchMap = null;
     const rustOpts = (typeof forceOrOptions === 'object' && forceOrOptions !== null)
@@ -898,7 +908,7 @@ async function checkScheduleChanges(forceOrOptions = false) {
         changedGroups.push({ classId: cidStr, groupName: canonical, norm, rawNorm, diffs, currentHash, schedule: simplified });
       }
 
-      groupSnapshots.set(cidStr, hasActiveUsers ? {
+      nextSnapshots.set(cidStr, hasActiveUsers ? {
         hash: currentHash,
         schedule: ensureSimplified(),
         groupName: canonical,
@@ -911,6 +921,14 @@ async function checkScheduleChanges(forceOrOptions = false) {
 
       if (hasActiveUsers && hasChanged && redis) {
         redis.set(`cache:schedule:active_snapshot:${norm}`, JSON.stringify(currentSimplified), 'EX', 86400 * 30).catch(() => {});
+      }
+    }
+
+    // RAM-005: Atomic snapshot swap evicts removed classIds instead of accumulating forever
+    if (nextSnapshots.size > 0) {
+      groupSnapshots.clear();
+      for (const [k, v] of nextSnapshots.entries()) {
+        groupSnapshots.set(k, v);
       }
     }
 
@@ -977,9 +995,8 @@ async function checkScheduleChanges(forceOrOptions = false) {
     lastCheckedAt = Date.now();
     lastCheckStatus = 'ok';
 
-    if (global.gc) {
-      try { global.gc(); } catch {}
-    }
+    const ResourceController = require('../infrastructure/resource-budget/ResourceController');
+    ResourceController.maybeTriggerMemoryPressureGc({ reason: 'scheduleDiffService.checkScheduleChanges' });
 
     return {
       checked: true,

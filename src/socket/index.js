@@ -171,8 +171,20 @@ function initSocket(httpServer) {
 
         if (isPostgresAvailable()) {
           try {
-            const pgRes = await pgQuery('SELECT * FROM kahoot_questions ORDER BY RANDOM() LIMIT 30');
-            questions = pgRes.rows || [];
+            // PERF-009: Bounded ID sampling instead of ORDER BY RANDOM() full table sort
+            const idRes = await pgQuery('SELECT id FROM kahoot_questions LIMIT 5000');
+            const ids = (idRes.rows || []).map((r) => r.id).filter((id) => id !== undefined && id !== null);
+            if (ids.length > 0) {
+              for (let i = ids.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                const tmp = ids[i];
+                ids[i] = ids[j];
+                ids[j] = tmp;
+              }
+              const sampledIds = ids.slice(0, 30);
+              const pgRes = await pgQuery('SELECT * FROM kahoot_questions WHERE id = ANY($1::bigint[])', [sampledIds]);
+              questions = pgRes.rows || [];
+            }
           } catch (pgErr) {
             logger.warn('kahoot_questions Postgres query error:', { error: pgErr.message });
           }

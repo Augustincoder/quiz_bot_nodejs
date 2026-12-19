@@ -390,9 +390,9 @@ async function cbRoomStart(ctx) {
       questionState: LOBBY_STATES.RUNNING,
       totalMarathonQuestions,
       
-      // Marafon uchun maxsus xotira
+      // Marafon uchun maxsus xotira (RAM-003: compact refs without cloning all question arrays)
       isMarathon: room.mode === 'marathon',
-      marathonBlocks: marathonBlocks,
+      marathonBlocks: require('../domain/quiz/marathonBlockRefs').toMarathonBlockRefs(marathonBlocks),
       currentBlockIdx: currentBlockIdx,
       marathonGlobalScores: {} 
     });

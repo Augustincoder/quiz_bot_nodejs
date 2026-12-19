@@ -17,6 +17,57 @@
 const logger = require('./logger');
 const { getLevenshteinDistance } = require('./utils');
 
+const MAX_PARSE_BLOCKS = 1500;
+
+/**
+ * Threshold-bounded Levenshtein distance with O(min(m,n)) memory and early-exit (PERF-001).
+ * Returns maxDist + 1 immediately once every cell in a row exceeds maxDist.
+ */
+function boundedLevenshtein(a, b, maxDist) {
+  if (a === b) return 0;
+  if (!a) return b.length;
+  if (!b) return a.length;
+  const limit = Number.isInteger(maxDist) && maxDist >= 0 ? maxDist : Math.max(a.length, b.length);
+  if (Math.abs(a.length - b.length) > limit) return limit + 1;
+
+  // Keep shorter string as columns to minimize array allocation
+  if (a.length > b.length) {
+    const tmp = a;
+    a = b;
+    b = tmp;
+  }
+
+  const m = a.length;
+  const n = b.length;
+  let prev = new Int32Array(m + 1);
+  let curr = new Int32Array(m + 1);
+
+  for (let j = 0; j <= m; j++) prev[j] = j;
+
+  for (let i = 1; i <= n; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const chB = b.charCodeAt(i - 1);
+
+    for (let j = 1; j <= m; j++) {
+      const cost = a.charCodeAt(j - 1) === chB ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      const val = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+
+    if (rowMin > limit) return limit + 1;
+    const swap = prev;
+    prev = curr;
+    curr = swap;
+  }
+
+  return prev[m];
+}
+
 /**
  * Normalizes question text for robust deduplication & comparison.
  * Strips Uzbek apostrophes, punctuation, excessive spaces, and converts to lowercase.
@@ -63,11 +114,18 @@ function getOptionsSignature(options) {
  * @param {string} b
  * @returns {number}
  */
-function calculateSimilarity(a, b) {
+function calculateSimilarity(a, b, minThreshold = 0) {
   if (a === b) return 1.0;
   if (!a || !b) return 0.0;
   const maxLen = Math.max(a.length, b.length);
   if (maxLen === 0) return 1.0;
+  if (minThreshold > 0) {
+    const maxDist = Math.floor((1 - minThreshold) * maxLen);
+    if (Math.abs(a.length - b.length) > maxDist) return 0.0;
+    const dist = boundedLevenshtein(a, b, maxDist);
+    if (dist > maxDist) return 0.0;
+    return Math.max(0, 1 - dist / maxLen);
+  }
   const dist = getLevenshteinDistance(a, b);
   return Math.max(0, 1 - dist / maxLen);
 }
@@ -241,8 +299,13 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
     rawBlocks = splitBlocksByNumberingOrLines(text);
   }
 
-  // Filter empty blocks
+  // Filter empty blocks & bound pre-parse work (PERF-001)
   rawBlocks = rawBlocks.map(b => b.trim()).filter(Boolean);
+  let blocksTruncated = false;
+  if (rawBlocks.length > MAX_PARSE_BLOCKS) {
+    rawBlocks = rawBlocks.slice(0, MAX_PARSE_BLOCKS);
+    blocksTruncated = true;
+  }
 
   // Can we use `+` as correct option marker?
   // Yes, if optionDelimiter is NOT `+` (e.g. in HEMIS where +Option indicates correct answer)
@@ -441,16 +504,19 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
     }
   }
 
-  // --- HIGH-PERFORMANCE DEDUPLICATION ENGINE ---
+  // --- HIGH-PERFORMANCE DEDUPLICATION ENGINE (precomputed normalization + bounded Levenshtein) ---
   const finalValid = [];
+  const indexedMeta = []; // Precomputed { normQ, optSig, digits, normCorrect } aligned with finalValid
   const exactLookup = new Map(); // normalizedText -> validIndex
-  // Buckets by length for sub-millisecond fuzzy filtering
   const lengthBuckets = new Map();
 
   for (let i = 0; i < valid.length; i++) {
     const item = valid[i];
     const normQ = normalizeQuestionText(item.question);
     const optSig = getOptionsSignature(item.options);
+    const itemDigits = (normQ.match(/\d+/g) || []).join(',');
+    const itemCorrectRaw = item.options[item.correct_index] || '';
+    const normCorrect = normalizeQuestionText(itemCorrectRaw);
 
     let isDuplicate = false;
     let dupOriginalIndex = -1;
@@ -460,14 +526,10 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
     // 1. Exact Match Check ($O(1)$ Hash Map)
     if (exactLookup.has(normQ)) {
       const origIdx = exactLookup.get(normQ);
-      const origItem = finalValid[origIdx];
-      const origSig = getOptionsSignature(origItem.options);
+      const origMeta = indexedMeta[origIdx];
+      const isCorrectSame = !origMeta.normCorrect || !normCorrect || origMeta.normCorrect === normCorrect;
 
-      const origCorrect = origItem.options[origItem.correct_index] || '';
-      const itemCorrect = item.options[item.correct_index] || '';
-      const isCorrectSame = !origCorrect || !itemCorrect || normalizeQuestionText(origCorrect) === normalizeQuestionText(itemCorrect);
-
-      if (isCorrectSame && (!optSig || !origSig || optSig === origSig || calculateSimilarity(optSig, origSig) >= 0.7)) {
+      if (isCorrectSame && (!optSig || !origMeta.optSig || optSig === origMeta.optSig || calculateSimilarity(optSig, origMeta.optSig, 0.7) >= 0.7)) {
         isDuplicate = true;
         dupOriginalIndex = origIdx;
         matchType = 'EXACT_MATCH';
@@ -477,36 +539,28 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
 
     // 2. High-Performance Fuzzy Match Check
     if (!isDuplicate && fuzzyThreshold > 0 && normQ.length >= 25) {
-      const itemDigits = (normQ.match(/\d+/g) || []).join(',');
       const qLen = normQ.length;
       const minLen = Math.floor(qLen * 0.85);
       const maxLen = Math.ceil(qLen * 1.15);
 
-      // Search only in neighboring length buckets (O(K) instead of O(N))
       for (let l = minLen; l <= maxLen; l++) {
         const bucket = lengthBuckets.get(l);
         if (!bucket) continue;
 
         for (const prevIdx of bucket) {
-          const prevItem = finalValid[prevIdx];
-          const prevNorm = normalizeQuestionText(prevItem.question);
+          const prevMeta = indexedMeta[prevIdx];
+          if (itemDigits !== prevMeta.digits) continue;
 
-          // Digits check
-          const prevDigits = (prevNorm.match(/\d+/g) || []).join(',');
-          if (itemDigits !== prevDigits) continue;
-
-          const sim = calculateSimilarity(normQ, prevNorm);
+          const sim = calculateSimilarity(normQ, prevMeta.normQ, fuzzyThreshold);
           if (sim >= fuzzyThreshold) {
-            const prevCorrect = prevItem.options[prevItem.correct_index] || '';
-            const itemCorrect = item.options[item.correct_index] || '';
-            const isCorrectSame = !prevCorrect || !itemCorrect || normalizeQuestionText(prevCorrect) === normalizeQuestionText(itemCorrect);
-
+            const isCorrectSame = !prevMeta.normCorrect || !normCorrect || prevMeta.normCorrect === normCorrect;
             if (!isCorrectSame) continue;
 
-            const prevSig = getOptionsSignature(prevItem.options);
-            const optSim = calculateSimilarity(optSig, prevSig);
+            const optSim = prevMeta.optSig === optSig
+              ? 1.0
+              : calculateSimilarity(optSig, prevMeta.optSig, 0.6);
 
-            if (optSim >= 0.6 || optSig === prevSig) {
+            if (optSim >= 0.6) {
               isDuplicate = true;
               dupOriginalIndex = prevIdx;
               matchType = 'FUZZY_MATCH';
@@ -532,14 +586,15 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
       if (allowDuplicates) {
         const { _blockIndex, ...cleanItem } = item;
         finalValid.push(cleanItem);
+        indexedMeta.push({ normQ, optSig, digits: itemDigits, normCorrect });
       }
     } else {
       const { _blockIndex, ...cleanItem } = item;
       const newIdx = finalValid.length;
       finalValid.push(cleanItem);
+      indexedMeta.push({ normQ, optSig, digits: itemDigits, normCorrect });
       exactLookup.set(normQ, newIdx);
 
-      // Add to length bucket for fast O(1) retrieval
       const len = normQ.length;
       if (!lengthBuckets.has(len)) lengthBuckets.set(len, []);
       lengthBuckets.get(len).push(newIdx);
@@ -557,11 +612,14 @@ function parseAdaptiveQuestions(text, mode = 'hash', options = {}) {
       ambiguousCount,
       duplicateCount: duplicates.length,
       hierarchyType: hierarchy.type,
+      ...(blocksTruncated ? { blocksTruncated: true } : {}),
     },
   };
 }
 
 module.exports = {
+  MAX_PARSE_BLOCKS,
+  boundedLevenshtein,
   detectSeparatorsHierarchy,
   parseAdaptiveQuestions,
   normalizeQuestionText,

@@ -1872,8 +1872,13 @@ async function cbMarathonContinue(ctx) {
     const nextTestId = payload.isOfficial
       ? (nextBlock.id || nextBlock.test_id)
       : `ugc_${nextBlock.id || nextBlock.test_id}`;
+    const { loadMarathonBlockQuestions } = require("../domain/quiz/marathonBlockRefs");
+    const lazyQuestions = await loadMarathonBlockQuestions(nextBlock, {
+      subjectKey: payload.subjectKey,
+    });
     const testData = {
       ...nextBlock,
+      ...(lazyQuestions.length > 0 ? { questions: lazyQuestions } : {}),
       subject_id: payload.subjectId || nextBlock.subject_id || null,
       creator_id: payload.creatorId || nextBlock.creator_id || null,
       isMarathon: true,

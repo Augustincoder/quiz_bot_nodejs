@@ -357,9 +357,8 @@ function buildIndexedDatabase(raw, defaultNum) {
     indexingTimeMs: Date.now() - t0,
   });
 
-  if (global.gc) {
-    try { global.gc(); } catch {}
-  }
+  const ResourceController = require('../../infrastructure/resource-budget/ResourceController');
+  ResourceController.maybeTriggerMemoryPressureGc({ reason: 'timetableIndexer.buildIndexedDatabase' });
 
   return {
     raw: null,
@@ -488,6 +487,13 @@ async function buildIndexedDatabaseAsync(rawOrPath, defaultNum, options = {}) {
     syncCanonicalGroupsFromDatabase(result);
     return result;
   } catch (err) {
+    // PERF-005: Avoid blocking main thread in production when a last-known-good snapshot exists
+    if (process.env.NODE_ENV === 'production' && l1IndexedDatabase && !options.allowSyncFallback) {
+      logger.warn('buildIndexedDatabaseAsync worker failed in production; keeping last-known-good L1 snapshot', {
+        error: err.message,
+      });
+      return l1IndexedDatabase;
+    }
     logger.warn('buildIndexedDatabaseAsync worker failed, falling back to synchronous indexing', {
       error: err.message,
     });
