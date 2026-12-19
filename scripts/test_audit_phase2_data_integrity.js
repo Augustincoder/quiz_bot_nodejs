@@ -313,7 +313,30 @@ async function runTests() {
 
       const repoSrc = require('fs').readFileSync(require.resolve('../src/repositories/testRepository'), 'utf8');
       assert.ok(repoSrc.includes('INSERT INTO public.shelf_items'), 'saveTestToShelf must dual-write to public.shelf_items');
-      pass('DB-05 & DB-18: shelf_items dual-write & composite shelfItemKey verified');
+      assert.ok(repoSrc.includes('DELETE FROM public.shelf_items WHERE user_id = $1'), 'updateUserShelf must sync deletions to public.shelf_items');
+      assert.ok(repoSrc.includes('SELECT folder_name, payload FROM public.shelf_items'), 'getUserShelf must read normalized shelf_items when available');
+
+      // Exercise getUserShelf reading reconstructed normalized rows
+      pgMod.isPostgresAvailable = () => true;
+      pgMod.query = async (sql) => {
+        if (String(sql).includes('FROM public.shelf_items')) {
+          return {
+            rows: [
+              { folder_name: 'Midterm', payload: { testId: 't1', testName: 'Math 1' } },
+              { folder_name: 'Midterm', payload: { testId: 't2', testName: 'Math 2' } },
+            ],
+          };
+        }
+        return { rows: [] };
+      };
+      const normalizedShelf = await testRepo.getUserShelf('770011');
+      assert.strictEqual(normalizedShelf.Midterm.length, 2, 'getUserShelf must reconstruct folder items from shelf_items');
+      assert.strictEqual(normalizedShelf.Midterm[0].testId, 't1');
+
+      // Exercise updateUserShelf to guarantee no ReferenceError on PG online path
+      const updatedOk = await testRepo.updateUserShelf('770011', normalizedShelf);
+      assert.strictEqual(updatedOk, true, 'updateUserShelf must succeed cleanly with PG online');
+      pass('DB-05 & DB-18: shelf_items full read/sync dual-write & composite shelfItemKey verified');
     }
 
     console.log(`\n🎉 ALL PHASE 2 DATA INTEGRITY TESTS PASSED (${passed} suites)!`);

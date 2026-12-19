@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap (RST-13)
 
@@ -87,8 +87,8 @@ pub struct IndexedTimetableResult {
 
 #[derive(Debug, Clone)]
 struct SubjectInfo {
-    name: String,
-    color: String,
+    name: Arc<str>,
+    color: Arc<str>,
     weight: i32,
 }
 
@@ -281,8 +281,8 @@ pub fn index_timetable_from_bytes(
         ));
     }
 
-    // Classrooms: preserve JS Object.entries key enumeration order
-    let mut rooms_map: HashMap<String, (usize, String)> = HashMap::with_capacity(raw_classrooms.len());
+    // Classrooms: preserve JS Object.entries key enumeration order (RST-03: shared Arc<str>)
+    let mut rooms_map: HashMap<String, (usize, Arc<str>)> = HashMap::with_capacity(raw_classrooms.len());
     for (seq, r) in raw_classrooms.iter().enumerate() {
         let Some(id) = non_empty_str(r.get("id")) else {
             continue;
@@ -290,12 +290,12 @@ pub fn index_timetable_from_bytes(
         let label = non_empty_str(r.get("short"))
             .or_else(|| non_empty_str(r.get("name")))
             .unwrap_or_default();
-        rooms_map.insert(id, (seq, label));
+        rooms_map.insert(id, (seq, Arc::<str>::from(label)));
     }
 
     let mut rooms_ordered: Vec<(String, String)> = rooms_map
         .iter()
-        .map(|(id, (_, label))| (id.clone(), label.clone()))
+        .map(|(id, (_, label))| (id.clone(), label.to_string()))
         .collect();
     rooms_ordered.sort_by(|(ka, _), (kb, _)| match (js_array_index(ka), js_array_index(kb)) {
         (Some(ia), Some(ib)) => ia.cmp(&ib),
@@ -318,13 +318,13 @@ pub fn index_timetable_from_bytes(
         }
     }
 
-    let mut teachers_map: HashMap<String, String> = HashMap::with_capacity(raw_teachers.len());
+    let mut teachers_map: HashMap<String, Arc<str>> = HashMap::with_capacity(raw_teachers.len());
     for t in raw_teachers {
         if let Some(id) = non_empty_str(t.get("id")) {
             let name = non_empty_str(t.get("name"))
                 .or_else(|| non_empty_str(t.get("short")))
                 .unwrap_or_else(|| "?".to_string());
-            teachers_map.insert(id, name);
+            teachers_map.insert(id, Arc::<str>::from(name));
         }
     }
 
@@ -369,7 +369,14 @@ pub fn index_timetable_from_bytes(
             let weight = value_to_i32(s.get("contract_weight"))
                 .filter(|&w| w != 0)
                 .unwrap_or(1);
-            subjects_map.insert(id, SubjectInfo { name, color, weight });
+            subjects_map.insert(
+                id,
+                SubjectInfo {
+                    name: Arc::<str>::from(name),
+                    color: Arc::<str>::from(color),
+                    weight,
+                },
+            );
         }
     }
 
@@ -519,9 +526,9 @@ pub fn index_timetable_from_bytes(
         };
 
         let subj = subjects_map.get(&lesson.subject_id);
-        let subj_name = subj.map(|s| s.name.clone()).unwrap_or_else(|| "?".to_string());
+        let subj_name = subj.map(|s| s.name.to_string()).unwrap_or_else(|| "?".to_string());
         let subj_color = subj
-            .map(|s| s.color.clone())
+            .map(|s| s.color.to_string())
             .unwrap_or_else(|| "#CCCCCC".to_string());
         let subj_weight = subj.map(|s| s.weight).unwrap_or(1);
 
@@ -530,7 +537,7 @@ pub fn index_timetable_from_bytes(
                 .teacher_ids
                 .iter()
                 .filter(|t| !t.is_empty())
-                .map(|t| teachers_map.get(t).map(|s| s.as_str()).unwrap_or(t.as_str()))
+                .map(|t| teachers_map.get(t).map(|s| s.as_ref()).unwrap_or(t.as_str()))
                 .collect();
             if joined.is_empty() {
                 "?".to_string()
@@ -550,7 +557,7 @@ pub fn index_timetable_from_bytes(
                             if label.is_empty() {
                                 r.as_str()
                             } else {
-                                label.as_str()
+                                label.as_ref()
                             }
                         })
                         .unwrap_or(r.as_str())
@@ -801,6 +808,23 @@ mod tests {
         let huge = vec![b' '; (MAX_DECOMPRESSED_BYTES as usize) + 1];
         let res = decode_raw_bytes(&huge);
         assert!(res.is_err(), "Oversized payload must be rejected cleanly");
+    }
+
+    #[test]
+    fn test_natural_cmp_canonical_order() {
+        // RST-08: Matches JS numeric localeCompare ordering
+        assert_eq!(natural_cmp("M-2", "M-10"), Ordering::Less);
+        assert_eq!(natural_cmp("M-10", "M-2"), Ordering::Greater);
+        assert_eq!(natural_cmp("101-xona", "101-xona"), Ordering::Equal);
+    }
+
+    #[test]
+    fn test_index_rejects_incomplete_dataset() {
+        // RST-11: Guardrail rejects datasets below minimum class/card/lesson thresholds
+        let tiny = br#"{"r":{"dbiAccessorRes":{"tables":[{"id":"classes","data_rows":[{"id":"1"}]},{"id":"cards","data_rows":[]},{"id":"lessons","data_rows":[]}]}}}"#;
+        let res = index_timetable_from_bytes(tiny, "94");
+        assert!(res.is_err(), "Incomplete dataset must be rejected");
+        assert!(res.unwrap_err().contains("Incomplete EduPage dataset"));
     }
 }
 

@@ -457,7 +457,9 @@ async function cbPostStart(ctx) {
 
 // ─── UGC (USER-GENERATED TESTS) ──────────────────────────────
 
-async function showUgcSubjectBlocks(ctx, subjectIdOrCreator, subjectName = null, loadingMsgId = null) {
+const UGC_BLOCKS_PAGE_SIZE = 8;
+
+async function showUgcSubjectBlocks(ctx, subjectIdOrCreator, subjectName = null, loadingMsgId = null, requestedPage = 0) {
   const chatId = ctx.chat?.id || ctx.from?.id;
   try {
     let subjTests = [];
@@ -525,7 +527,12 @@ async function showUgcSubjectBlocks(ctx, subjectIdOrCreator, subjectName = null,
       ]);
     }
 
-    for (const t of subjTests) {
+    const totalPages = Math.max(1, Math.ceil(subjTests.length / UGC_BLOCKS_PAGE_SIZE));
+    const page = Math.max(0, Math.min(totalPages - 1, Number(requestedPage) || 0));
+    const start = page * UGC_BLOCKS_PAGE_SIZE;
+    const pageBlocks = subjTests.slice(start, start + UGC_BLOCKS_PAGE_SIZE);
+
+    for (const t of pageBlocks) {
       buttons.push([
         Markup.button.callback(
           `📘 ${t.block_name}  •  ${(t.questions || []).length} savol`,
@@ -533,9 +540,22 @@ async function showUgcSubjectBlocks(ctx, subjectIdOrCreator, subjectName = null,
         ),
       ]);
     }
+    if (totalPages > 1) {
+      const { UI_LABELS } = require("../config/uiLabels");
+      const navRow = [];
+      if (page > 0) {
+        navRow.push(Markup.button.callback(UI_LABELS.PREV_PAGE, safeCallbackData(`ugc_subj_p_${targetSubjectId}_${page - 1}`)));
+      }
+      navRow.push(Markup.button.callback(`📄 ${page + 1}/${totalPages}`, "noop"));
+      if (page < totalPages - 1) {
+        navRow.push(Markup.button.callback(UI_LABELS.NEXT_PAGE, safeCallbackData(`ugc_subj_p_${targetSubjectId}_${page + 1}`)));
+      }
+      buttons.push(navRow);
+    }
     buttons.push([Markup.button.callback("🏠 Asosiy Menyu", "back_to_main")]);
 
-    const text = `📚 <b>${escapeHtml(titleSubject || "Fan")}</b>\n\n${subjTests.length} ta blok mavjud. Boshlash uchun blokni tanlang:`;
+    const pageInfo = totalPages > 1 ? ` (${page + 1}/${totalPages}-sahifa)` : "";
+    const text = `📚 <b>${escapeHtml(titleSubject || "Fan")}</b>${pageInfo}\n\n${subjTests.length} ta blok mavjud. Boshlash uchun blokni tanlang:`;
     const opts = { parse_mode: "HTML", ...Markup.inlineKeyboard(buttons) };
 
     if (loadingMsgId && chatId) {
@@ -1900,6 +1920,10 @@ function register(bot) {
   bot.action(/^start_test_/, (ctx) => cbStartTest(ctx));
   bot.action(/^mock_/, (ctx) => cbStartTest(ctx));
   bot.action(/^ugc_start_/, (ctx) => cbUgcStart(ctx));
+  bot.action(/^ugc_subj_p_(\d+)_(\d+)$/, async (ctx) => {
+    await safeAnswerCb(ctx);
+    await showUgcSubjectBlocks(ctx, ctx.match[1], null, null, parseInt(ctx.match[2], 10));
+  });
   bot.action(/^ugc_subj_/, cbUgcSubj);
   bot.action("room_ready", (ctx) => cbRoomReady(ctx));
   bot.action("room_start", (ctx) => cbRoomStart(ctx));

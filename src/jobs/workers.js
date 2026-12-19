@@ -311,15 +311,24 @@ function initWorkers(bot, scheduleService) {
     }
 
     if (job.name === 'note-reminder') {
-      const { note, recipients, titleHeader } = job.data || {};
+      const { note, recipients, titleHeader, targetStatus } = job.data || {};
       if (!note) return;
       const scheduleWatcher = require('../services/scheduleWatcherService');
-      await scheduleWatcher.deliverNoteReminder(bot, note, [], titleHeader, recipients, {
+      const outcome = await scheduleWatcher.deliverNoteReminder(bot, note, [], titleHeader, recipients, {
         jobId: job.id,
         isUserSentInJob,
         markUserSentInJob,
         throwOnTransient: true,
       });
+      // QUE-02: Update note status ONLY after delivery confirmation
+      if (targetStatus && outcome && (
+        outcome.delivered > 0 ||
+        outcome.skippedAlreadySent > 0 ||
+        (outcome.total > 0 && outcome.blocked === outcome.total)
+      )) {
+        const dbService = require('../services/dbService');
+        await dbService.updateNoteStatus(note.id, null, targetStatus).catch(() => {});
+      }
       return;
     }
 

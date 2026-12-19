@@ -81,7 +81,13 @@ async function runTests() {
     assert.ok(holSrc.includes('CUSTOM_HOLIDAYS_PAGE_SIZE'), 'holidayAdminHandler must paginate custom holidays');
     assert.ok(holSrc.includes('adm_hol_custom_list_p_'), 'holidayAdminHandler must register page callback');
     assert.ok(!holSrc.includes('entries.slice(0, 15)'), 'Hardcoded slice(0, 15) must be removed');
-    console.log('✅ 3. UX-07/08/09 pagination for shelf, notes, and custom holidays passed');
+
+    const quizGameSrc = fs.readFileSync(path.join(__dirname, '../src/handlers/quizGame.js'), 'utf8');
+    assert.ok(quizGameSrc.includes('UGC_BLOCKS_PAGE_SIZE'), 'quizGame must paginate UGC blocks (UX-06)');
+    const pRouteIdx = quizGameSrc.indexOf('bot.action(/^ugc_subj_p_');
+    const baseRouteIdx = quizGameSrc.indexOf('bot.action(/^ugc_subj_/');
+    assert.ok(pRouteIdx !== -1 && baseRouteIdx !== -1 && pRouteIdx < baseRouteIdx, 'ugc_subj_p_ route must be registered before ugc_subj_');
+    console.log('✅ 3. UX-06/07/08/09 pagination for UGC blocks, shelf, notes, and custom holidays passed');
   }
 
   // 4. UX-11: 5-minute Blitz clean expiration summary

@@ -145,6 +145,33 @@ async function run() {
     assert.strictEqual(afterRelease, true, 'Re-acquisition after rollback must succeed');
   });
 
+  // 7. QUE-02 & PERF-006: post-delivery note confirmation & group-indexed subscriber map
+  await test('QUE-02 & PERF-006: deliverNoteReminder returns outcome counts + indexSubscribersByGroup', async () => {
+    const dispatcher = require('../src/services/smartScheduleDispatcher');
+    const byGroup = dispatcher.indexSubscribersByGroup([
+      { telegram_id: 1, group_name: 'MO-900/26' },
+      { telegram_id: 2, group_name: 'mo 900 26' },
+      { telegram_id: 3, group_name: 'FI-101/26' },
+    ]);
+    assert.strictEqual(byGroup.size, 2, 'Equivalent group names must share one bucket');
+
+    const outcome = await dispatcher.deliverNoteReminder(
+      { telegram: { sendMessage: async () => ({ message_id: 1 }) } },
+      { id: 42, creator_id: 1, subject_name: 'Math', note_text: 'Homework', is_group_shared: false },
+      [],
+      'Header',
+      [1, 2],
+      {}
+    );
+    assert.strictEqual(outcome.total, 2);
+    assert.strictEqual(outcome.delivered, 2);
+    assert.strictEqual(outcome.failed, 0);
+
+    const workersSrc = fs.readFileSync(path.join(__dirname, '../src/jobs/workers.js'), 'utf8');
+    assert.ok(workersSrc.includes('targetStatus'), 'workers.js must confirm note status post-delivery');
+    assert.ok(workersSrc.includes('outcome.delivered > 0'), 'workers.js must gate status update on delivery outcome');
+  });
+
   console.log(`\n🎉 ALL PHASE 8 QUEUES & RELIABILITY TESTS PASSED (${passed} suites)!`);
 }
 

@@ -710,6 +710,30 @@ async function updateUserTestQuestions(testId, creatorId, newQuestions) {
 }
 
 async function getUserShelf(userId) {
+  const uid = String(userId);
+  // DB-05: Prefer normalized public.shelf_items table when available and populated
+  if (isPostgresAvailable()) {
+    try {
+      const res = await pgQuery(
+        'SELECT folder_name, payload FROM public.shelf_items WHERE user_id = $1 ORDER BY updated_at ASC',
+        [uid]
+      );
+      if (Array.isArray(res?.rows) && res.rows.length > 0) {
+        const reconstructed = {};
+        for (const row of res.rows) {
+          const folder = row.folder_name || 'Asosiy';
+          if (!reconstructed[folder]) reconstructed[folder] = [];
+          const item = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+          if (item) reconstructed[folder].push(item);
+        }
+        return reconstructed;
+      }
+    } catch (normErr) {
+      if (normErr?.code !== '42P01') {
+        logger.debug('shelf_items read fallback to user_stats:', { error: normErr.message });
+      }
+    }
+  }
   const stats = await userRepository.getUserStats(userId);
   const shelf = stats.shelf || {};
   if (stats?._unavailable || stats?._fetchFailed) {
@@ -733,26 +757,31 @@ async function updateUserShelf(userId, shelf) {
           DO UPDATE SET shelf = EXCLUDED.shelf
         `, [uid, JSON.stringify(shelf)]);
 
-        // DB-05: Best-effort dual-write to normalized public.shelf_items table (migration 001)
-        const savedItem = shelf[folderName].find((t) => t && t.shelfItemKey === shelfItemKey);
-        if (savedItem) {
-          try {
-            await pgQuery(`
-              INSERT INTO public.shelf_items (id, user_id, folder_name, item_key, payload, updated_at)
-              VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
-              ON CONFLICT (user_id, folder_name, item_key)
-              DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
-            `, [
-              savedItem.shelfItemId || crypto.randomUUID(),
-              uid,
-              folderName,
-              shelfItemKey,
-              JSON.stringify(savedItem),
-            ]);
-          } catch (normErr) {
-            if (normErr?.code !== '42P01') {
-              logger.debug('shelf_items dual-write skipped:', { error: normErr.message });
+        // DB-05: Synchronize normalized public.shelf_items table (handles deletions & updates)
+        try {
+          await pgQuery('DELETE FROM public.shelf_items WHERE user_id = $1', [uid]);
+          for (const [folderName, items] of Object.entries(shelf || {})) {
+            if (!Array.isArray(items)) continue;
+            for (const item of items) {
+              if (!item) continue;
+              const itemKey = item.shelfItemKey || buildShelfItemKey(item);
+              await pgQuery(`
+                INSERT INTO public.shelf_items (id, user_id, folder_name, item_key, payload, updated_at)
+                VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+                ON CONFLICT (user_id, folder_name, item_key)
+                DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+              `, [
+                item.shelfItemId || crypto.randomUUID(),
+                uid,
+                folderName,
+                itemKey,
+                JSON.stringify(item),
+              ]);
             }
+          }
+        } catch (normErr) {
+          if (normErr?.code !== '42P01') {
+            logger.debug('shelf_items sync skipped:', { error: normErr.message });
           }
         }
         clearDbError();
