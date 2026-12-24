@@ -202,6 +202,106 @@ async function run() {
     assert.ok(declIdx !== -1 && firstUseIdx > declIdx, 'nextSnapshots must be declared before first access');
   });
 
+  // 8. Open-Meteo HTTP 503 resilience: stale fallback, cooldown backoff, throttled alerts
+  await test('WTH-503: stale fallback suppresses errorReporter spam, cold-start errors are throttled without tripping circuit breaker', async () => {
+    const weatherService = require('../src/services/weatherService');
+    const errorReporter = require('../src/services/errorReporterService');
+
+    const reports = [];
+    const origReport = errorReporter.report;
+    errorReporter.report = async (err, ctx) => {
+      reports.push({ message: err?.message, ctx });
+      return true;
+    };
+
+    const sampleForecast = {
+      hourly: {
+        time: ['2026-12-24T21:00'],
+        temperature_2m: [3],
+        apparent_temperature: [0],
+        relative_humidity_2m: [70],
+        precipitation_probability: [15],
+        precipitation: [0],
+        rain: [0],
+        snowfall: [0],
+        weather_code: [3],
+        wind_speed_10m: [10],
+        wind_gusts_10m: [16],
+        visibility: [10000],
+      },
+      daily: { temperature_2m_min: [0], temperature_2m_max: [6], sunrise: ['07:45'], sunset: ['17:02'] },
+    };
+
+    try {
+      weatherService.clearWeatherCache();
+
+      // A. Warm L1 cache, then simulate 503 — must serve stale and send ZERO error reports
+      let shouldFail = false;
+      let fetchCalls = 0;
+      weatherService.setWeatherFetcherForTests(async () => {
+        fetchCalls++;
+        if (shouldFail) {
+          const e = new Error('Open-Meteo HTTP 503');
+          e.httpStatus = 503;
+          e.isUpstreamWeatherError = true;
+          throw e;
+        }
+        return JSON.parse(JSON.stringify(sampleForecast));
+      });
+
+      const warm = await weatherService.getTashkentForecast(true);
+      assert.strictEqual(warm._meta.source, 'live');
+      assert.strictEqual(fetchCalls, 1);
+
+      shouldFail = true;
+      const stale = await weatherService.getTashkentForecast(true);
+      assert.ok(stale && stale.hourly, 'Should return stale L1 forecast on 503');
+      assert.strictEqual(weatherService.getWeatherFreshness().source, 'l1_stale');
+      assert.strictEqual(reports.length, 0, 'Stale fallback must NOT trigger errorReporter');
+
+      // Immediate non-forced call must respect cooldown and NOT re-hit Open-Meteo
+      const staleCached = await weatherService.getTashkentForecast(false);
+      assert.ok(staleCached && staleCached.hourly);
+      assert.strictEqual(fetchCalls, 2, 'Subsequent call during stale cooldown must not hammer Open-Meteo');
+
+      // B. Cold start (no cache) + repeated 503s:
+      //    - 1st failure: suppressed (transient)
+      //    - 2nd failure: reported once WITHOUT featureKey (no circuit breaker kill)
+      //    - 3rd failure: suppressed by 30m cooldown
+      weatherService.clearWeatherCache();
+      await assert.rejects(() => weatherService.getTashkentForecast(true), /Open-Meteo HTTP 503/);
+      assert.strictEqual(reports.length, 0, 'First transient cold-start 503 must not alert admin');
+
+      await assert.rejects(() => weatherService.getTashkentForecast(true), /Open-Meteo HTTP 503/);
+      assert.strictEqual(reports.length, 1, 'Second consecutive cold-start 503 must report once');
+      assert.strictEqual(reports[0].ctx.source, 'weatherService.fetch');
+      assert.strictEqual(reports[0].ctx.featureKey, undefined, 'Transient upstream 503 must NOT pass featureKey to circuit breaker');
+
+      await assert.rejects(() => weatherService.getTashkentForecast(true), /Open-Meteo HTTP 503/);
+      assert.strictEqual(reports.length, 1, 'Third 503 within cooldown must be suppressed');
+
+      // Non-forced call while in failure backoff must fail fast without calling fetcher
+      const beforeBackoffCalls = fetchCalls;
+      await assert.rejects(() => weatherService.getTashkentForecast(false), /Open-Meteo HTTP 503/);
+      assert.strictEqual(fetchCalls, beforeBackoffCalls, 'Failure backoff must skip redundant fetcher calls');
+
+      assert.strictEqual(
+        weatherService.isUpstreamWeatherError(new Error('Open-Meteo HTTP 503')),
+        true,
+        'isUpstreamWeatherError must recognize Open-Meteo HTTP 503'
+      );
+      assert.strictEqual(
+        weatherService.isUpstreamWeatherError(new Error('TypeError: Cannot read properties of undefined')),
+        false,
+        'isUpstreamWeatherError must not swallow real bugs'
+      );
+    } finally {
+      errorReporter.report = origReport;
+      weatherService.setWeatherFetcherForTests(null);
+      weatherService.clearWeatherCache();
+    }
+  });
+
   console.log(`\n🎉 ALL PHASE 7 SCHEDULE & WEATHER TESTS PASSED (${passed} suites)!`);
 }
 

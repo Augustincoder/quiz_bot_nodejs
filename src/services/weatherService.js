@@ -19,6 +19,12 @@ const errorReporter = require('./errorReporterService');
 
 const L1_FRESH_TTL_MS = 15 * 60 * 1000;
 const L1_STALE_TTL_MS = 4 * 60 * 60 * 1000;
+const L1_STALE_RETRY_MS = 5 * 60 * 1000;
+const L1_MAX_RETRY_MS = 15 * 60 * 1000;
+const ERROR_REPORT_COOLDOWN_MS = 30 * 60 * 1000;
+const FETCH_MAX_RETRIES = 2;
+const FETCH_RETRY_BASE_MS = 800;
+const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 const REDIS_KEY_FRESH = 'weather:forecast:tashkent:v1';
 const REDIS_KEY_STALE = 'weather:forecast:tashkent:stale';
 const REDIS_FRESH_TTL_SEC = 20 * 60;
@@ -27,6 +33,80 @@ const REDIS_STALE_TTL_SEC = 4 * 60 * 60;
 let _l1Cache = null; // { data, freshUntil, staleUntil, fetchedAt, source }
 let _inFlightFetch = null;
 let _customFetcherForTests = null;
+let _consecutiveFailures = 0;
+let _lastErrorReportAt = 0;
+let _failureBackoffUntil = 0;
+let _lastFailureError = null;
+
+function isUpstreamWeatherError(err) {
+  if (!err) return false;
+  if (err.isUpstreamWeatherError) return true;
+  if (TRANSIENT_HTTP_STATUSES.has(Number(err.httpStatus))) return true;
+  const msg = String(err.message || '');
+  return (
+    /^Open-Meteo HTTP (429|5\d\d)\b/.test(msg) ||
+    /Open-Meteo returned invalid forecast payload/i.test(msg) ||
+    /abort|timeout|econnreset|etimedout|eai_again|fetch failed/i.test(msg) ||
+    err.name === 'TimeoutError' ||
+    err.name === 'AbortError'
+  );
+}
+
+function isTransientUpstreamError(err) {
+  if (!err) return false;
+  if (TRANSIENT_HTTP_STATUSES.has(Number(err.httpStatus))) return true;
+  const msg = String(err.message || '');
+  return (
+    /^Open-Meteo HTTP (429|5\d\d)\b/.test(msg) ||
+    /abort|timeout|econnreset|etimedout|eai_again|fetch failed/i.test(msg) ||
+    err.name === 'TimeoutError' ||
+    err.name === 'AbortError'
+  );
+}
+
+function getFailureCooldownMs() {
+  const exp = Math.max(0, Math.min(_consecutiveFailures - 1, 2));
+  return Math.min(L1_MAX_RETRY_MS, L1_STALE_RETRY_MS * Math.pow(2, exp));
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    if (typeof t.unref === 'function') t.unref();
+  });
+}
+
+function reportUpstreamFailureIfDue(fetchErr, usedStaleFallback) {
+  if (usedStaleFallback) {
+    return;
+  }
+  const now = Date.now();
+  const isTransient = isTransientUpstreamError(fetchErr);
+  if (isTransient && _consecutiveFailures < 2) {
+    return;
+  }
+  if (_lastErrorReportAt && now - _lastErrorReportAt < ERROR_REPORT_COOLDOWN_MS) {
+    return;
+  }
+  _lastErrorReportAt = now;
+  const meta = {
+    source: 'weatherService.fetch',
+    consecutiveFailures: _consecutiveFailures,
+    staleFallback: false,
+  };
+  if (!isTransient) {
+    meta.featureKey = 'FEATURE_SMART_WEATHER';
+  }
+  errorReporter.report(fetchErr, meta).catch(() => {});
+}
+
+function getWeatherBackoffState() {
+  return {
+    consecutiveFailures: _consecutiveFailures,
+    failureBackoffUntil: _failureBackoffUntil,
+    lastErrorReportAt: _lastErrorReportAt,
+  };
+}
 
 function getWeatherFreshness() {
   if (!_l1Cache) return { fetchedAt: null, source: 'none', isStale: true };
@@ -53,6 +133,10 @@ function setWeatherFetcherForTests(fn) {
 function clearWeatherCache() {
   _l1Cache = null;
   _inFlightFetch = null;
+  _consecutiveFailures = 0;
+  _lastErrorReportAt = 0;
+  _failureBackoffUntil = 0;
+  _lastFailureError = null;
 }
 
 function buildOpenMeteoUrl() {
@@ -75,25 +159,57 @@ async function fetchOpenMeteoRaw() {
     return _customFetcherForTests();
   }
   const url = buildOpenMeteoUrl();
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!res.ok) {
-    throw new Error(`Open-Meteo HTTP ${res.status}`);
+  let lastErr = null;
+
+  for (let attempt = 0; attempt <= FETCH_MAX_RETRIES; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        const err = new Error(`Open-Meteo HTTP ${res.status}`);
+        err.httpStatus = res.status;
+        err.isUpstreamWeatherError = true;
+        if (TRANSIENT_HTTP_STATUSES.has(res.status) && attempt < FETCH_MAX_RETRIES) {
+          lastErr = err;
+          await sleep(FETCH_RETRY_BASE_MS * Math.pow(2, attempt));
+          continue;
+        }
+        throw err;
+      }
+      const json = await res.json();
+      if (!json || !json.hourly || !Array.isArray(json.hourly.time)) {
+        const err = new Error('Open-Meteo returned invalid forecast payload');
+        err.isUpstreamWeatherError = true;
+        throw err;
+      }
+      return json;
+    } catch (err) {
+      if (err && typeof err === 'object') {
+        err.isUpstreamWeatherError = true;
+      }
+      lastErr = err;
+      if (isTransientUpstreamError(err) && attempt < FETCH_MAX_RETRIES) {
+        await sleep(FETCH_RETRY_BASE_MS * Math.pow(2, attempt));
+        continue;
+      }
+      throw err;
+    }
   }
-  const json = await res.json();
-  if (!json || !json.hourly || !Array.isArray(json.hourly.time)) {
-    throw new Error('Open-Meteo returned invalid forecast payload');
-  }
-  return json;
+
+  throw lastErr || new Error('Open-Meteo fetch failed');
 }
 
 async function getTashkentForecast(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && _l1Cache && now < _l1Cache.freshUntil) {
     return _l1Cache.data;
+  }
+
+  if (!forceRefresh && !_l1Cache && _lastFailureError && now < _failureBackoffUntil) {
+    throw _lastFailureError;
   }
 
   if (_inFlightFetch) {
@@ -127,6 +243,9 @@ async function getTashkentForecast(forceRefresh = false) {
       try {
         const freshData = await fetchOpenMeteoRaw();
         const ts = Date.now();
+        _consecutiveFailures = 0;
+        _failureBackoffUntil = 0;
+        _lastFailureError = null;
         if (freshData && typeof freshData === 'object') {
           freshData._meta = { fetchedAt: ts, source: 'live' };
         }
@@ -144,11 +263,18 @@ async function getTashkentForecast(forceRefresh = false) {
         }
         return freshData;
       } catch (fetchErr) {
-        logger.warn('weatherService fetch failed, attempting stale fallback', { error: fetchErr.message });
-        errorReporter.report(fetchErr, { source: 'weatherService.fetch', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+        _consecutiveFailures += 1;
+        const cooldownMs = getFailureCooldownMs();
+        logger.warn('weatherService fetch failed, attempting stale fallback', {
+          error: fetchErr.message,
+          consecutiveFailures: _consecutiveFailures,
+          retryAfterSec: Math.round(cooldownMs / 1000),
+        });
 
         if (_l1Cache && Date.now() < _l1Cache.staleUntil) {
           _l1Cache.source = 'l1_stale';
+          _l1Cache.freshUntil = Date.now() + cooldownMs;
+          reportUpstreamFailureIfDue(fetchErr, true);
           return _l1Cache.data;
         }
 
@@ -160,15 +286,20 @@ async function getTashkentForecast(forceRefresh = false) {
               const fetchedAt = parsedStale?._meta?.fetchedAt || null;
               _l1Cache = {
                 data: parsedStale,
-                freshUntil: Date.now() + 2 * 60 * 1000,
+                freshUntil: Date.now() + cooldownMs,
                 staleUntil: Date.now() + L1_STALE_TTL_MS,
                 fetchedAt,
                 source: 'redis_stale',
               };
+              reportUpstreamFailureIfDue(fetchErr, true);
               return parsedStale;
             }
           } catch {}
         }
+
+        _failureBackoffUntil = Date.now() + Math.min(cooldownMs, L1_STALE_RETRY_MS);
+        _lastFailureError = fetchErr;
+        reportUpstreamFailureIfDue(fetchErr, false);
 
         throw fetchErr;
       }
@@ -1049,6 +1180,8 @@ module.exports = {
   extractHourlyTimeline,
   buildWeatherWidgetPayload,
   makeSafeWeatherWidgetPublicData,
+  isUpstreamWeatherError,
+  getWeatherBackoffState,
   setWeatherFetcherForTests,
   clearWeatherCache,
 };

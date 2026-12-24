@@ -363,8 +363,12 @@ async function runWeatherIntervalTick(bot, options = {}) {
       logger.info('Smart weather interval tick enqueued jobs via BullMQ', { count: queuedJobs.length });
     }
   } catch (err) {
-    logger.error('runWeatherIntervalTick error', { error: err.message });
-    errorReporter.report(err, { source: 'weatherAlertDispatcher', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+    if (weatherService.isUpstreamWeatherError && weatherService.isUpstreamWeatherError(err)) {
+      logger.warn('runWeatherIntervalTick skipped due to upstream weather outage', { error: err.message });
+    } else {
+      logger.error('runWeatherIntervalTick error', { error: err.message });
+      errorReporter.report(err, { source: 'weatherAlertDispatcher', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+    }
   } finally {
     await releaseDistributedLock(cronRedis, cronLock).catch(() => {});
     isWeatherTickRunning = false;

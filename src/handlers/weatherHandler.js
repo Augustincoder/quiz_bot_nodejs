@@ -456,8 +456,12 @@ async function cmdWeatherLive(ctx) {
       editIfCallback: Boolean(ctx.callbackQuery),
     });
   } catch (err) {
-    logger.error('cmdWeatherLive error', { error: err.message });
-    errorReporter.report(err, { source: 'weatherHandler.live', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+    if (weatherService.isUpstreamWeatherError && weatherService.isUpstreamWeatherError(err)) {
+      logger.warn('cmdWeatherLive upstream weather unavailable', { error: err.message });
+    } else {
+      logger.error('cmdWeatherLive error', { error: err.message });
+      errorReporter.report(err, { source: 'weatherHandler.live', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+    }
     await ctx.reply('⚠️ Ob-havo ma’lumotlarini yuklashda xatolik yuz berdi. Birozdan so‘ng qayta urinib ko‘ring.').catch(() => {});
   }
 }
@@ -599,7 +603,11 @@ async function previewWeatherCard(ctx, type = 'pre') {
       editIfCallback: Boolean(ctx.callbackQuery),
     });
   } catch (err) {
-    errorReporter.report(err, { source: 'weatherHandler.preview', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+    if (weatherService.isUpstreamWeatherError && weatherService.isUpstreamWeatherError(err)) {
+      logger.warn('previewWeatherCard upstream weather unavailable', { error: err.message });
+    } else {
+      errorReporter.report(err, { source: 'weatherHandler.preview', featureKey: 'FEATURE_SMART_WEATHER' }).catch(() => {});
+    }
     await ctx.reply('⚠️ Ob-havo ko‘rinishini tayyorlab bo‘lmadi.').catch(() => {});
   }
 }
